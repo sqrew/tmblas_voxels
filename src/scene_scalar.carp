@@ -1,0 +1,224 @@
+;; =============================================================================
+;; tmblas_voxels / src/scene_scalar.carp
+;; Constituent Module of `GeodeScene`:
+;;   1. `HashDag64` Menger Megastructure Live On/Off Toggle (`0` sky-ray cost when off!)
+;;   2. Zero-VRAM `TLAS` Multiscale Scalar Beam (`blastlas_voxels` port + `TMBLAS` upgrade!):
+;;      - Scales the `68.7B`-voxel `HashDag64` Menger Megastructure (`1 mm .. 2,000 km`)
+;;      - Scales `StaticBody` structures (`64 m` Geode, Grotto, Vault, Micron Astrolabe)
+;;      - Scales 6-DOF `DynBody`s (`voxel-size`, `m ~ s^3`, `I ~ s^5`, CoM-pinned orbit!)
+;;      - Co-scales nested child `TmblasPocket`s (`Shard #0 -> Vault -> Astrolabe`) &
+;;        target-attached `AtmosVolume`s in exact lockstep with `0` VRAM allocations!
+;;      - Scales `FluidParcel` ALE+LBM Water/Magma globs!
+;; =============================================================================
+
+(defmodule GeodeScene
+
+  (defn menger-active? [sc]
+    @(GeodeScene.dag-active sc))
+
+  ;; Enable or disable the `HashDag64` Menger Megastructure in `O(1)` (`0` VRAM churn, preserves CoW edits!)
+  (defn set-menger-active! [sc on?]
+    (let [w    (GeodeScene.world sc)
+          pmac @(GeodeScene.pock-macro sc)
+          idag @(GeodeScene.dag-inst-id sc)
+          pock (Array.unsafe-nth (TmblasWorld.pockets w) pmac)
+          ents (TlasIndex.entries (TmblasPocket.tlas pock))]
+      (do
+        (GeodeScene.set-dag-active! sc on?)
+        (when (and (>= idag 0) (< idag (Array.length ents)))
+          (TlasEntry.set-active! (Array.unsafe-nth ents idag) on?))
+        ;; Mark any macro `AtmosVolume` overlapping Menger `solids-dirty` so open air corridors update cleanly!
+        (let [avols (GeodeScene.atmos-vols sc)]
+          (for [vi 0 (Array.length avols)]
+            (let [av (Array.unsafe-nth avols vi)]
+              (when (= @(AtmosVolume.pocket-id av) pmac)
+                (AtmosVolume.set-solids-dirty! av true)))))
+        (TmblasWorld.propagate-fields! w)
+        on?)))
+
+  (defn toggle-menger! [sc]
+    (set-menger-active! sc (not @(GeodeScene.dag-active sc))))
+
+  ;; Recursively co-scale a nested child `TmblasPocket` (and all grandchild sub-pockets!) in lockstep around `host-wpos`!
+  (defn- cascade-pocket-scale! [world child-pid host-wpos d-oct]
+    (let [cp      (Array.unsafe-nth (TmblasWorld.pockets world) child-pid)
+          old-anc @(TmblasPocket.anchor cp)
+          old-scl @(TmblasPocket.scale cp)
+          rel-old (InfinitePos.rebase-delta &old-anc host-wpos &old-scl)
+          new-scl (InfiniteScale.zoom &old-scl d-oct)
+          new-anc (InfinitePos.add-scaled host-wpos &rel-old &new-scl)
+          sub-k   @(TmblasPocket.children cp)]
+      (do
+        (TmblasPocket.set-scale!  cp new-scl)
+        (TmblasPocket.set-anchor! cp new-anc)
+        (for [k 0 (Array.length &sub-k)]
+          (let [gk @(Array.unsafe-nth &sub-k k)]
+            (cascade-pocket-scale! world gk (TmblasPocket.anchor cp) d-oct))))))
+
+  ;; Co-scale any target-attached `AtmosVolume`s (`cs` & anchor offset) when host `(pid, anchor-kind, iid)` scales by `eff-s`!
+  (defn- scale-attached-atmos! [sc pid anchor-kind iid pivot-pos eff-s]
+    (let [avols (GeodeScene.atmos-vols sc)
+          tiny  (Double.pow 10.0 -290.0)]
+      (for [vi 0 (Array.length avols)]
+        (let [av (Array.unsafe-nth avols vi)]
+          (when (and (= @(AtmosVolume.pocket-id av) pid)
+                     (and (= @(AtmosVolume.anchor-kind av) anchor-kind)
+                          (or (= anchor-kind TMV_ATMOS_ANCHOR_DAG)
+                              (= @(AtmosVolume.inst-id av) iid))))
+            (let [atm    (AtmosVolume.grid av)
+                  new-cs (max tiny (* (PdeAtmosGrid.cell-size atm) eff-s))]
+              (do
+                (PdeAtmosGrid.set-cs! atm new-cs)
+                (PdeAtmosGrid.set-gpu-dirty! atm true)
+                (AtmosVolume.set-solids-dirty! av true)
+                (when (= anchor-kind TMV_ATMOS_ANCHOR_DAG)
+                  (let [off (Vector3.sub (AtmosVolume.local-pos av) pivot-pos)]
+                    (AtmosVolume.set-local-pos! av
+                      (Vector3.add pivot-pos &(Vector3.mul &off eff-s))))))))))))
+
+  ;; Scale the `HashDag64` Menger Megastructure by `factor` in `O(1)` (`0` VRAM allocations!)
+  (defn scale-menger! [sc factor]
+    (if (not @(GeodeScene.dag-active sc))
+      false
+      (let [w       (GeodeScene.world sc)
+            pmac    @(GeodeScene.pock-macro sc)
+            idag    @(GeodeScene.dag-inst-id sc)
+            pock    (Array.unsafe-nth (TmblasWorld.pockets w) pmac)
+            ents    (TlasIndex.entries (TmblasPocket.tlas pock))
+            s-clamp (Double.clamp 0.50 2.00 factor)
+            old-ext (max 0.001 @(GeodeScene.dag-ext sc))
+            new-ext (Double.clamp 0.001 2000000.0 (* old-ext s-clamp))
+            eff-s   (/ new-ext old-ext)]
+        (if (or (< idag 0) (or (>= idag (Array.length ents)) (< (Double.abs (- eff-s 1.0)) 0.000001)))
+          false
+          (let [gdim   (max 1 (HashDag64.dim (GeodeScene.menger-dag sc)))
+                new-vs (/ new-ext (Double.from-int gdim))]
+            (do
+              (GeodeScene.set-dag-ext! sc new-ext)
+              (TlasIndex.update-pose!
+                (TmblasPocket.tlas pock) idag
+                (GeodeScene.dag-pos sc) (GeodeScene.dag-rot sc) new-vs)
+              (scale-attached-atmos! sc pmac TMV_ATMOS_ANCHOR_DAG idag (GeodeScene.dag-pos sc) eff-s)
+              (TmblasWorld.propagate-fields! w)
+              true))))))
+
+  ;; Scale ANY `(pid, iid)` instance (`FluidParcel`, 6-DOF `DynBody` + child pockets, or `StaticBody`) by `factor` in `O(1)`!
+  (defn scale-pocket-instance! [sc pid iid factor]
+    (let [w       (GeodeScene.world sc)
+          pocks   (TmblasWorld.pockets w)
+          s-clamp (Double.clamp 0.50 2.00 factor)]
+      (if (or (< pid 0) (or (>= pid (Array.length pocks)) (< (Double.abs (- s-clamp 1.0)) 0.000001)))
+        false
+        (if (and (= pid @(GeodeScene.pock-macro sc)) (= iid @(GeodeScene.dag-inst-id sc)))
+          (scale-menger! sc s-clamp)
+          (let [pock (Array.unsafe-nth pocks pid)
+                ents (TlasIndex.entries (TmblasPocket.tlas pock))]
+            (if (or (< iid 0) (>= iid (Array.length ents)))
+              false
+              (if (not @(TlasEntry.active (Array.unsafe-nth ents iid)))
+                false
+                (let [fi (find-fluid-parcel-idx sc pid iid)]
+                  (if (>= fi 0)
+                    ;; 1. Scale `FluidParcel` (`Water` / `Magma` ALE+LBM Glob)!
+                    (let [fp     (Array.unsafe-nth (GeodeScene.fluids sc) fi)
+                          old-vs (max 0.000001 @(FluidParcel.voxel-size fp))
+                          new-vs (Double.clamp 0.000001 5000.0 (* old-vs s-clamp))]
+                      (if (< (Double.abs (- new-vs old-vs)) (* 0.000001 old-vs))
+                        false
+                        (let [q0 (Quaternion.identity)]
+                          (do
+                            (FluidParcel.set-voxel-size! fp new-vs)
+                            (FluidParcel.set-awake! fp true)
+                            (FluidParcel.set-calm-ticks! fp 0)
+                            (TlasIndex.update-pose! (TmblasPocket.tlas pock) iid (FluidParcel.pos fp) &q0 new-vs)
+                            (TmblasWorld.propagate-fields! w)
+                            true))))
+                    (let [di (find-dyn-body-idx sc pid iid)]
+                      (if (>= di 0)
+                        ;; 2. Scale 6-DOF `DynBody` (`CoM`-pinned Kepler orbit, `m ~ s^3`, `I ~ s^5`, + lockstep child pockets & Atmos!)
+                        (let [db      (Array.unsafe-nth (GeodeScene.shards sc) di)
+                              dbody   (DynBody.body db)
+                              old-vs  (max 0.0000002 @(BlasRigidBody.voxel-size dbody))
+                              new-vs  (Double.clamp 0.0000002 50000.0 (* old-vs s-clamp))
+                              eff-s   (/ new-vs old-vs)]
+                          (if (< (Double.abs (- eff-s 1.0)) 0.000001)
+                            false
+                            (let [saved-com @(BlasRigidBody.com-pos dbody)
+                                  dbid      @(BlasRigidBody.blas-id dbody)
+                                  d-oct     (/ (Double.log eff-s) (Double.log 2.0))]
+                              (do
+                                (BlasRigidBody.set-voxel-size! dbody new-vs)
+                                (BlasDynamics.refresh-inertia-from-pyramid!
+                                  dbody (Array.unsafe-nth (GeodeScene.blas-list sc) dbid) true TMV_SHARD_DENS)
+                                (BlasRigidBody.set-com-pos! dbody saved-com)
+                                (DynBody.set-half-diag! db (* @(DynBody.half-diag db) eff-s))
+                                (DynBody.set-awake! db true)
+                                (DynBody.set-calm-ticks! db 0)
+                                (let [new-gpos  (BlasDynamics.geometric-center dbody)
+                                      host-wpos (TmblasWorld.pocket-local->world-pos pock &new-gpos)
+                                      kids      @(TmblasPocket.children pock)]
+                                  (do
+                                    (TlasIndex.update-pose!
+                                      (TmblasPocket.tlas pock) iid &new-gpos (BlasRigidBody.rot dbody) new-vs)
+                                    (for [k 0 (Array.length &kids)]
+                                      (let [cid @(Array.unsafe-nth &kids k)
+                                            cp  (Array.unsafe-nth (TmblasWorld.pockets w) cid)]
+                                        (when (and @(TmblasPocket.active cp) (= @(TmblasPocket.host-inst-id cp) iid))
+                                          (cascade-pocket-scale! w cid &host-wpos d-oct))))
+                                    (scale-attached-atmos! sc pid TMV_ATMOS_ANCHOR_BLAS iid &new-gpos eff-s)
+                                    (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS iid &new-gpos (* 2.0 @(DynBody.half-diag db)))))
+                                (TmblasWorld.propagate-fields! w)
+                                true))))
+                        ;; 3. Scale `StaticBody` (`64 m` Basalt Geode, Alchemical Grotto, Vault, Micron Astrolabe!)
+                        (let [si (find-static-body-idx sc pid iid)]
+                          (if (< si 0)
+                            false
+                            (let [sb     (Array.unsafe-nth (GeodeScene.static-bodies sc) si)
+                                  sbody  (StaticBody.body sb)
+                                  old-vs (max 0.0000002 @(BlasRigidBody.voxel-size sbody))
+                                  new-vs (Double.clamp 0.0000002 50000.0 (* old-vs s-clamp))
+                                  eff-s  (/ new-vs old-vs)]
+                              (if (< (Double.abs (- eff-s 1.0)) 0.000001)
+                                false
+                                (let [gpos (BlasDynamics.geometric-center sbody)
+                                      sbid @(BlasRigidBody.blas-id sbody)]
+                                  (do
+                                    (BlasRigidBody.set-voxel-size! sbody new-vs)
+                                    (BlasDynamics.refresh-inertia-from-pyramid!
+                                      sbody (Array.unsafe-nth (GeodeScene.blas-list sc) sbid) true TMV_SHARD_DENS)
+                                    (let [c-off (Quaternion.rotate (BlasRigidBody.rot sbody) (BlasRigidBody.com-local sbody))]
+                                      (BlasRigidBody.set-com-pos! sbody (Vector3.add &gpos &c-off)))
+                                    (StaticBody.set-half-diag! sb (* @(StaticBody.half-diag sb) eff-s))
+                                    (TlasIndex.update-pose!
+                                      (TmblasPocket.tlas pock) iid &gpos (BlasRigidBody.rot sbody) new-vs)
+                                    (scale-attached-atmos! sc pid TMV_ATMOS_ANCHOR_BLAS iid &gpos eff-s)
+                                    (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS iid &gpos (* 1.5 @(StaticBody.half-diag sb)))
+                                    (wake-fluids-and-bodies-near! sc pid &gpos (* 1.5 @(StaticBody.half-diag sb)))
+                                    (TmblasWorld.propagate-fields! w)
+                                    true)))))))))))))))))
+
+  ;; Cross-Octave Zero-VRAM `TLAS` Scalar Beam (`factor > 1.0` = Grow, `factor < 1.0` = Shrink)!
+  ;; Picks the closest hit across `PyramidBlas64` solids, `FluidParcel` globs, `HashDag64` Menger Sponge,
+  ;; and hollow open-window targets (`Geode` mouth / `Shard` Z-bore)!
+  (defn scale-beam-ray! [sc ray-origin ray-dir cam-scale factor]
+    (let [w     (GeodeScene.world sc)
+          nfwd  (Vector3.normalize ray-dir)
+          mhit  (TmblasWorld.raycast-pyramids
+                  w (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
+                  ray-origin &nfwd cam-scale 2000000.0 -14.0 20.0 TMV_LAYER_MATTER_AND_FLUID)
+          t-pyr (if @(TmblasMultiscaleHit.hit &mhit) @(TmblasMultiscaleHit.t-ray-scale &mhit) 2000000.0)
+          mloc  (Vector3.zero)
+          mnrm  (Vector3.init 0.0 1.0 0.0)
+          t-mng (raycast-menger-for-atmos sc ray-origin &nfwd cam-scale t-pyr &mloc &mnrm)]
+      (if (> t-mng 0.0)
+        (scale-menger! sc factor)
+        (if @(TmblasMultiscaleHit.hit &mhit)
+          (scale-pocket-instance!
+            sc @(TmblasMultiscaleHit.pocket-id &mhit) @(TmblasMultiscaleHit.inst-id &mhit) factor)
+          (let [winfo [-1 -1 -1]
+                wloc  (Vector3.zero)
+                t-win (find-hollow-window-blas-on-ray sc ray-origin &nfwd cam-scale 2000000.0 &winfo &wloc)]
+            (if (> t-win 0.0)
+              (scale-pocket-instance! sc @(Array.unsafe-nth &winfo 0) @(Array.unsafe-nth &winfo 1) factor)
+              false))))))
+)

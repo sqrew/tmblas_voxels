@@ -1,0 +1,1141 @@
+;; =============================================================================
+;; tmblas_voxels / src/pde_atmos.carp
+;; Declarative `carp-pde` (`defpde TmvAtmosPde`) Sparse `4x4x4` `AwakeBrick64` +
+;; `FOLD_BIT` Multi-Species Compressible Gas, Vacuum Blowdown, Venturi Jet &
+;; SS13 Arrhenius `Plasma + 2 O2 -> 3 Exhaust` Fire Solver!
+;;
+;; Architectural Highlight:
+;;   - ZERO stored pressure channel! Ideal-gas pressure `P = rho * r_gas * temp`
+;;     is derived 100% inline in registers (`0` bytes of RAM/VRAM!) and
+;;     differentiated directly via `(grad-x/y/z p)`.
+;;   - Compiles simultaneously to `-O3` C99 (`TmvAtmosPde.step-cpu!`) and
+;;     Dawn/Tint-strict `@workgroup_size(4, 4, 4)` LDS WGSL (`TmvAtmosPde.wgsl`).
+;; =============================================================================
+
+(load-once "../../carp-pde/carp-pde.carp")
+(relative-include "tmv_pde_atmos.h")
+
+(use Double)
+(use Vector3)
+
+;; 8-Channel Compressible Multi-Species Gas & SS13 Plasma Fire PDE (`0` stored pressure bytes!)
+(defpde TmvAtmosPde
+  [:channels [rho o2 steam plasma temp vx vy vz]
+   :params   [r-gas inv-mm t-act burn-rate heat-cv v-scale c-wave k-therm]]
+  (let [p      (* rho (* r-gas temp))
+        ux     (* v-scale vx)
+        uy     (* v-scale vy)
+        uz     (* v-scale vz)
+        v-loc  (max (abs vx)
+               (max (abs vy)
+               (max (abs vz)
+               (max (abs (nbr vx  1  0  0))
+               (max (abs (nbr vx -1  0  0))
+               (max (abs (nbr vy  0  1  0))
+               (max (abs (nbr vy  0 -1  0))
+               (max (abs (nbr vz  0  0  1))
+                    (abs (nbr vz  0  0 -1))))))))))
+        c-loc  (min c-wave (+ 2.0 (* (* 1.35 v-scale) v-loc)))
+        drho   (neg (div-upwind (* rho ux) (* rho uy) (* rho uz) rho c-loc))
+        do2    (neg (div-upwind (* o2 ux) (* o2 uy) (* o2 uz) o2 c-loc))
+        dstm   (neg (div-upwind (* steam ux) (* steam uy) (* steam uz) steam c-loc))
+        dpls   (neg (div-upwind (* plasma ux) (* plasma uy) (* plasma uz) plasma c-loc))
+        raw-b  (if (and (> rho 0.02) (and (> temp 535.0) (and (> o2 0.005) (> plasma 0.005))))
+                 (* burn-rate (* (arrhenius temp t-act) (* o2 plasma)))
+                 0.0)
+        max-b  (* (min 140.0 (/ 0.45 (max 0.0001 dt))) (min plasma (* 0.5 o2)))
+        burn   (min raw-b max-b)
+        invm   (if (> rho 0.08) (* inv-mm (/ 1.0 (max 0.65 rho))) 0.0)
+        ax     (if (> rho 0.02) (- (* (neg (grad-x p)) invm) (* 3.2 vx)) (* -12.0 vx))
+        ay     (if (> rho 0.02) (- (* (neg (grad-y p)) invm) (* 3.2 vy)) (* -12.0 vy))
+        az     (if (> rho 0.02) (- (* (neg (grad-z p)) invm) (* 3.2 vz)) (* -12.0 vz))
+        lap-t  (+ (if (> (nbr rho  1  0  0) 0.05) (- (nbr temp  1  0  0) temp) 0.0)
+               (+ (if (> (nbr rho -1  0  0) 0.05) (- (nbr temp -1  0  0) temp) 0.0)
+               (+ (if (> (nbr rho  0  1  0) 0.05) (- (nbr temp  0  1  0) temp) 0.0)
+               (+ (if (> (nbr rho  0 -1  0) 0.05) (- (nbr temp  0 -1  0) temp) 0.0)
+               (+ (if (> (nbr rho  0  0  1) 0.05) (- (nbr temp  0  0  1) temp) 0.0)
+                  (if (> (nbr rho  0  0 -1) 0.05) (- (nbr temp  0  0 -1) temp) 0.0))))))
+        t-seed (max (nbr temp  1  0  0)
+               (max (nbr temp -1  0  0)
+               (max (nbr temp  0  1  0)
+               (max (nbr temp  0 -1  0)
+               (max (nbr temp  0  0  1)
+                    (nbr temp  0  0 -1))))))
+        div-u  (+ (grad-x ux) (+ (grad-y uy) (grad-z uz)))
+        t-adv  (if (and (> rho 0.25)
+                        (and (> (nbr rho 1 0 0) 0.05)
+                        (and (> (nbr rho -1 0 0) 0.05)
+                        (and (> (nbr rho 0 1 0) 0.05)
+                        (and (> (nbr rho 0 -1 0) 0.05)
+                        (and (> (nbr rho 0 0 1) 0.05) (> (nbr rho 0 0 -1) 0.05)))))))
+                 (neg (advect temp ux uy uz))
+                 0.0)
+        t-exc  (max 0.0 (- temp 620.0))
+        r-cool (* 0.00000048 (* (* t-exc t-exc) (/ t-exc (max 0.35 (min 3.5 rho)))))
+        dtemp  (- (+ t-adv
+                     (+ (* k-therm lap-t)
+                        (+ (clamp (* -0.14 (* temp div-u)) -420.0 180.0)
+                           (* heat-cv (/ burn (max 0.15 rho))))))
+                  r-cool)
+        u-max  (max c-wave (max (abs ux) (max (abs uy) (abs uz))))
+        cs2    (* v-scale (* rho (* invm (* r-gas temp))))
+        s-adv  (+ (* 3.0 u-max) (* 6.0 k-therm))
+        s-ac   (* 3.0 (sqrt (max 0.0 cs2)))]
+    (cfl-speed! (max s-adv s-ac))
+    (dt! rho    drho)
+    (clamp-range! rho 0.0 5000.0)
+    (dt! o2     (- do2 (* 2.0 burn)))
+    (clamp-range! o2 0.0 5000.0)
+    (dt! steam  dstm)
+    (clamp-range! steam 0.0 5000.0)
+    (dt! plasma (- dpls burn))
+    (clamp-range! plasma 0.0 5000.0)
+    (next! temp
+      (if (> rho 0.05)
+        (max 160.0 (+ temp (* dt dtemp)))
+        (if (> (+ rho (* dt drho)) 0.002)
+          (+ 250.0 (* 0.62 (max 0.0 (- t-seed 250.0))))
+          0.0)))
+    (clamp-range! temp 0.0 5200.0)
+    (dt! vx (- ax (advect vx ux uy uz)))
+    (clamp-range! vx -355.0 355.0)
+    (dt! vy (- ay (advect vy ux uy uz)))
+    (clamp-range! vy -355.0 355.0)
+    (dt! vz (- az (advect vz ux uy uz)))
+    (clamp-range! vz -355.0 355.0)))
+
+(deftemplate tmv-patm-i2u32 (Fn [Int] Uint32)
+  "uint32_t $NAME(int x)" "$DECL { return (uint32_t)x; }")
+
+(deftemplate tmv-patm-extract-bmask-c
+  (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) Int Int Int (Ptr Int)] ())
+  "void $NAME(uint8_t* ps, uint8_t* ns, uint8_t* nm, uint32_t* dir, uint32_t* hdr, float* sf, int bx, int by, int bz, int* out4)"
+  "$DECL { tmv_patm_extract_brick_mask_c(ps, ns, nm, dir, hdr, sf, bx, by, bz, out4); }")
+
+(deftemplate tmv-patm-sync-bmats-c
+  (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte) Int Int Int Int] ())
+  "void $NAME(uint8_t* mp, uint8_t* ns, uint8_t* nm, int pid, int bx, int by, int bz)"
+  "$DECL { tmv_patm_sync_brick_mats_c(mp, ns, nm, pid, bx, by, bz); }")
+
+(deftemplate tmv-patm-bfs-c
+  (Fn [(Ptr Byte) (Ptr Byte) (Ptr Int) Int Int Int Double] Int)
+  "int $NAME(uint8_t* sol, uint8_t* vis, int* q, int sx, int sy, int sz, double mr)"
+  "$DECL { return tmv_patm_bfs_cavity_c(sol, vis, q, sx, sy, sz, mr); }")
+
+(deftemplate tmv-patm-post-step-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Int) Int (Ptr Byte) Double Int (Ptr Float) (Ptr Float) (Ptr Double)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, float* bf, int* act, int na, uint8_t* own, double cs, int vrim, float* df, float* dtq, double* st5)"
+  "$DECL { tmv_patm_post_step_c(dir, hdr, bf, act, na, own, cs, vrim, df, dtq, st5); }")
+
+(deftemplate tmv-patm-scan-stats-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Double)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, float* sf, double* st4)"
+  "$DECL { tmv_patm_scan_stats_c(dir, hdr, sf, st4); }")
+
+(deftemplate tmv-patm-rupture-lut-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Float) Double Double (Ptr Double)] Int)
+  "int $NAME(uint32_t* dir, uint32_t* hdr, float* sf, uint8_t* mp, float* lut, double mpk, double rk, double* out7)"
+  "$DECL { return tmv_patm_find_rupture_lut_c(dir, hdr, sf, mp, lut, mpk, rk, out7); }")
+
+(deftemplate tmv-patm-sample-aero-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) Double Double Double Double Double Double Double Double (Ptr Double)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, float* sf, uint8_t* sk, double cs, double gx, double gy, double gz, double vx, double vy, double vz, double r, double* out6)"
+  "$DECL { tmv_patm_sample_aero_c(dir, hdr, sf, sk, cs, gx, gy, gz, vx, vy, vz, r, out6); }")
+
+(deftemplate tmv-patm-moving-wall-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Byte) Double Int Double Double Double Double Double Double Double Double Double Double] Int)
+  "int $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* sk, uint8_t* own, double cs, int oid, double vx, double vy, double vz, double ox, double oy, double oz, double cx, double cy, double cz, double dt)"
+  "$DECL { return tmv_patm_inject_moving_wall_c(dir, hdr, bf, sk, own, cs, oid, vx, vy, vz, ox, oy, oz, cx, cy, cz, dt); }")
+
+(deftemplate tmv-patm-swept-wake-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Byte)
+       Double Int Int
+       Int Int Int Int Int Int
+       Double Double Double Double Double Double
+       Double Double Double Double Double Double
+       Double Double Double (Ptr Double)] Int)
+  "int $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* sk, uint8_t* own, double cs, int oid, int fm, int x0, int x1, int y0, int y1, int z0, int z1, double c0x, double c0y, double c0z, double c1x, double c1y, double c1z, double vx, double vy, double vz, double ox, double oy, double oz, double rc, double ro, double bf_w, double* out2)"
+  "$DECL { return tmv_patm_impart_swept_wake_c(dir, hdr, bf, sk, own, cs, oid, fm, x0, x1, y0, y1, z0, z1, c0x, c0y, c0z, c1x, c1y, c1z, vx, vy, vz, ox, oy, oz, rc, ro, bf_w, out2); }")
+
+(deftemplate tmv-patm-pack-gpu-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) Double (Ptr Uint32)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, float* sf, float* arc, double parc, uint32_t* outw)"
+  "$DECL { tmv_patm_pack_gpu_vol_c(dir, hdr, sf, arc, parc, outw); }")
+
+(deftemplate tmv-patm-decay-arc-c
+  (Fn [(Ptr Float) Double] Double)
+  "double $NAME(float* arc, double dt)"
+  "$DECL { return tmv_patm_decay_arc_c(arc, dt); }")
+
+(deftemplate tmv-patm-prep-electro-c
+  (Fn [(Ptr Byte) (Ptr Byte)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte)
+       (Ptr Float) (Ptr Byte) (Ptr Int)
+       Int Int Int Int Int Int Int Int Int Int (Ptr Int)] ())
+  "void $NAME(uint8_t* ps, uint8_t* nm, uint32_t* pdir, uint32_t* phdr, float* pbuf,
+              uint32_t* edir, uint32_t* ehdr, float* ebuf, float* edst, uint8_t* emat,
+              float* lut, uint8_t* vis, int* q,
+              int sx, int sy, int sz, int hx, int hy, int hz, int ugx, int ugy, int ugz, int seed, int* pins7)"
+  "$DECL { tmv_patm_prep_electro_c(ps, nm, pdir, phdr, pbuf, edir, ehdr, ebuf, edst, emat, lut, vis, q, sx, sy, sz, hx, hy, hz, ugx, ugy, ugz, seed, pins7); }")
+
+(deftemplate tmv-patm-trace-streamer-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) (Ptr Float)
+       Int Int Int (Ptr Int) Double] Int)
+  "int $NAME(uint8_t* ps, uint32_t* edir, uint32_t* ehdr, float* ebuf, float* edst, uint8_t* emat, float* arc,
+             int sx, int sy, int sz, int* pins7, double v)"
+  "$DECL { return tmv_patm_trace_streamer_and_pin_c(ps, edir, ehdr, ebuf, edst, emat, arc, sx, sy, sz, pins7, v); }")
+
+(deftemplate tmv-patm-apply-joule-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Float)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+       (Ptr Float) (Ptr Float) (Ptr Double)] ())
+  "void $NAME(uint8_t* ps, uint32_t* edir, uint32_t* ehdr, float* ebuf, uint8_t* emat, float* lut,
+              uint32_t* pdir, uint32_t* phdr, float* pbuf, float* pdst,
+              float* jsol, float* arc, double* st3)"
+  "$DECL { tmv_patm_apply_joule_and_arc_c(ps, edir, ehdr, ebuf, emat, lut, pdir, phdr, pbuf, pdst, jsol, arc, st3); }")
+
+(deftemplate tmv-patm-zero-u8! (Fn [(Ptr Byte) Int] ())
+  "void $NAME(uint8_t* p, int n)" "$DECL { memset(p, 0, (size_t)n); }")
+
+(deftemplate tmv-patm-copy-u8! (Fn [(Ptr Byte) (Ptr Byte) Int] ())
+  "void $NAME(uint8_t* dst, uint8_t* src, int n)" "$DECL { memcpy(dst, src, (size_t)n); }")
+
+(deftemplate tmv-patm-raster-blas-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int
+       (Ptr Byte) (Ptr Byte) (Ptr Byte)
+       Int Int Int Int Int Int
+       Int Int Double (Ptr Double)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, uint32_t* pool, int dm, int bdm,
+              uint8_t* ns, uint8_t* dw, uint8_t* nm,
+              int x0, int x1, int y0, int y1, int z0, int z1,
+              int sk, int own, double thr, double* aff12)"
+  "$DECL { tmv_patm_raster_blas_c(dir, hdr, pool, dm, bdm, ns, dw, nm, x0, x1, y0, y1, z0, z1, sk, own, thr, aff12); }")
+
+(deftemplate tmv-patm-couple-hot-blas-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int
+       (Ptr Float) (Ptr Byte)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       Double (Ptr Double) (Ptr Double)] ())
+  "void $NAME(uint32_t* bdir, uint32_t* bhdr, uint32_t* bpool, int bdm,
+              float* lut, uint8_t* ps,
+              uint32_t* pdir, uint32_t* phdr, float* pbuf,
+              double dt_th, double* aff12, double* st4)"
+  "$DECL { tmv_patm_couple_hot_blas_c(bdir, bhdr, bpool, bdm, lut, ps, pdir, phdr, pbuf, dt_th, aff12, st4); }")
+
+(deftemplate tmv-step-solid-thermal-blas-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int Int
+       (Ptr Float) Double
+       (Ptr Uint32) (Ptr Byte)
+       (Ptr Int) Int
+       (Ptr Int) Int
+       (Ptr Int)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, uint32_t* pool, int dm, int bdm, int cap,
+              float* lut, double ssc,
+              uint32_t* ghdr, uint8_t* dmsk,
+              int* dpids, int maxd,
+              int* fed4, int maxf,
+              int* cnt3)"
+  "$DECL { tmv_step_solid_thermal_blas_c(dir, hdr, pool, dm, bdm, cap, lut, ssc, ghdr, dmsk, dpids, maxd, fed4, maxf, cnt3); }")
+
+(deftype PdeAtmosGrid [
+  pgrid        PdeGrid
+  egrid        PdeGrid       ;; `carp-pde` `3`-channel `32^3` Electro-Eikonal + Variable-Sigma Ohm/Joule Grid!
+  cs           Double
+  awake        Bool
+  calm-ticks   Int
+  gpu-dirty    Bool
+  has-gas      Bool
+  peak-pres    Double
+  peak-temp    Double
+  peak-speed   Double
+  peak-arc     Double        ;; Peak volumetric 3D Tesla arc / corona glow (`> 0.01` renders even in `P = 0` vacuum!)
+  zap-seq      Int
+  ground-cell  (Array Int)   ;; Optional explicit `[gx, gy, gz]` Ground Terminal (`[-1, -1, -1]` = auto-circuit / ray ground)
+  prev-solid   (Array Byte)
+  next-solid   (Array Byte)
+  next-mat     (Array Byte)
+  dyn-owner    (Array Byte)
+  vis-scratch  (Array Byte)
+  bfs-queue    (Array Int)
+  dyn-force    (Array Float)
+  dyn-torque   (Array Float)
+  arc-glow     (Array Float) ;; `32,768` volumetric arc/corona intensities packed as `-arc` in `av.w` (`0` extra bindings!)
+  joule-solid  (Array Float) ;; `32,768` per-cell `I^2*R` Joule `dT` (K) mapped onto overlapping `PyramidBlas64` conductors!
+])
+
+(defmodule PdeAtmosGrid
+  (defn- configure-lut! [g]
+    (do
+      (PdeGrid.reset-materials! g)
+      (PdeGrid.set-material! g 1  0.00 0.22 2.40 false) ;; Volcanic Basalt (insulator!)
+      (PdeGrid.set-material! g 2  1.00 3.20 3.00 false) ;; Rift Aether Core (superconductor)
+      (PdeGrid.set-material! g 3  0.04 0.90 0.45 false) ;; Cyan Grotto Crystal
+      (PdeGrid.set-material! g 4  0.14 0.55 1.60 false) ;; Obsidian Resistor / Heater Stone
+      (PdeGrid.set-material! g 5  0.18 0.75 0.55 false) ;; Emerald Vault Lattice
+      (PdeGrid.set-material! g 6  0.32 1.10 0.65 false) ;; Trans-Planck Violet Crystal
+      (PdeGrid.set-material! g 7  1.00 3.80 1.80 false) ;; Sculpted Gold Wire / Busbar
+      (PdeGrid.set-material! g 8  0.00 0.40 3.50 false) ;; Gilded Amethyst Menger Stone (insulator!)
+      (PdeGrid.set-material! g 9  0.12 0.85 0.10 false) ;; Liquid Water Electrolyte
+      (PdeGrid.set-material! g 10 0.45 1.60 0.20 false) ;; Molten Magma Conductor
+      (PdeGrid.set-material! g 20 1.00 3.80 2.00 true)  ;; +V Anode Terminal
+      (PdeGrid.set-material! g 21 1.00 3.80 2.00 true)  ;; 0V Ground Terminal
+      (PdeGrid.set-material! g 22 0.65 1.20 1.00 false))) ;; Ionized Dielectric Plasma Streamer
+
+  (defn new [cell-size]
+    (let [pg (PdeGrid.new 8 32 1024 1.0 2 0.002 0.0004)
+          eg (PdeGrid.new 3 32 1024 1.0 1 0.001 0.0002)
+          zb (Byte.from-int 0)
+          c0 (if (> cell-size (Double.pow 10.0 -295.0)) cell-size 1.0)]
+      (do
+        (configure-lut! &pg)
+        (configure-lut! &eg)
+        (PdeAtmosGrid.init
+          pg eg c0 false 0 false false 0.0 2.7 0.0 0.0 1 [-1 -1 -1]
+          (Array.replicate 32768 &zb)
+          (Array.replicate 32768 &zb)
+          (Array.replicate 32768 &zb)
+          (Array.replicate 32768 &zb)
+          (Array.replicate 32768 &zb)
+          (Array.replicate 32768 &0)
+          (Array.replicate 192 &0.0f)
+          (Array.replicate 192 &0.0f)
+          (Array.replicate 32768 &0.0f)
+          (Array.replicate 32768 &0.0f)))))
+
+  (defn cell-size [atm] @(PdeAtmosGrid.cs atm))
+  (defn awake? [atm] @(PdeAtmosGrid.awake atm))
+  (defn has-gas? [atm] @(PdeAtmosGrid.has-gas atm))
+  (defn has-visible-vol? [atm] (or @(PdeAtmosGrid.has-gas atm) (> @(PdeAtmosGrid.peak-arc atm) 0.01)))
+  (defn gpu-dirty? [atm] @(PdeAtmosGrid.gpu-dirty atm))
+  (defn max-pres-kpa [atm] @(PdeAtmosGrid.peak-pres atm))
+  (defn max-temp-k [atm] @(PdeAtmosGrid.peak-temp atm))
+  (defn max-speed-mps [atm] @(PdeAtmosGrid.peak-speed atm))
+  (defn max-arc-glow [atm] @(PdeAtmosGrid.peak-arc atm))
+
+  (defn set-ground-cell! [atm gx gy gz]
+    (let [gc (PdeAtmosGrid.ground-cell atm)]
+      (do
+        (Array.aset! gc 0 gx)
+        (Array.aset! gc 1 gy)
+        (Array.aset! gc 2 gz))))
+
+  (defn active-leaf-bricks [atm]
+    (if @(PdeAtmosGrid.awake atm)
+      (PdeGrid.active-brick-count (PdeAtmosGrid.pgrid atm))
+      0))
+
+  ;; Derived ideal-gas pressure `P_kpa = 0.001 * rho * R_GAS * temp` at `(vx, vy, vz)` (`0` stored pressure!)
+  (defn cell-pres-kpa [atm vx vy vz]
+    (let [pg  (PdeAtmosGrid.pgrid atm)
+          rho (PdeGrid.get-val pg 0 vx vy vz)
+          tk  (PdeGrid.get-val pg 4 vx vy vz)]
+      (if (and (> rho 0.00001) (> tk 0.0))
+        (* 0.001 (* rho (* 8.3144626 tk)))
+        0.0)))
+
+  (defn- refresh-telemetry! [atm]
+    (let [pg   (PdeAtmosGrid.pgrid atm)
+          blas (PdeGrid.blas pg)
+          st4  [0.0 0.0 0.0 0.0]]
+      (do
+        (tmv-patm-scan-stats-c
+          (cslab-arr-ptr (PyramidBlas64.dir blas))
+          (cslab-arr-ptr (PyramidBlas64.headers blas))
+          (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+          (cblas-dbl-arr-ptr &st4))
+        (PdeAtmosGrid.set-peak-pres!  atm @(Array.unsafe-nth &st4 0))
+        (PdeAtmosGrid.set-peak-temp!  atm @(Array.unsafe-nth &st4 1))
+        (PdeAtmosGrid.set-peak-speed! atm @(Array.unsafe-nth &st4 2))
+        (PdeAtmosGrid.set-has-gas!    atm (> @(Array.unsafe-nth &st4 3) 0.5)))))
+
+  (defn clear-solids! [atm]
+    (do
+      (tmv-patm-zero-u8! (cpde-u8-arr-ptr (PdeAtmosGrid.next-solid atm)) 32768)
+      (tmv-patm-zero-u8! (cpde-u8-arr-ptr (PdeAtmosGrid.next-mat atm))   32768)
+      (tmv-patm-zero-u8! (cpde-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))  32768)))
+
+  (defn set-solid-cell-mat! [atm x y z kind dyn-own mat-id]
+    (when (and (>= x 0) (and (< x 32) (and (>= y 0) (and (< y 32) (and (>= z 0) (< z 32))))))
+      (let [id (+ (* (+ (* z 32) y) 32) x)]
+        (do
+          (Array.aset! (PdeAtmosGrid.next-solid atm) id (Byte.from-int kind))
+          (Array.aset! (PdeAtmosGrid.dyn-owner atm)  id (Byte.from-int dyn-own))
+          (Array.aset! (PdeAtmosGrid.next-mat atm)   id
+            (Byte.from-int (if (/= kind 0) (Int.bit-and mat-id 255) 0)))))))
+
+  ;; Sync `32^3` obstacle bitmasks into `PdeGrid` via `PdeGrid.set-brick-solid-mask!` (`FOLD_BIT` on 100%-solid bricks!)
+  ;; while preserving all open-cell gas channels & automatically waking on hull breaches!
+  (defn finalize-solids! [atm]
+    (let [pg    (PdeAtmosGrid.pgrid atm)
+          blas  (PdeGrid.blas pg)
+          info4 [0 0 1 0]
+          ff    (Uint32.from-long 4294967295l)
+          uz    (Uint32.from-long 0l)
+          woke? false]
+      (do
+        (for [bz 0 8]
+          (for [by 0 8]
+            (for [bx 0 8]
+              (do
+                (tmv-patm-extract-bmask-c
+                  (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+                  (cpde-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+                  (cpde-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                  (cslab-arr-ptr (PyramidBlas64.dir blas))
+                  (cslab-arr-ptr (PyramidBlas64.headers blas))
+                  (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+                  bx by bz
+                  (cblas-int-arr-ptr &info4))
+                (let [lo32 (tmv-patm-i2u32 @(Array.unsafe-nth &info4 0))
+                      hi32 (tmv-patm-i2u32 @(Array.unsafe-nth &info4 1))
+                      mcod @(Array.unsafe-nth &info4 2)
+                      bwk  @(Array.unsafe-nth &info4 3)
+                      mabs (Int.abs mcod)]
+                  (do
+                    (when (> bwk 0) (set! woke? true))
+                    (if (and (Uint32.= lo32 ff) (and (Uint32.= hi32 ff) (> mcod 0)))
+                      ;; 100%-solid uniform-material brick -> fold inline into `FOLD_BIT` (`0` RingPool slots!)
+                      (PdeGrid.set-brick-solid-mask! pg bx by bz ff ff mabs)
+                      (do
+                        ;; Partial cut-cell brick (or mixed-material solid brick like Gold thermal pin in Basalt wall!)
+                        (if (and (Uint32.= lo32 ff) (Uint32.= hi32 ff))
+                          ;; Force unfolded so mixed per-voxel materials (`Gold` vs `Basalt`) stay distinct in `mat-pool`!
+                          (let [pid (PyramidBlas64.ensure-unfolded-brick! blas (PdeGrid.pool pg) bx by bz false)]
+                            (when (> pid 0)
+                              (let [hb  (* pid 8)
+                                    hdr (PyramidBlas64.headers blas)]
+                                (do
+                                  (Array.aset! hdr (+ hb 0) ff)
+                                  (Array.aset! hdr (+ hb 1) ff)
+                                  (Array.aset! hdr (+ hb 2) ff)
+                                  (Array.aset! hdr (+ hb 3) ff)
+                                  (Array.aset! hdr (+ hb 4) uz)
+                                  (Array.aset! hdr (+ hb 5) uz)
+                                  (tmv-patm-sync-bmats-c
+                                    (cpde-u8-arr-ptr (PdeGrid.mat-pool pg))
+                                    (cpde-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+                                    (cpde-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                    pid bx by bz)))))
+                          (do
+                            (PdeGrid.set-brick-solid-mask! pg bx by bz lo32 hi32 mabs)
+                            (let [bi (PyramidBlas64.brick-index blas bx by bz)
+                                  sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+                              (when (and (not (Uint32.= sl uz)) (not (cblas-fold? sl)))
+                                (tmv-patm-sync-bmats-c
+                                  (cpde-u8-arr-ptr (PdeGrid.mat-pool pg))
+                                  (cpde-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+                                  (cpde-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                  (cblas-payload-int sl) bx by bz)))))))))))))
+        (tmv-patm-copy-u8!
+          (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+          (cpde-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+          32768)
+        (when (and woke? @(PdeAtmosGrid.has-gas atm))
+          (do
+            (PdeAtmosGrid.set-awake! atm true)
+            (PdeAtmosGrid.set-calm-ticks! atm 0)
+            (PdeAtmosGrid.set-gpu-dirty! atm true))))))
+
+  ;; Flood-fill pressurize an enclosed cavity starting from `(sx, sy, sz)` up to `max-rad`!
+  (defn flood-pressurize! [atm sx sy sz max-rad mode-kind target-kpa temp-k]
+    (let [nc (tmv-patm-bfs-c
+               (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+               (cpde-u8-arr-ptr (PdeAtmosGrid.vis-scratch atm))
+               (cblas-int-arr-ptr (PdeAtmosGrid.bfs-queue atm))
+               sx sy sz max-rad)]
+      (if (<= nc 0)
+        0
+        (let [pg      (PdeAtmosGrid.pgrid atm)
+              q       (PdeAtmosGrid.bfs-queue atm)
+              nt-targ (/ (* target-kpa 1000.0) (* 8.3144626 temp-k))]
+          (do
+            (for [i 0 nc]
+              (let [id     @(Array.unsafe-nth q i)
+                    vx     (Int.bit-and id 31)
+                    vy     (Int.bit-and (Int.bit-shift-right id 5) 31)
+                    vz     (Int.bit-and (Int.bit-shift-right id 10) 31)
+                    nt-cur (PdeGrid.get-val pg 0 vx vy vz)]
+                (when (< nt-cur nt-targ)
+                  (let [dn    (- nt-targ nt-cur)
+                        t-old (PdeGrid.get-val pg 4 vx vy vz)
+                        t-mix (/ (+ (* nt-cur t-old) (* dn temp-k)) nt-targ)]
+                    (do
+                      (PdeGrid.set-val! pg 0 vx vy vz nt-targ)
+                      (if (= mode-kind 3) ;; 3 = SS13 Purple Plasma + O2
+                        (do
+                          (PdeGrid.set-val! pg 1 vx vy vz (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.44 dn)))
+                          (PdeGrid.set-val! pg 3 vx vy vz (+ (PdeGrid.get-val pg 3 vx vy vz) (* 0.34 dn))))
+                        (PdeGrid.set-val! pg 1 vx vy vz (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.21 dn))))
+                      (PdeGrid.set-val! pg 4 vx vy vz t-mix))))))
+            (refresh-telemetry! atm)
+            (PdeAtmosGrid.set-awake! atm true)
+            (PdeAtmosGrid.set-calm-ticks! atm 0)
+            (PdeAtmosGrid.set-gpu-dirty! atm true)
+            nc)))))
+
+  ;; Inject a spherical gas / steam / SS13 Purple Plasma puff at `(cx, cy, cz)`!
+  (defn inject-sphere! [atm cx cy cz rad mode-kind add-kpa temp-k]
+    (let [pg      (PdeAtmosGrid.pgrid atm)
+          sol     (PdeAtmosGrid.prev-solid atm)
+          x0      (Int.clamp 1 30 (Double.to-int (Double.floor (- (- cx rad) 1.0))))
+          x1      (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ cx rad) 1.0))))
+          y0      (Int.clamp 1 30 (Double.to-int (Double.floor (- (- cy rad) 1.0))))
+          y1      (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ cy rad) 1.0))))
+          z0      (Int.clamp 1 30 (Double.to-int (Double.floor (- (- cz rad) 1.0))))
+          z1      (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ cz rad) 1.0))))
+          r2      (* rad rad)
+          zb      (Byte.from-int 0)
+          touched 0]
+      (do
+        (for [vz z0 (+ z1 1)]
+          (for [vy y0 (+ y1 1)]
+            (for [vx x0 (+ x1 1)]
+              (let [dx (- (+ (Double.from-int vx) 0.5) cx)
+                    dy (- (+ (Double.from-int vy) 0.5) cy)
+                    dz (- (+ (Double.from-int vz) 0.5) cz)
+                    d2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))]
+                (when (<= d2 r2)
+                  (let [id (+ (* (+ (* vz 32) vy) 32) vx)]
+                    (when (Byte.= @(Array.unsafe-nth sol id) zb)
+                      (let [fall (- 1.0 (* 0.45 (/ d2 (+ r2 0.0001))))
+                            dn   (/ (* (* add-kpa 1000.0) fall) (* 8.3144626 temp-k))]
+                        (when (> dn 0.0)
+                          (let [rold   (PdeGrid.get-val pg 0 vx vy vz)
+                                told   (PdeGrid.get-val pg 4 vx vy vz)
+                                rnew   (min 2500.0 (+ rold dn))
+                                dn-eff (max 0.0 (- rnew rold))
+                                tmix   (if (> rnew 0.000001) (/ (+ (* rold told) (* dn-eff temp-k)) rnew) temp-k)]
+                            (when (> dn-eff 0.0)
+                              (do
+                                (PdeGrid.set-val! pg 0 vx vy vz rnew)
+                                (if (= mode-kind 2) ;; 2 = Steam
+                                  (PdeGrid.set-val! pg 2 vx vy vz (min rnew (+ (PdeGrid.get-val pg 2 vx vy vz) dn-eff)))
+                                  (if (= mode-kind 3) ;; 3 = Pure SS13 Purple Plasma (requires O2 from Air/J + >650 K spark to burn!)
+                                    (PdeGrid.set-val! pg 3 vx vy vz (min rnew (+ (PdeGrid.get-val pg 3 vx vy vz) dn-eff)))
+                                    (PdeGrid.set-val! pg 1 vx vy vz (min rnew (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.21 dn-eff))))))
+                                (PdeGrid.set-val! pg 4 vx vy vz tmix)
+                                (set! touched (+ touched 1))))))))))))))
+        (when (> touched 0)
+          (do
+            ;; Pre-wake a +4-cell (1-brick) halo across all octants on Frame 0 so multi-substep supersonic
+            ;; Sedov-Taylor expansion never stalls for a frame at `4x4x4` brick boundaries (`x/y/z = 8,12,16,20,24`)!
+            (PdeGrid.wake-box! pg
+              (max 1 (- x0 4)) (min 30 (+ x1 4))
+              (max 1 (- y0 4)) (min 30 (+ y1 4))
+              (max 1 (- z0 4)) (min 30 (+ z1 4)))
+            (refresh-telemetry! atm)
+            (PdeAtmosGrid.set-awake! atm true)
+            (PdeAtmosGrid.set-calm-ticks! atm 0)
+            (PdeAtmosGrid.set-gpu-dirty! atm true)))
+        touched)))
+
+  ;; Ignite / heat open gas cells inside sphere `(cx, cy, cz, rad)` to `target-temp-k`!
+  (defn spark-sphere! [atm cx cy cz rad target-temp-k]
+    (let [pg      (PdeAtmosGrid.pgrid atm)
+          sol     (PdeAtmosGrid.prev-solid atm)
+          x0      (Int.clamp 1 30 (Double.to-int (Double.floor (- (- cx rad) 1.0))))
+          x1      (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ cx rad) 1.0))))
+          y0      (Int.clamp 1 30 (Double.to-int (Double.floor (- (- cy rad) 1.0))))
+          y1      (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ cy rad) 1.0))))
+          z0      (Int.clamp 1 30 (Double.to-int (Double.floor (- (- cz rad) 1.0))))
+          z1      (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ cz rad) 1.0))))
+          r2      (* rad rad)
+          zb      (Byte.from-int 0)
+          sparked 0]
+      (do
+        (for [vz z0 (+ z1 1)]
+          (for [vy y0 (+ y1 1)]
+            (for [vx x0 (+ x1 1)]
+              (let [dx (- (+ (Double.from-int vx) 0.5) cx)
+                    dy (- (+ (Double.from-int vy) 0.5) cy)
+                    dz (- (+ (Double.from-int vz) 0.5) cz)]
+                (when (<= (+ (* dx dx) (+ (* dy dy) (* dz dz))) r2)
+                  (let [id (+ (* (+ (* vz 32) vy) 32) vx)]
+                    (when (Byte.= @(Array.unsafe-nth sol id) zb)
+                      (let [rho  (PdeGrid.get-val pg 0 vx vy vz)
+                            tcur (PdeGrid.get-val pg 4 vx vy vz)]
+                        (when (and (> rho 0.0002) (< tcur target-temp-k))
+                          (do
+                            (PdeGrid.set-val! pg 4 vx vy vz target-temp-k)
+                            (set! sparked (+ sparked 1))))))))))))
+        (when (> sparked 0)
+          (do
+            (refresh-telemetry! atm)
+            (PdeAtmosGrid.set-awake! atm true)
+            (PdeAtmosGrid.set-calm-ticks! atm 0)
+            (PdeAtmosGrid.set-gpu-dirty! atm true)))
+        sparked)))
+
+  ;; Detonate a compressible Sedov-Taylor pyroclastic fireball, sustained flame cloud & radial shockwave at `(cx, cy, cz)`!
+  ;;   - Multi-lobe 3D perturbation erupts immediately in asymmetric cauliflower flame plumes (`0` sterile smooth spheres!)
+  ;;   - Seeds live reacting `Plasma + O2` fuel + dense pyrogenic `steam` soot/exhaust so the cloud actively burns & rolls into dark backlit smoke!
+  (defn detonate-fireball! [atm cx cy cz rad peak-kpa peak-temp-k out-vel thermobaric?]
+    (let [pg      (PdeAtmosGrid.pgrid atm)
+          sol     (PdeAtmosGrid.prev-solid atm)
+          r-safe  (max 0.50 rad)
+          r-outer (* r-safe 1.28)
+          x0      (Int.clamp 1 30 (Double.to-int (Double.floor (- (- cx r-outer) 1.0))))
+          x1      (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ cx r-outer) 1.0))))
+          y0      (Int.clamp 1 30 (Double.to-int (Double.floor (- (- cy r-outer) 1.0))))
+          y1      (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ cy r-outer) 1.0))))
+          z0      (Int.clamp 1 30 (Double.to-int (Double.floor (- (- cz r-outer) 1.0))))
+          z1      (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ cz r-outer) 1.0))))
+          zb      (Byte.from-int 0)
+          touched 0]
+      (do
+        (for [vz z0 (+ z1 1)]
+          (for [vy y0 (+ y1 1)]
+            (for [vx x0 (+ x1 1)]
+              (let [fx   (+ (Double.from-int vx) 0.5)
+                    fy   (+ (Double.from-int vy) 0.5)
+                    fz   (+ (Double.from-int vz) 0.5)
+                    dx   (- fx cx)
+                    dy   (- fy cy)
+                    dz   (- fz cz)
+                    dist (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz))))
+                    lobe (+ 1.0
+                            (+ (* 0.20 (* (Double.sin (* fx 1.65)) (Double.cos (* fy 1.45))))
+                               (* 0.15 (Double.cos (- (* fz 1.85) (* fx 1.15))))))
+                    r-lb (* r-safe lobe)]
+                (when (<= dist r-lb)
+                  (let [id (+ (* (+ (* vz 32) vy) 32) vx)]
+                    (when (Byte.= @(Array.unsafe-nth sol id) zb)
+                      (let [u      (Double.clamp 0.0 1.0 (/ dist (max 0.35 r-lb)))
+                            fall   (- 1.0 (* 0.68 (* u u)))
+                            t-fire (+ 480.0 (* (- peak-temp-k 480.0) (* (- 1.0 u) (- 1.0 (* 0.35 u)))))
+                            dn     (/ (* (* peak-kpa 1000.0) fall) (* 8.3144626 (max 320.0 t-fire)))]
+                        (when (> dn 0.0)
+                          (let [rold   (PdeGrid.get-val pg 0 vx vy vz)
+                                told   (PdeGrid.get-val pg 4 vx vy vz)
+                                rnew   (min 3400.0 (+ rold dn))
+                                dn-eff (max 0.0 (- rnew rold))
+                                tmix   (if (> rnew 0.000001)
+                                         (/ (+ (* rold (max told t-fire)) (* dn-eff t-fire)) rnew)
+                                         t-fire)
+                                tfin   (min 4900.0 (max tmix t-fire))]
+                            (do
+                              (PdeGrid.set-val! pg 0 vx vy vz rnew)
+                              (if thermobaric?
+                                (do
+                                  (PdeGrid.set-val! pg 1 vx vy vz (min rnew (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.42 dn-eff))))
+                                  (PdeGrid.set-val! pg 2 vx vy vz (min rnew (+ (PdeGrid.get-val pg 2 vx vy vz) (* 0.95 dn-eff))))
+                                  (PdeGrid.set-val! pg 3 vx vy vz (min rnew (+ (PdeGrid.get-val pg 3 vx vy vz) (* 0.24 dn-eff)))))
+                                (do
+                                  (PdeGrid.set-val! pg 1 vx vy vz (min rnew (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.18 dn-eff))))
+                                  (PdeGrid.set-val! pg 2 vx vy vz (min rnew (+ (PdeGrid.get-val pg 2 vx vy vz) (* 1.15 dn-eff))))))
+                              (PdeGrid.set-val! pg 4 vx vy vz tfin)
+                              (when (> dist 0.12)
+                                (let [inv-d (/ 1.0 dist)
+                                      v-mag (* (* out-vel lobe) (* (+ 0.30 (* 0.70 u)) (- 1.0 (* 0.22 u))))
+                                      nvx   (Double.clamp -350.0 350.0 (+ (PdeGrid.get-val pg 5 vx vy vz) (* (* dx inv-d) v-mag)))
+                                      nvy   (Double.clamp -350.0 350.0 (+ (PdeGrid.get-val pg 6 vx vy vz) (* (* dy inv-d) v-mag)))
+                                      nvz   (Double.clamp -350.0 350.0 (+ (PdeGrid.get-val pg 7 vx vy vz) (* (* dz inv-d) v-mag)))]
+                                  (do
+                                    (PdeGrid.set-val! pg 5 vx vy vz nvx)
+                                    (PdeGrid.set-val! pg 6 vx vy vz nvy)
+                                    (PdeGrid.set-val! pg 7 vx vy vz nvz))))
+                              (set! touched (+ touched 1)))))))))))))
+        (when (> touched 0)
+          (do
+            ;; Pre-wake a +4-cell (1-brick) halo across all octants on Frame 0 so multi-substep supersonic
+            ;; Sedov-Taylor expansion never stalls for a frame at `4x4x4` brick boundaries (`x/y/z = 8,12,16,20,24`)!
+            (PdeGrid.wake-box! pg
+              (max 1 (- x0 4)) (min 30 (+ x1 4))
+              (max 1 (- y0 4)) (min 30 (+ y1 4))
+              (max 1 (- z0 4)) (min 30 (+ z1 4)))
+            (refresh-telemetry! atm)
+            (PdeAtmosGrid.set-awake! atm true)
+            (PdeAtmosGrid.set-calm-ticks! atm 0)
+            (PdeAtmosGrid.set-gpu-dirty! atm true)))
+        touched)))
+
+  ;; Fourier solid-to-gas heat bridge (`Sculpted Gold k = 3.80` ignites sealed SS13 Plasma rooms without breaching!)
+  (defn heat-from-solid-cell! [atm sx sy sz wall-temp-k thermal-k dt]
+    (if (or (not @(PdeAtmosGrid.has-gas atm))
+            (or (<= wall-temp-k 330.0)
+                (or (<= thermal-k 0.000001)
+                    (or (<= dt 0.000001)
+                        (or (< sx 1) (or (> sx 30) (or (< sy 1) (or (> sy 30) (or (< sz 1) (> sz 30))))))))))
+      0
+      (let [pg     (PdeAtmosGrid.pgrid atm)
+            sol    (PdeAtmosGrid.prev-solid atm)
+            alpha  (min 0.68 (* 1.45 (* thermal-k dt)))
+            dx6    [-1 1 0 0 0 0]
+            dy6    [0 0 -1 1 0 0]
+            dz6    [0 0 0 0 -1 1]
+            zb     (Byte.from-int 0)
+            heated 0
+            woke?  false]
+        (do
+          (for [k 0 6]
+            (let [nx (+ sx @(Array.unsafe-nth &dx6 k))
+                  ny (+ sy @(Array.unsafe-nth &dy6 k))
+                  nz (+ sz @(Array.unsafe-nth &dz6 k))
+                  id (+ (* (+ (* nz 32) ny) 32) nx)]
+              (when (Byte.= @(Array.unsafe-nth sol id) zb)
+                (let [rho  (PdeGrid.get-val pg 0 nx ny nz)
+                      tgas (PdeGrid.get-val pg 4 nx ny nz)]
+                  (when (and (> (* rho (* 8.3144626 tgas)) 5.0) (> wall-temp-k (+ tgas 2.0)))
+                    (let [dT   (* alpha (- wall-temp-k tgas))
+                          tnew (min 5200.0 (+ tgas dT))]
+                      (do
+                        (PdeGrid.set-val! pg 4 nx ny nz tnew)
+                        (when (> tnew @(PdeAtmosGrid.peak-temp atm))
+                          (PdeAtmosGrid.set-peak-temp! atm tnew))
+                        (let [pkpa (* 0.001 (* rho (* 8.3144626 tnew)))]
+                          (when (> pkpa @(PdeAtmosGrid.peak-pres atm))
+                            (PdeAtmosGrid.set-peak-pres! atm pkpa)))
+                        (when (> dT 1.0) (set! woke? true))
+                        (set! heated (+ heated 1)))))))))
+          (when woke?
+            (do
+              (PdeAtmosGrid.set-awake! atm true)
+              (PdeAtmosGrid.set-calm-ticks! atm 0)
+              (PdeAtmosGrid.set-gpu-dirty! atm true)))
+          heated))))
+
+  (defn box-has-gas? [atm rx ry rz hd]
+    (if (not @(PdeAtmosGrid.has-gas atm))
+      false
+      (let [cs    @(PdeAtmosGrid.cs atm)
+            invc  (/ 1.0 (max (Double.pow 10.0 -295.0) cs))
+            x0    (Int.clamp 0 31 (Double.to-int (Double.floor (+ (* (- rx hd) invc) 15.0))))
+            x1    (Int.clamp 0 31 (Double.to-int (Double.ceil  (+ (* (+ rx hd) invc) 17.0))))
+            y0    (Int.clamp 0 31 (Double.to-int (Double.floor (+ (* (- ry hd) invc) 15.0))))
+            y1    (Int.clamp 0 31 (Double.to-int (Double.ceil  (+ (* (+ ry hd) invc) 17.0))))
+            z0    (Int.clamp 0 31 (Double.to-int (Double.floor (+ (* (- rz hd) invc) 15.0))))
+            z1    (Int.clamp 0 31 (Double.to-int (Double.ceil  (+ (* (+ rz hd) invc) 17.0))))
+            found false]
+        (do
+          (for [vz z0 (+ z1 1)]
+            (for [vy y0 (+ y1 1)]
+              (for [vx x0 (+ x1 1)]
+                (when (and (not found) (> (cell-pres-kpa atm vx vy vz) 0.005))
+                  (set! found true)))))
+          found))))
+
+  (defn inject-moving-wall! [atm dyn-owner-id v-rel w-rel c-rel dt]
+    (if (not @(PdeAtmosGrid.has-gas atm))
+      0
+      (let [pg   (PdeAtmosGrid.pgrid atm)
+            blas (PdeGrid.blas pg)
+            woke (tmv-patm-moving-wall-c
+                   (cslab-arr-ptr (PyramidBlas64.dir blas))
+                   (cslab-arr-ptr (PyramidBlas64.headers blas))
+                   (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+                   (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+                   (cpde-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
+                   @(PdeAtmosGrid.cs atm) dyn-owner-id
+                   @(Vector3.x v-rel) @(Vector3.y v-rel) @(Vector3.z v-rel)
+                   @(Vector3.x w-rel) @(Vector3.y w-rel) @(Vector3.z w-rel)
+                   @(Vector3.x c-rel) @(Vector3.y c-rel) @(Vector3.z c-rel)
+                   dt)]
+        (do
+          (when (> woke 0)
+            (do
+              (PdeAtmosGrid.set-awake! atm true)
+              (PdeAtmosGrid.set-calm-ticks! atm 0)
+              (PdeAtmosGrid.set-gpu-dirty! atm true)))
+          woke))))
+
+  ;; Sample gas pressure (`kPa`) at volume-local point `(rx, ry, rz)` (`0.0` if outside `[1..30]^3` or dry)
+  (defn sample-pres-at-local [atm rx ry rz]
+    (if (not @(PdeAtmosGrid.has-gas atm))
+      0.0
+      (let [cs   @(PdeAtmosGrid.cs atm)
+            invc (/ 1.0 (max (Double.pow 10.0 -295.0) cs))
+            vx   (Double.to-int (Double.floor (+ (* rx invc) 16.0)))
+            vy   (Double.to-int (Double.floor (+ (* ry invc) 16.0)))
+            vz   (Double.to-int (Double.floor (+ (* rz invc) 16.0)))]
+        (if (or (< vx 1) (or (> vx 30) (or (< vy 1) (or (> vy 30) (or (< vz 1) (> vz 30))))))
+          0.0
+          (cell-pres-kpa atm vx vy vz)))))
+
+  ;; Mole-conserving 3D swept aerodynamic bow-shock, wake tunnel evacuation, Karman vortex shedding & 6-DOF spin swirl!
+  ;; Writes `[max_core_pkpa, max_core_temp_k, max_core_soot]` into `out-cloud3` so projectiles traversing ANY fiery or
+  ;; smoky cloud (even low-pressure lingering fireballs 20+ seconds after detonation!) latch full exit-blowout streamers!
+  (defn impart-swept-wake-ex! [atm dyn-owner-id c-rel v-rel w-rel r-phys dt fluid-mode out-cloud3]
+    (do
+      (while (< (Array.length out-cloud3) 3)
+        (Array.push-back! out-cloud3 0.0))
+      (Array.aset! out-cloud3 0 0.0)
+      (Array.aset! out-cloud3 1 0.0)
+      (Array.aset! out-cloud3 2 0.0)
+      (if (or (not @(PdeAtmosGrid.has-gas atm)) (<= dt 0.00001))
+        0
+        (let [cs      @(PdeAtmosGrid.cs atm)
+              tiny    (Double.pow 10.0 -295.0)
+              invc    (/ 1.0 (max tiny cs))
+              r-rat   (* r-phys invc)
+              v-mag   (Vector3.mag v-rel)
+              w-rim   (* (Vector3.mag w-rel) r-phys)]
+          (if (or (< r-rat 0.14) (and (< v-mag (* 0.32 cs)) (< w-rim (* 0.35 cs))))
+            0
+            (let [sw-dt  (min (* dt 1.45) (/ (* 7.5 cs) (max tiny v-mag)))
+                  c0     (Vector3.sub c-rel &(Vector3.mul v-rel sw-dt))
+                  r-core (Double.clamp 2.25 6.2 (max 2.25 (* r-rat 1.62)))
+                  r-out  (min 9.8 (+ r-core (max 2.95 (* 0.96 r-core))))
+                  blk-f  (Double.clamp 0.45 0.98 (/ r-rat 0.65))
+                  mid    (Vector3.mul &(Vector3.add &c0 c-rel) 0.5)
+                  h-cor  (+ (* 0.5 (Vector3.mag &(Vector3.sub c-rel &c0))) (* (* 1.18 r-core) cs))]
+              (if (not (box-has-gas? atm @(Vector3.x &mid) @(Vector3.y &mid) @(Vector3.z &mid) h-cor))
+                0
+                (let [pad   (+ r-out 0.65)
+                      x0    (Int.clamp 1 30 (Double.to-int (Double.floor (- (+ (* (min @(Vector3.x &c0) @(Vector3.x c-rel)) invc) 16.0) pad))))
+                      x1    (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ (* (max @(Vector3.x &c0) @(Vector3.x c-rel)) invc) 16.0) pad))))
+                      y0    (Int.clamp 1 30 (Double.to-int (Double.floor (- (+ (* (min @(Vector3.y &c0) @(Vector3.y c-rel)) invc) 16.0) pad))))
+                      y1    (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ (* (max @(Vector3.y &c0) @(Vector3.y c-rel)) invc) 16.0) pad))))
+                      z0    (Int.clamp 1 30 (Double.to-int (Double.floor (- (+ (* (min @(Vector3.z &c0) @(Vector3.z c-rel)) invc) 16.0) pad))))
+                      z1    (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ (* (max @(Vector3.z &c0) @(Vector3.z c-rel)) invc) 16.0) pad))))
+                      pg    (PdeAtmosGrid.pgrid atm)
+                      blas  (PdeGrid.blas pg)]
+                  (do
+                    (PdeGrid.wake-box! pg x0 x1 y0 y1 z0 z1)
+                    (let [nt (tmv-patm-swept-wake-c
+                               (cslab-arr-ptr (PyramidBlas64.dir blas))
+                               (cslab-arr-ptr (PyramidBlas64.headers blas))
+                               (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+                               (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+                               (cpde-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
+                               cs dyn-owner-id fluid-mode
+                               x0 x1 y0 y1 z0 z1
+                               @(Vector3.x &c0)   @(Vector3.y &c0)   @(Vector3.z &c0)
+                               @(Vector3.x c-rel) @(Vector3.y c-rel) @(Vector3.z c-rel)
+                               @(Vector3.x v-rel) @(Vector3.y v-rel) @(Vector3.z v-rel)
+                               @(Vector3.x w-rel) @(Vector3.y w-rel) @(Vector3.z w-rel)
+                               r-core r-out blk-f
+                               (cblas-dbl-arr-ptr out-cloud3))]
+                      (do
+                        (when (> nt 0)
+                          (do
+                            (PdeAtmosGrid.set-awake! atm true)
+                            (PdeAtmosGrid.set-calm-ticks! atm 0)
+                            (PdeAtmosGrid.set-gpu-dirty! atm true)))
+                        nt)))))))))))
+
+  (defn impart-swept-wake! [atm dyn-owner-id c-rel v-rel w-rel r-phys dt fluid-mode]
+    (let [cloud3 [0.0 0.0 0.0]]
+      (impart-swept-wake-ex! atm dyn-owner-id c-rel v-rel w-rel r-phys dt fluid-mode &cloud3)))
+
+  ;; Continuous 3D capsule-swept flame-core + dark-charcoal-soot exit blowout streamer `[g0 -> g1]`!
+  ;; Sweeps the full frame segment `[g0 .. g1]` (0 discrete polka-dot gaps at any projectile speed!) with an
+  ;; incandescent `temp-k` inner flame tongue wrapped in an expansion-cooled `~465 K` rolling charcoal-soot sleeve!
+  (defn shed-swept-wake-streamer! [atm g0x g0y g0z g1x g1y g1z rad add-kpa temp-k vel-rel spin-seed]
+    (let [pg      (PdeAtmosGrid.pgrid atm)
+          sol     (PdeAtmosGrid.prev-solid atm)
+          cs      (max (Double.pow 10.0 -295.0) @(PdeAtmosGrid.cs atm))
+          inv-vsc (/ 1.0 (* 0.06 cs))
+          r-safe  (Double.clamp 1.35 5.6 rad)
+          r-pad   (* r-safe 1.32)
+          t-safe  (Double.clamp 340.0 2450.0 temp-k)
+          sx      (- g1x g0x)
+          sy      (- g1y g0y)
+          sz      (- g1z g0z)
+          seg2    (+ (* sx sx) (+ (* sy sy) (* sz sz)))
+          v-spd   (Vector3.mag vel-rel)
+          vhat    (if (> v-spd 0.00001) (Vector3.mul vel-rel (/ 1.0 v-spd)) (Vector3.init 0.0 1.0 0.0))
+          x0      (Int.clamp 1 30 (Double.to-int (Double.floor (- (min g0x g1x) r-pad))))
+          x1      (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (max g0x g1x) r-pad))))
+          y0      (Int.clamp 1 30 (Double.to-int (Double.floor (- (min g0y g1y) r-pad))))
+          y1      (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (max g0y g1y) r-pad))))
+          z0      (Int.clamp 1 30 (Double.to-int (Double.floor (- (min g0z g1z) r-pad))))
+          z1      (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (max g0z g1z) r-pad))))
+          zb      (Byte.from-int 0)
+          touched 0]
+      (do
+        (for [vz z0 (+ z1 1)]
+          (for [vy y0 (+ y1 1)]
+            (for [vx x0 (+ x1 1)]
+              (let [fx   (+ (Double.from-int vx) 0.5)
+                    fy   (+ (Double.from-int vy) 0.5)
+                    fz   (+ (Double.from-int vz) 0.5)
+                    tau  (if (> seg2 0.000001)
+                           (Double.clamp 0.0 1.0 (/ (+ (* (- fx g0x) sx) (+ (* (- fy g0y) sy) (* (- fz g0z) sz))) seg2))
+                           1.0)
+                    qx   (+ g0x (* tau sx))
+                    qy   (+ g0y (* tau sy))
+                    qz   (+ g0z (* tau sz))
+                    dx   (- fx qx)
+                    dy   (- fy qy)
+                    dz   (- fz qz)
+                    dist (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz))))
+                    lobe (+ 1.0
+                            (+ (* 0.24 (* (Double.sin (+ (* fx 1.75) spin-seed)) (Double.cos (* fy 1.55))))
+                               (* 0.18 (Double.cos (- (* fz 1.95) spin-seed)))))
+                    r-lb (* r-safe lobe)]
+                (when (<= dist r-lb)
+                  (let [id (+ (* (+ (* vz 32) vy) 32) vx)]
+                    (when (Byte.= @(Array.unsafe-nth sol id) zb)
+                      (let [u     (Double.clamp 0.0 1.0 (/ dist (max 0.30 r-lb)))
+                            fall  (- 1.0 (* 0.68 (* u u)))
+                            ;; Dual-zone profile: incandescent flame core (`u < 0.48`) wrapped in `~465 K` dark charcoal-soot billows!
+                            t-loc (if (> t-safe 475.0)
+                                    (+ 465.0 (* (- t-safe 465.0) (Double.clamp 0.0 1.0 (- 1.0 (* 1.55 (max 0.0 (- u 0.36)))))))
+                                    t-safe)
+                            m-rho (/ (* 165.0 1000.0) (* 8.3144626 (max 340.0 t-loc)))
+                            rold  (PdeGrid.get-val pg 0 vx vy vz)]
+                        (when (< rold m-rho)
+                          (let [dn     (/ (* (* (min 155.0 add-kpa) 1000.0) fall) (* 8.3144626 (max 340.0 t-loc)))
+                                rnew   (min m-rho (+ rold dn))
+                                dn-eff (max 0.0 (- rnew rold))]
+                            (when (> dn-eff 0.0001)
+                              (let [told (PdeGrid.get-val pg 4 vx vy vz)
+                                    tmix (if (> rold 0.001)
+                                           (/ (+ (* rold (max 280.0 told)) (* dn-eff t-loc)) rnew)
+                                           t-loc)
+                                    dvec (Vector3.init dx dy dz)
+                                    swrl (if (> dist 0.15)
+                                           (Vector3.mul &(Vector3.cross &vhat &(Vector3.mul &dvec (/ 1.0 dist))) (* 0.36 v-spd))
+                                           (Vector3.zero))
+                                    radv (if (> dist 0.15)
+                                           (Vector3.mul &dvec (* (/ 0.28 dist) v-spd))
+                                           (Vector3.zero))
+                                    utgt (Vector3.mul &(Vector3.add &(Vector3.mul vel-rel 0.68) &(Vector3.add &swrl &radv)) inv-vsc)
+                                    nvx  (Double.clamp -335.0 335.0 (+ (* 0.38 (PdeGrid.get-val pg 5 vx vy vz)) (* 0.62 @(Vector3.x &utgt))))
+                                    nvy  (Double.clamp -335.0 335.0 (+ (* 0.38 (PdeGrid.get-val pg 6 vx vy vz)) (* 0.62 @(Vector3.y &utgt))))
+                                    nvz  (Double.clamp -335.0 335.0 (+ (* 0.38 (PdeGrid.get-val pg 7 vx vy vz)) (* 0.62 @(Vector3.z &utgt))))]
+                                (do
+                                  (PdeGrid.set-val! pg 0 vx vy vz rnew)
+                                  (PdeGrid.set-val! pg 1 vx vy vz (min rnew (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.16 dn-eff))))
+                                  (PdeGrid.set-val! pg 2 vx vy vz (min rnew (+ (PdeGrid.get-val pg 2 vx vy vz) (* 1.45 dn-eff))))
+                                  (when (> t-loc 880.0)
+                                    (PdeGrid.set-val! pg 3 vx vy vz (min rnew (+ (PdeGrid.get-val pg 3 vx vy vz) (* 0.14 dn-eff)))))
+                                  (PdeGrid.set-val! pg 4 vx vy vz (min 2650.0 tmix))
+                                  (PdeGrid.set-val! pg 5 vx vy vz nvx)
+                                  (PdeGrid.set-val! pg 6 vx vy vz nvy)
+                                  (PdeGrid.set-val! pg 7 vx vy vz nvz)
+                                  (set! touched (+ touched 1)))))))))))))))
+        (when (> touched 0)
+          (do
+            (PdeGrid.wake-box! pg
+              (max 1 (- x0 3)) (min 30 (+ x1 3))
+              (max 1 (- y0 3)) (min 30 (+ y1 3))
+              (max 1 (- z0 3)) (min 30 (+ z1 3)))
+            (refresh-telemetry! atm)
+            (PdeAtmosGrid.set-awake! atm true)
+            (PdeAtmosGrid.set-calm-ticks! atm 0)
+            (PdeAtmosGrid.set-gpu-dirty! atm true)))
+        touched)))
+
+  (defn shed-wake-streamer! [atm cx cy cz rad add-kpa temp-k vel-rel spin-seed]
+    (shed-swept-wake-streamer! atm cx cy cz cx cy cz rad add-kpa temp-k vel-rel spin-seed))
+
+  ;; 3D Dielectric Breakdown Lightning & Variable-Conductivity Ohm/Joule Circuit Discharge!
+  ;;   1. Syncs solid conductors (`Gold=1.0`, `Obsidian=0.14`, `Crystal=0.18..0.32`), Basalt insulators (`0.0`),
+  ;;      and turbulent dielectric streamer speed `F(x)` into `carp-pde` `egrid`.
+  ;;   2. Runs `(PdeGrid.solve-eikonal! eg 0 1 16 true)` to find the 3D minimum-impedance breakdown path around
+  ;;      Basalt walls and onto Gold lightning rods / ionized plasma clouds!
+  ;;   3. Runs `(PdeGrid.solve-poisson! eg 0 -1 1 true 96 0.92)` across the `[Solid Conductor + Streamer]` network!
+  ;;   4. Evaluates `I^2 * R` Joule heating (`joule-solid[32768]` for solid BLAS heating/melting, `+3,000 K` gas
+  ;;      superheating -> `P = rho * R * T` thunderclap shockwave & SS13 Plasma fire, and volumetric `arc-glow[32768]`)!
+  (defn discharge-electric! [atm sx sy sz hx hy hz voltage-v]
+    (let [pg    (PdeAtmosGrid.pgrid atm)
+          eg    (PdeAtmosGrid.egrid atm)
+          pblas (PdeGrid.blas pg)
+          eblas (PdeGrid.blas eg)
+          gc    (PdeAtmosGrid.ground-cell atm)
+          ugx   @(Array.unsafe-nth gc 0)
+          ugy   @(Array.unsafe-nth gc 1)
+          ugz   @(Array.unsafe-nth gc 2)
+          zseq  (+ @(PdeAtmosGrid.zap-seq atm) 1)
+          pins7 [0 0 0 0 0 0 0]
+          st3   [0.0 0.0 0.0]]
+      (do
+        (PdeAtmosGrid.set-zap-seq! atm zseq)
+        (PdeGrid.wake-box! eg 0 31 0 31 0 31)
+        (tmv-patm-prep-electro-c
+          (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+          (cpde-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+          (cslab-arr-ptr (PyramidBlas64.dir pblas))
+          (cslab-arr-ptr (PyramidBlas64.headers pblas))
+          (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+          (cslab-arr-ptr (PyramidBlas64.dir eblas))
+          (cslab-arr-ptr (PyramidBlas64.headers eblas))
+          (cpde-flt-arr-ptr (PdeGrid.src-buf eg))
+          (cpde-flt-arr-ptr (PdeGrid.dst-buf eg))
+          (cpde-u8-arr-ptr (PdeGrid.mat-pool eg))
+          (cpde-flt-arr-ptr (PdeGrid.mat-lut eg))
+          (cpde-u8-arr-ptr (PdeAtmosGrid.vis-scratch atm))
+          (cblas-int-arr-ptr (PdeAtmosGrid.bfs-queue atm))
+          sx sy sz hx hy hz ugx ugy ugz zseq
+          (cblas-int-arr-ptr &pins7))
+
+        (when (> @(Array.unsafe-nth &pins7 6) 0)
+          (ignore (PdeGrid.solve-eikonal! eg 0 1 16 true)))
+
+        (ignore (tmv-patm-trace-streamer-c
+                  (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+                  (cslab-arr-ptr (PyramidBlas64.dir eblas))
+                  (cslab-arr-ptr (PyramidBlas64.headers eblas))
+                  (cpde-flt-arr-ptr (PdeGrid.src-buf eg))
+                  (cpde-flt-arr-ptr (PdeGrid.dst-buf eg))
+                  (cpde-u8-arr-ptr (PdeGrid.mat-pool eg))
+                  (cpde-flt-arr-ptr (PdeAtmosGrid.arc-glow atm))
+                  sx sy sz (cblas-int-arr-ptr &pins7) voltage-v))
+
+        (ignore (PdeGrid.solve-poisson-pcg! eg 0 -1 1 true 24 0.005))
+
+        (tmv-patm-apply-joule-c
+          (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+          (cslab-arr-ptr (PyramidBlas64.dir eblas))
+          (cslab-arr-ptr (PyramidBlas64.headers eblas))
+          (cpde-flt-arr-ptr (PdeGrid.src-buf eg))
+          (cpde-u8-arr-ptr (PdeGrid.mat-pool eg))
+          (cpde-flt-arr-ptr (PdeGrid.mat-lut eg))
+          (cslab-arr-ptr (PyramidBlas64.dir pblas))
+          (cslab-arr-ptr (PyramidBlas64.headers pblas))
+          (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+          (cpde-flt-arr-ptr (PdeGrid.dst-buf pg))
+          (cpde-flt-arr-ptr (PdeAtmosGrid.joule-solid atm))
+          (cpde-flt-arr-ptr (PdeAtmosGrid.arc-glow atm))
+          (cblas-dbl-arr-ptr &st3))
+
+        (refresh-telemetry! atm)
+        (PdeAtmosGrid.set-peak-arc! atm @(Array.unsafe-nth &st3 2))
+        (PdeAtmosGrid.set-awake! atm true)
+        (PdeAtmosGrid.set-calm-ticks! atm 0)
+        (PdeAtmosGrid.set-gpu-dirty! atm true)
+        (Double.to-int @(Array.unsafe-nth &st3 0)))))
+
+  ;; Step sparse `4x4x4` `AwakeBrick64` `TmvAtmosPde` (`P = rho * R_GAS * temp` derived live in registers!)
+  ;; plus exponential decay of 3D volumetric Tesla / lightning `arc-glow`!
+  (defn step! [atm dt vacuum-rim?]
+    (do
+      (for [i 0 192]
+        (do
+          (Array.aset! (PdeAtmosGrid.dyn-force atm)  i 0.0f)
+          (Array.aset! (PdeAtmosGrid.dyn-torque atm) i 0.0f)))
+      (when (> @(PdeAtmosGrid.peak-arc atm) 0.0)
+        (let [narc (tmv-patm-decay-arc-c
+                     (cpde-flt-arr-ptr (PdeAtmosGrid.arc-glow atm))
+                     (min 0.05 (max 0.0 dt)))]
+          (do
+            (PdeAtmosGrid.set-peak-arc! atm narc)
+            (PdeAtmosGrid.set-gpu-dirty! atm true))))
+      (if (or (not @(PdeAtmosGrid.awake atm)) (<= dt 0.00001))
+        0
+        (if (not @(PdeAtmosGrid.has-gas atm))
+          (do
+            (when (<= @(PdeAtmosGrid.peak-arc atm) 0.01)
+              (do
+                (PdeAtmosGrid.set-awake! atm false)
+                (PdeAtmosGrid.set-calm-ticks! atm 0)))
+            0)
+          ;; Declarative `(cfl-speed! ...)` adaptive substepping (`TmvAtmosPde.step-cfl-cpu!`):
+          ;; wispy plumes & micro/bullet-time frames drop to `1-2` substeps, room-temp gas takes `5` at 60 FPS,
+          ;; and `3,000+ K` Sedov-Taylor / SS13 plasma fireballs automatically refine up to `14` safe CFL substeps!
+          (let [pg     (PdeAtmosGrid.pgrid atm)
+                blas   (PdeGrid.blas pg)
+                na-pre (PdeGrid.active-brick-count pg)
+                dt-cap (if (> na-pre 240) 0.0108 (if (> na-pre 130) 0.0144 0.0252))
+                dt-cl  (min dt-cap dt)
+                params [8.3144626 35.7 2050.0 95.0 25016.0 0.06 22.0 0.55]
+                n-sub  (TmvAtmosPde.step-cfl-cpu! pg &params dt-cl 0.80 14)
+                st5    [0.0 0.0 0.0 0.0 0.0]]
+            (do
+              (let [act (PyramidBlas64.compact-active-bricks blas)
+                    na  (Array.length &act)]
+                (tmv-patm-post-step-c
+                  (cslab-arr-ptr (PyramidBlas64.dir blas))
+                  (cslab-arr-ptr (PyramidBlas64.headers blas))
+                  (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+                  (cblas-int-arr-ptr &act) na
+                  (cpde-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
+                  @(PdeAtmosGrid.cs atm)
+                  (if vacuum-rim? 1 0)
+                  (cpde-flt-arr-ptr (PdeAtmosGrid.dyn-force atm))
+                  (cpde-flt-arr-ptr (PdeAtmosGrid.dyn-torque atm))
+                  (cblas-dbl-arr-ptr &st5)))
+              (let [pkpa  @(Array.unsafe-nth &st5 0)
+                    ptk   @(Array.unsafe-nth &st5 1)
+                    pspd  @(Array.unsafe-nth &st5 2)
+                    hgas  (> @(Array.unsafe-nth &st5 3) 0.5)
+                    afire (> @(Array.unsafe-nth &st5 4) 0.5)
+                    aarc  (> @(PdeAtmosGrid.peak-arc atm) 0.01)]
+                (do
+                  (PdeAtmosGrid.set-peak-pres!  atm pkpa)
+                  (PdeAtmosGrid.set-peak-temp!  atm ptk)
+                  (PdeAtmosGrid.set-peak-speed! atm pspd)
+                  (PdeAtmosGrid.set-has-gas!    atm hgas)
+                  (PdeAtmosGrid.set-gpu-dirty!  atm true)
+                  (if (and (not hgas) (not aarc))
+                    (do
+                      (PdeAtmosGrid.set-awake! atm false)
+                      (PdeAtmosGrid.set-calm-ticks! atm 0))
+                    (if (and (< pspd 1.25) (and (not afire) (not aarc)))
+                      (let [ct (+ @(PdeAtmosGrid.calm-ticks atm) 1)]
+                        (do
+                          (PdeAtmosGrid.set-calm-ticks! atm ct)
+                          (when (>= ct 16)
+                            (PdeAtmosGrid.set-awake! atm false))))
+                      (PdeAtmosGrid.set-calm-ticks! atm 0)))
+                  n-sub))))))))
+
+  (defn find-overpressure-rupture-lut! [atm lut rupture-kpa out-rup7]
+    (do
+      (while (< (Array.length out-rup7) 7)
+        (Array.push-back! out-rup7 0.0))
+      (if (not @(PdeAtmosGrid.has-gas atm))
+        false
+        (let [pg   (PdeAtmosGrid.pgrid atm)
+              blas (PdeGrid.blas pg)]
+          (> (tmv-patm-rupture-lut-c
+               (cslab-arr-ptr (PyramidBlas64.dir blas))
+               (cslab-arr-ptr (PyramidBlas64.headers blas))
+               (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+               (cpde-u8-arr-ptr (PdeGrid.mat-pool pg))
+               (cpde-flt-arr-ptr lut)
+               @(PdeAtmosGrid.peak-pres atm)
+               rupture-kpa
+               (cblas-dbl-arr-ptr out-rup7))
+             0)))))
+
+  (defn dyn-recoil! [atm di out-rec6]
+    (do
+      (while (< (Array.length out-rec6) 6)
+        (Array.push-back! out-rec6 0.0))
+      (if (or (< di 0) (>= di 64))
+        (for [k 0 6] (Array.aset! out-rec6 k 0.0))
+        (let [b (* di 3)]
+          (do
+            (Array.aset! out-rec6 0 (cpde-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-force atm)  (+ b 0))))
+            (Array.aset! out-rec6 1 (cpde-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-force atm)  (+ b 1))))
+            (Array.aset! out-rec6 2 (cpde-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-force atm)  (+ b 2))))
+            (Array.aset! out-rec6 3 (cpde-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-torque atm) (+ b 0))))
+            (Array.aset! out-rec6 4 (cpde-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-torque atm) (+ b 1))))
+            (Array.aset! out-rec6 5 (cpde-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-torque atm) (+ b 2)))))))))
+
+  (defn sample-aero! [atm gx gy gz vx vy vz rad-world out-aero6]
+    (do
+      (while (< (Array.length out-aero6) 6)
+        (Array.push-back! out-aero6 0.0))
+      (if (not @(PdeAtmosGrid.has-gas atm))
+        (for [k 0 6] (Array.aset! out-aero6 k 0.0))
+        (let [pg   (PdeAtmosGrid.pgrid atm)
+              blas (PdeGrid.blas pg)]
+          (tmv-patm-sample-aero-c
+            (cslab-arr-ptr (PyramidBlas64.dir blas))
+            (cslab-arr-ptr (PyramidBlas64.headers blas))
+            (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+            (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+            @(PdeAtmosGrid.cs atm)
+            gx gy gz vx vy vz rad-world
+            (cblas-dbl-arr-ptr out-aero6))))))
+
+  (defn pack-gpu-vol! [atm out-words]
+    (let [uz (Uint32.from-long 0l)
+          pg (PdeAtmosGrid.pgrid atm)
+          bl (PdeGrid.blas pg)]
+      (do
+        (while (< (Array.length out-words) 65536)
+          (Array.push-back! out-words uz))
+        (tmv-patm-pack-gpu-c
+          (cslab-arr-ptr (PyramidBlas64.dir bl))
+          (cslab-arr-ptr (PyramidBlas64.headers bl))
+          (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+          (cpde-flt-arr-ptr (PdeAtmosGrid.arc-glow atm))
+          @(PdeAtmosGrid.peak-arc atm)
+          (cslab-arr-ptr out-words))
+        (PdeAtmosGrid.set-gpu-dirty! atm false))))
+)

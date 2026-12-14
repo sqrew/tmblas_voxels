@@ -1,0 +1,162 @@
+;; =============================================================================
+;; tmblas_voxels / src/scene_types.carp
+;; Core Scene Constants, Material Palette, `TmvAcousticPde` & Entity Types
+;; (`DynBody`, `StaticBody`, `FluidParcel`, `AtmosVolume`, `SolidVolume`, `GeodeScene`)
+;; =============================================================================
+
+(load-once "../../carp-csg/csg.carp")
+(load-once "../../carp-tmblas/carp-tmblas.carp")
+(load-once "../../carp-blas-physics/carp-blas-physics.carp")
+(load-once "../../carp-lbm/carp-lbm.carp")
+(load-once "pde_solid.carp")
+
+(use Double)
+(use Vector3)
+(use Quaternion)
+
+;; Material Palette IDs (`mat_u8` in low 8 bits of voxel payload; bit 8..15 = SDF/ao q8)
+;;   1 = Volcanic Basalt        (dark slate-indigo stone)
+;;   2 = Rift Aether Core       (emissive golden-amber sun/core)
+;;   3 = Cyan Grotto Crystal    (emissive bioluminescent cyan)
+;;   4 = Obsidian Altar Stone   (polished dark bronze-black)
+;;   5 = Emerald Shard Vault    (emissive emerald-jade lattice)
+;;   6 = Trans-Planck Relic     (emissive violet-magenta hyper-crystal)
+;;   7 = Sculpted Gold          (warm metallic gold)
+;;   8 = Gilded Amethyst Stone  (low-emission architectural Menger fractal stone)
+
+;; Unified `carp-pde` 3D 19-Point Isotropic Cut-Cell Acoustic / Shockwave PDE
+;; (`:storage :f16` `pack2x16float` = 50% VRAM, 2-stage Shu-Osher `:integrator :rk2`!)
+(defpde TmvAcousticPde
+  [:channels   [u v]
+   :params     [c2 m2 damp]
+   :storage    :f16
+   :integrator :rk2]
+  (let [acc (- (* c2 (laplacian19 u)) (+ (* m2 u) (* damp v)))]
+    (cfl-speed! (* 1.7320508 (sqrt (max 0.0001 c2))))
+    (dt! v acc)
+    (dt! u (+ v (* dt acc)))))
+
+(def TMV_POOL_CAP          32768)
+(def TMV_BASE_NUM_BLAS     7)
+(def TMV_MAX_BLAS_SLOTS    128)
+(def TMV_MAX_DYN_BODIES    52)
+(def TMV_MAX_FLUID_PARCELS 14)
+(def TMV_MAX_ATMOS_VOLS    8)
+(def TMV_MAX_SOLID_VOLS    6)
+(def TMV_ATMOS_ANCHOR_BLAS 0)
+(def TMV_ATMOS_ANCHOR_DAG  1)
+(def TMV_ATMOS_ANCHOR_FREE 2)
+(def TMV_SHARD_DENS        450.0)
+(def TMV_MENGER_EXT        1200.0)
+(def TMV_LAYER_FLUID       16)
+(def TMV_LAYER_MATTER_AND_FLUID 17)
+
+(deftype DynBody [
+  pocket-id     Int
+  is-projectile Bool
+  awake         Bool
+  calm-ticks    Int
+  half-diag     Double
+  wake-timer    Double
+  wake-temp     Double
+  body          BlasRigidBody
+])
+
+(deftype StaticBody [
+  pocket-id Int
+  half-diag Double
+  body      BlasRigidBody
+])
+
+(deftype FluidParcel [
+  pocket-id    Int
+  inst-id      Int
+  blas-id      Int
+  gpu-slot     Int              ;; Persistent `[0..15]` VRAM slot in `parcel_cells_buf`!
+  awake        Bool             ;; `false` when settled calm in a crater (`0` CPU ops & `0` GPU compute workgroups!)
+  slab-dirty   Bool             ;; `true` when active Z-slab needs upload to `parcel_cells_buf`
+  calm-ticks   Int              ;; Consecutive calm grounded ticks toward sleep threshold
+  pos          (Vector3 Double) ;; Pocket-local geometric center (`rot = Identity` -> zero snowglobe spin!)
+  vel          (Vector3 Double) ;; Pocket-local CoM translational velocity
+  sleep-grav   (Vector3 Double) ;; Pocket gravity snapshot at sleep entry (wakes if host shard tumbles!)
+  voxel-size   Double
+  crust-accum  Double
+  dt-accum     Double           ;; Fractional continuum/LBM time accumulator for smooth `< 1x` bullet-time!
+  step-counter Int
+  grid         FvmAleGrid
+])
+
+(deftype AtmosVolume [
+  pocket-id     Int
+  anchor-kind   Int             ;; `0 = PyramidBlas64 (pid, inst-id)`, `1 = HashDag64 Menger`, `2 = Free-Space`
+  inst-id       Int
+  base-blas-id  Int             ;; Original template `blas-id` (`0..6`) for smart airlock dome geometry
+  gpu-slot      Int             ;; Persistent `[0..7]` VRAM slice in `atmos_buf` (`256 KB` / slot)
+  local-pos     (Vector3 Double)
+  local-rot     Quaternion
+  solids-dirty  Bool
+  slot-uploaded Bool
+  is-wake-trail Bool            ;; `true` only for projectile exit-streamer volumes (prevents self-recharging wake timers!)
+  last-touch    Int
+  dt-accum      Double          ;; Fractional FVM gas time accumulator for `< 1x` bullet-time & `> 1x` substepping!
+  grid          PdeAtmosGrid
+])
+
+(deftype SolidVolume [
+  pocket-id    Int
+  inst-id      Int
+  blas-id      Int
+  solids-dirty Bool
+  last-touch   Int
+  dt-accum     Double
+  grid         PdeSolidGrid
+])
+
+(deftype GeodeScene [
+  ring-pool         RingPool
+  blas-list         (Array PyramidBlas64) ;; [0..6] base templates + [7..63] Copy-on-Carve / Fracture / Fluid parcels!
+  blas-dirty        (Array Bool)
+  blas-therm        (Array Bool)          ;; True when `blas-id` carries heated `temp_q7 > 0` solid voxels!
+  blas-therm-accum  (Array Double)        ;; Per-BLAS thermal diffusion time accumulator (`0.048 s` per step)
+  pool-dirty        Bool
+  dirty-pool-slots  (Array Int)           ;; Surgical `288-byte` per-brick WebGPU `RingPool` slot queue (`0.00 MB` full pool re-upload!)
+  dirty-slot-mask   (Array Byte)          ;; `O(1)` `32 KB` per-slot dedup byte mask (`0` linear scans on thermal/brush writes!)
+  gpu-headers       (Array Uint32)        ;; Merged `8 * TMV_POOL_CAP` headers across all active `PyramidBlas64`s
+  dag-pool          HashDagPool64
+  menger-dag        HashDag64
+  dag-inst-id       Int
+  dag-pos           (Vector3 Double)
+  dag-rot           Quaternion
+  dag-body          BlasRigidBody
+  dag-dirty         Bool
+  dag-active        Bool                  ;; `true` when `HashDag64` Menger Megastructure is active (`Key 0` / HUD toggle!)
+  dag-ext           Double                ;; Live world extent of `HashDag64` Menger Sponge (`default 1200.0`, scalable via Scalar Beam!)
+  world             TmblasWorld
+  pock-macro        Int                   ;; Pocket 0: `scale = 1.0 m`
+  pock-grotto       Int                   ;; Pocket 1: `scale = 0.125 m`
+  pock-vault        Int                   ;; Pocket 2: `scale = 0.00025 m` (rides `Shard #0`!)
+  pock-planck       Int                   ;; Pocket 3: `scale = 10^-6 m` (`1 µm`, rides `Vault`!)
+  host-shard-iid    Int                   ;; `inst-id` of Shard #0 in `pock-macro` (protected from projectile eviction)
+  static-bodies     (Array StaticBody)
+  shards            (Array DynBody)       ;; All active 6-DOF dynamic bodies across all scale pockets!
+  fluids            (Array FluidParcel)   ;; All active 3D ALE Fluid Parcels (`Water`, `Magma`, `Steam`)!
+  therm-tick        Int
+  vac-rad-accum     Double
+  launch-seq        Int
+  folded-total      Int
+  bounce-count      Int
+  fracture-count    Int
+  coalesce-count    Int
+  pde-grid          PdeGrid         ;; `carp-pde` `64^3` `:f16` `:rk2` `AwakeBrick64` + `FOLD_BIT` + `256`-material LUT continuum grid!
+  wos-temp-k        Double          ;; Live `TmblasPde.solve-world-wos` Monte Carlo Walk-on-Spheres thermal cavity probe!
+  gpu-active-bricks  (Array Uint32)        ;; `4 x u32` `ActiveBrickGPU` list for `@workgroup_size(4,4,4)` GPU compute pass!
+  active-cam-scale   InfiniteScale         ;; Current camera scale for >13-octave off-scale pocket hibernation & `1m = 1.0x` time scaling
+  cam-hibernation    Bool                  ;; `true` in live camera loop (`false` in headless multi-pocket tests)
+  time-dilation-on   Bool                  ;; `true` in live camera loop (`1.0 m = 1.0x` zoom bullet-time / time-lapse!)
+  atmos-vols         (Array AtmosVolume)   ;; Target-attached & co-moving 6-DOF `32^3` `PdeAtmosGrid` volumes (`<= 8` live)!
+  atmos-touch-seq    Int                   ;; Monotonic LRU touch counter for `AtmosVolume` slot allocation
+  rupture-count      Int                   ;; Count of Griffith overpressure bulkhead blowouts
+  solid-vols         (Array SolidVolume)   ;; On-demand `32^3` `1:1` `:f16` `:rk3` `TmvSolidPde` stress/fracture/fatigue volumes (`<= 6` live)!
+  solid-touch-seq    Int                   ;; Monotonic LRU touch counter for `SolidVolume` slot allocation
+])
+

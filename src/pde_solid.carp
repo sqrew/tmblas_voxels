@@ -1,0 +1,459 @@
+;; =============================================================================
+;; tmblas_voxels / src/pde_solid.carp
+;; Declarative `carp-pde` (`defpde TmvSolidPde`) `:storage :f16` `:integrator :rk3`
+;; 3D Navier-Cauchy Elastodynamics, Francfort-Marigo Phase-Field Fracture,
+;; Miner-Paris Cyclic Fatigue, & Thermoelastic Quench Spalling Solver!
+;;
+;; Architectural Highlights:
+;;   - ZERO stored stress/strain tensor (`0` bytes for 3x3 `sigma_ij` / `eps_ij`!):
+;;     Full 6-component Cauchy stress, hydrostatic tension `p_tens`, J2 Von Mises
+;;     shear `sig_vm`, and asymmetric Drucker-Prager brittle rock failure are
+;;     derived 100% inline in registers!
+;;   - ZERO extra WebGPU storage buffer bindings & ZERO persistent RAM overhead:
+;;     Persistent micro-crack / fatigue state `damage_q5` (`0..31`) packs into
+;;     unused `bits 23..27` of `phase == 0` solid voxels in `PyramidBlas64`!
+;;   - Compiles simultaneously to `-O3` C99 (`TmvSolidPde.step-cfl-cpu!`) and
+;;     Dawn/Tint-strict `@workgroup_size(4, 4, 4)` `:f16` `:rk3` WGSL (`TmvSolidPde.wgsl`).
+;; =============================================================================
+
+(load-once "pde_atmos.carp")
+(relative-include "tmv_pde_solid.h")
+
+(use Double)
+(use Vector3)
+
+;; 8-Channel `:f16` `:rk3` 3D Navier-Cauchy Elastodynamics + Phase-Field Fracture + Miner Fatigue PDE!
+;;   - Domain convention: solid rock voxels (`d_sdf <= 0`) are OPEN PDE cells (`ap_sol == 0`) tagged
+;;     with `mat_id = 1..8`; empty vacuum & severed `dmg >= 0.95` crack faces are OBSTACLES (`ap_sol == 1`)
+;;     -> enforces exact traction-free `sigma . n = 0` & `grad(dmg) . n = 0` on all rock surfaces & notches!
+(defpde TmvSolidPde
+  [:channels   [ux uy uz vx vy vz dmg th]
+   :params     [lam mu damp beta-th yield-base crack-rate fat-rate pf-kap]
+   :storage    :f16
+   :integrator :rk3]
+  (let [t-lut   (max 0.25 (mat-tensile))
+        stiff   (+ 0.55 (* 0.25 (min 3.5 t-lut)))
+        gd      (+ 0.002 (* (- 1.0 dmg) (- 1.0 dmg)))
+        eff-m   (* (* mu stiff) gd)
+        eff-l   (* (* lam stiff) gd)
+        eff-lm  (+ eff-l eff-m)
+        ;; 1. Compact `3x3x3` Navier-Cauchy `div(sigma) = mu * lap(u) + (lam + mu) * grad(div(u)) - gd * beta * grad(th)`
+        duxx    (+ (- (nbr ux 1 0 0) (* 2.0 ux)) (nbr ux -1 0 0))
+        duyy    (+ (- (nbr uy 0 1 0) (* 2.0 uy)) (nbr uy 0 -1 0))
+        duzz    (+ (- (nbr uz 0 0 1) (* 2.0 uz)) (nbr uz 0 0 -1))
+        duxy    (* 0.25 (- (+ (nbr uy 1 1 0) (nbr uy -1 -1 0)) (+ (nbr uy 1 -1 0) (nbr uy -1 1 0))))
+        duxz    (* 0.25 (- (+ (nbr uz 1 0 1) (nbr uz -1 0 -1)) (+ (nbr uz 1 0 -1) (nbr uz -1 0 1))))
+        duyx    (* 0.25 (- (+ (nbr ux 1 1 0) (nbr ux -1 -1 0)) (+ (nbr ux 1 -1 0) (nbr ux -1 1 0))))
+        duyz    (* 0.25 (- (+ (nbr uz 0 1 1) (nbr uz 0 -1 -1)) (+ (nbr uz 0 1 -1) (nbr uz 0 -1 1))))
+        duzx    (* 0.25 (- (+ (nbr ux 1 0 1) (nbr ux -1 0 -1)) (+ (nbr ux 1 0 -1) (nbr ux -1 0 1))))
+        duzy    (* 0.25 (- (+ (nbr uy 0 1 1) (nbr uy 0 -1 -1)) (+ (nbr uy 0 1 -1) (nbr uy 0 -1 1))))
+        fx-el   (- (+ (* eff-m (laplacian ux)) (* eff-lm (+ duxx (+ duxy duxz)))) (* (* gd beta-th) (grad-x th)))
+        fy-el   (- (+ (* eff-m (laplacian uy)) (* eff-lm (+ duyx (+ duyy duyz)))) (* (* gd beta-th) (grad-y th)))
+        fz-el   (- (+ (* eff-m (laplacian uz)) (* eff-lm (+ duzx (+ duzy duzz)))) (* (* gd beta-th) (grad-z th)))
+        ;; 2. Inline Cauchy Stress Tensor `sigma_ij` (`0` stored tensor bytes!), Hydrostatic `p_tens`, & Von Mises `sig_vm`
+        exx     (grad-x ux)
+        eyy     (grad-y uy)
+        ezz     (grad-z uz)
+        gxy     (+ (grad-y ux) (grad-x uy))
+        gxz     (+ (grad-z ux) (grad-x uz))
+        gyz     (+ (grad-z uy) (grad-y uz))
+        tr-e    (+ exx (+ eyy ezz))
+        p-th    (* (* gd beta-th) th)
+        sxx     (- (+ (* eff-l tr-e) (* (* 2.0 eff-m) exx)) p-th)
+        syy     (- (+ (* eff-l tr-e) (* (* 2.0 eff-m) eyy)) p-th)
+        szz     (- (+ (* eff-l tr-e) (* (* 2.0 eff-m) ezz)) p-th)
+        sxy     (* eff-m gxy)
+        sxz     (* eff-m gxz)
+        syz     (* eff-m gyz)
+        p-tens  (* 0.33333334 (+ sxx (+ syy szz)))
+        dxx     (- sxx p-tens)
+        dyy     (- syy p-tens)
+        dzz     (- szz p-tens)
+        j2      (+ (* 0.5 (+ (* dxx dxx) (+ (* dyy dyy) (* dzz dzz))))
+                   (+ (* sxy sxy) (+ (* sxz sxz) (* syz syz))))
+        sig-vm  (sqrt (max 0.0 (* 3.0 j2)))
+        ;; 3. Asymmetric Drucker-Prager Brittle/Ductile Criterion (weak in tension `p > 0`, confined-strong in compression `p < 0`!)
+        p-eff   (if (> p-tens 0.0) (* 1.85 p-tens) (* 0.32 p-tens))
+        sig-eq  (max 0.0 (+ sig-vm p-eff))
+        ;; 4. Francfort-Marigo Phase-Field Crack Propagation + Miner-Paris Cyclic Strain-Rate Fatigue (`ddmg >= 0` irreversible!)
+        s-crit  (* yield-base (* t-lut (+ 0.12 (* (- 1.0 dmg) (- 1.0 dmg)))))
+        ov      (max 0.0 (/ (- sig-eq s-crit) (max 0.05 s-crit)))
+        pf-nb   (max 0.0 (laplacian dmg))
+        r-pf    (* crack-rate (* (+ (* ov ov) (* ov (+ 0.35 (* pf-kap pf-nb)))) (- 1.0 dmg)))
+        f-exc   (max 0.0 (/ (- sig-eq (* 0.30 s-crit)) (max 0.05 s-crit)))
+        v-mag   (sqrt (+ (* vx vx) (+ (* vy vy) (* vz vz))))
+        r-fat   (* fat-rate (* (* f-exc f-exc) (* v-mag (- 1.0 dmg))))
+        k-th    (* 0.18 (max 0.05 (mat-kappa)))
+        c-p     (sqrt (max 1.0 (* stiff (+ lam (* 2.0 mu)))))]
+    (cfl-speed! (+ (* 3.5 c-p) (* 6.0 k-th)))
+    (dt! ux vx)
+    (clamp-range! ux -4.0 4.0)
+    (dt! uy vy)
+    (clamp-range! uy -4.0 4.0)
+    (dt! uz vz)
+    (clamp-range! uz -4.0 4.0)
+    (dt! vx (- (- fx-el (* 6.0 ux)) (* damp vx)))
+    (clamp-range! vx -240.0 240.0)
+    (dt! vy (- (- fy-el (* 6.0 uy)) (* damp vy)))
+    (clamp-range! vy -240.0 240.0)
+    (dt! vz (- (- fz-el (* 6.0 uz)) (* damp vz)))
+    (clamp-range! vz -240.0 240.0)
+    (dt! dmg (+ r-pf r-fat))
+    (clamp-range! dmg 0.0 1.0)
+    (dt! th (- (* k-th (laplacian th)) (* 0.05 th)))
+    (clamp-range! th -28.0 28.0)))
+
+(deftemplate tmv-blas-raw-damage-q5 (Fn [Uint32] Int)
+  "int $NAME(uint32_t raw)"
+  "$DECL { return tmv_blas_raw_damage_q5(raw); }")
+
+(deftemplate tmv-blas-raw-set-damage-q5 (Fn [Uint32 Int] Uint32)
+  "uint32_t $NAME(uint32_t raw, int dq5)"
+  "$DECL { return tmv_blas_raw_set_damage_q5(raw, dq5); }")
+
+(deftemplate tmv-psol-probe-brick-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int Int Int Int Int Int Int (Ptr Byte) (Ptr Byte) (Ptr Float)] Int)
+  "int $NAME(uint32_t* bd, uint32_t* bh, uint32_t* bp, int ds, int bds, int ox, int oy, int oz, int bx, int by, int bz, uint8_t* s64, uint8_t* m64, float* d64)"
+  "$DECL { return tmv_psol_probe_blas_brick_c(bd, bh, bp, ds, bds, ox, oy, oz, bx, by, bz, s64, m64, d64); }")
+
+(deftemplate tmv-psol-populate-slot-c
+  (Fn [(Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) Int (Ptr Byte) (Ptr Byte) (Ptr Float) Int] ())
+  "void $NAME(uint32_t* sh, float* sb, float* db, uint8_t* sm, int pid, uint8_t* s64, uint8_t* m64, float* d64, int pw)"
+  "$DECL { tmv_psol_populate_slot_c(sh, sb, db, sm, pid, s64, m64, d64, pw); }")
+
+(deftemplate tmv-psol-inject-impulse-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) Double Double Double Double Double Double Double Int] Int)
+  "int $NAME(uint32_t* sd, uint32_t* sh, float* sb, float* db, double gx, double gy, double gz, double r, double vx, double vy, double vz, int ro)"
+  "$DECL { return tmv_psol_inject_impulse_c(sd, sh, sb, db, gx, gy, gz, r, vx, vy, vz, ro); }")
+
+(deftemplate tmv-psol-inject-quench-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int Int
+       (Ptr Uint32) (Ptr Byte) (Ptr Int) (Ptr Int) Int
+       Int Int Int
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+       Double Double Double Double Double] Int)
+  "int $NAME(uint32_t* bd, uint32_t* bh, uint32_t* bp, int ds, int bds, int pcap,
+             uint32_t* gh, uint8_t* dm, int* dp, int* nd, int md,
+             int ox, int oy, int oz,
+             uint32_t* sd, uint32_t* sh, float* sb, float* db,
+             double gx, double gy, double gz, double r, double tq)"
+  "$DECL { return tmv_psol_inject_thermal_quench_c(bd, bh, bp, ds, bds, pcap, gh, dm, dp, nd, md, ox, oy, oz, sd, sh, sb, db, gx, gy, gz, r, tq); }")
+
+(deftemplate tmv-psol-inject-centrifugal-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) Double Double Double Double Double Double Double] Int)
+  "int $NAME(uint32_t* sd, uint32_t* sh, float* sb, float* db, double cx, double cy, double cz, double wx, double wy, double wz, double sc)"
+  "$DECL { return tmv_psol_inject_centrifugal_c(sd, sh, sb, db, cx, cy, cz, wx, wy, wz, sc); }")
+
+(deftemplate tmv-psol-has-pending-write-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Uint32)
+       Int Int Int Int Int] Int)
+  "int $NAME(uint32_t* sd, uint32_t* sh, float* sb,
+             uint32_t* bd, uint32_t* bh, uint32_t* bp,
+             int ds, int bds, int ox, int oy, int oz)"
+  "$DECL { return tmv_psol_has_pending_write_c(sd, sh, sb, bd, bh, bp, ds, bds, ox, oy, oz); }")
+
+(deftemplate tmv-psol-harvest-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int Int
+       Int Int Int
+       (Ptr Uint32) (Ptr Byte) (Ptr Int) Int
+       (Ptr Int) Int (Ptr Int) Int
+       (Ptr Double) (Ptr Int)] ())
+  "void $NAME(uint32_t* sd, uint32_t* sh, float* sb, float* db,
+              uint32_t* bd, uint32_t* bh, uint32_t* bp, int ds, int bds, int pcap,
+              int ox, int oy, int oz,
+              uint32_t* gh, uint8_t* dm, int* dp, int md,
+              int* fe4, int mf, int* sv3, int ms,
+              double* st4, int* ct2)"
+  "$DECL { tmv_psol_harvest_damage_c(sd, sh, sb, db, bd, bh, bp, ds, bds, pcap, ox, oy, oz, gh, dm, dp, md, fe4, mf, sv3, ms, st4, ct2); }")
+
+(deftype PdeSolidGrid [
+  sgrid         PdeGrid
+  ox            Int
+  oy            Int
+  oz            Int
+  awake         Bool
+  calm-ticks    Int
+  peak-vel      Double
+  peak-dmg      Double
+  cracked-total Int
+  severed-total Int
+  solid64       (Array Byte)
+  mat64         (Array Byte)
+  dmg64         (Array Float)
+])
+
+(defmodule PdeSolidGrid
+  (defn configure-lut! [g]
+    (do
+      (PdeGrid.reset-materials! g)
+      (PdeGrid.set-material! g 1  0.00 0.22 2.40 false) ;; Volcanic Basalt (tough structural stone)
+      (PdeGrid.set-material! g 2  1.00 3.20 3.00 false) ;; Rift Aether Core
+      (PdeGrid.set-material! g 3  0.04 0.90 0.45 false) ;; Cyan Grotto Crystal (brittle!)
+      (PdeGrid.set-material! g 4  0.14 0.55 1.60 false) ;; Obsidian Altar Stone
+      (PdeGrid.set-material! g 5  0.18 0.75 0.55 false) ;; Emerald Airlock Dome / Vault Lattice
+      (PdeGrid.set-material! g 6  0.32 1.10 0.65 false) ;; Trans-Planck Violet Crystal
+      (PdeGrid.set-material! g 7  1.00 3.80 1.80 false) ;; Sculpted Gold (ductile / high thermal k)
+      (PdeGrid.set-material! g 8  0.00 0.40 3.50 false))) ;; Gilded Amethyst Menger Stone
+
+  (defn default-params []
+    [140.0 120.0 3.2 2.2 18.0 28.0 0.55 0.45])
+
+  (defn new []
+    (let [sg (PdeGrid.new 8 32 1024 1.0 2 0.065 0.025)
+          zb (Byte.from-int 0)]
+      (do
+        (configure-lut! &sg)
+        (PdeGrid.enable-equilibrium-folding! &sg 0.030)
+        (PdeSolidGrid.init
+          sg 16 16 16 false 0 0.0 0.0 0 0
+          (Array.replicate 64 &zb)
+          (Array.replicate 64 &zb)
+          (Array.replicate 64 &0.0f)))))
+
+  (defn awake? [sol] @(PdeSolidGrid.awake sol))
+  (defn max-vel [sol] @(PdeSolidGrid.peak-vel sol))
+  (defn max-damage [sol] @(PdeSolidGrid.peak-dmg sol))
+
+  (defn clamp-window-origin [center-vox dim-src]
+    (Int.clamp 0 (max 0 (- dim-src 32)) (- center-vox 16)))
+
+  (defn contains-voxel? [sol svx svy svz margin]
+    (let [ox @(PdeSolidGrid.ox sol)
+          oy @(PdeSolidGrid.oy sol)
+          oz @(PdeSolidGrid.oz sol)
+          lo margin
+          hi (- 31 margin)]
+      (and (>= (- svx ox) lo) (and (<= (- svx ox) hi)
+           (and (>= (- svy oy) lo) (and (<= (- svy oy) hi)
+                (and (>= (- svz oz) lo) (<= (- svz oz) hi))))))))
+
+  ;; Synchronize `[ox..ox+32) x [oy..oy+32) x [oz..oz+32)` of `PyramidBlas64` `blas` into `PdeSolidGrid` `sol`!
+  ;; Empty exterior `4x4x4` bricks fold into `CPDE_SOLID_FOLD_TAG | 1` (`0` `RingPool` slots, traction-free boundary!).
+  (defn sync-from-blas! [sol blas pool ox0 oy0 oz0 preserve-wave?]
+    (let [dm      @(PyramidBlas64.dim blas)
+          bd      @(PyramidBlas64.bdim blas)
+          ox      (Int.clamp 0 (max 0 (- dm 32)) ox0)
+          oy      (Int.clamp 0 (max 0 (- dm 32)) oy0)
+          oz      (Int.clamp 0 (max 0 (- dm 32)) oz0)
+          same-o? (and (= ox @(PdeSolidGrid.ox sol))
+                       (and (= oy @(PdeSolidGrid.oy sol))
+                            (= oz @(PdeSolidGrid.oz sol))))
+          pw      (if (and preserve-wave? same-o?) 1 0)
+          sg      (PdeSolidGrid.sgrid sol)
+          sblas   (PdeGrid.blas sg)
+          spool   (PdeGrid.pool sg)
+          s64     (PdeSolidGrid.solid64 sol)
+          m64     (PdeSolidGrid.mat64 sol)
+          d64     (PdeSolidGrid.dmg64 sol)
+          ftag    (tmv-patm-i2u32 1073676289) ;; `CPDE_SOLID_FOLD_TAG | 1` = `0x3FFF0001`
+          n-rock  0]
+      (do
+        (when (= pw 0)
+          (PdeGrid.clear! sg))
+        (PdeSolidGrid.set-ox! sol ox)
+        (PdeSolidGrid.set-oy! sol oy)
+        (PdeSolidGrid.set-oz! sol oz)
+        (for [bz 0 8]
+          (for [by 0 8]
+            (for [bx 0 8]
+              (let [nr (tmv-psol-probe-brick-c
+                         (cslab-arr-ptr (PyramidBlas64.dir blas))
+                         (cslab-arr-ptr (PyramidBlas64.headers blas))
+                         (RingPool.raw-ptr pool)
+                         dm bd ox oy oz bx by bz
+                         (cpde-u8-arr-ptr s64)
+                         (cpde-u8-arr-ptr m64)
+                         (cpde-flt-arr-ptr d64))]
+                (if (<= nr 0)
+                  (PyramidBlas64.set-folded-brick! sblas spool bx by bz ftag)
+                  (let [pid (PyramidBlas64.ensure-unfolded-brick! sblas spool bx by bz false)]
+                    (when (> pid 0)
+                      (do
+                        (set! n-rock (+ n-rock nr))
+                        (tmv-psol-populate-slot-c
+                          (cslab-arr-ptr (PyramidBlas64.headers sblas))
+                          (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
+                          (cpde-flt-arr-ptr (PdeGrid.dst-buf sg))
+                          (cpde-u8-arr-ptr (PdeGrid.mat-pool sg))
+                          pid
+                          (cpde-u8-arr-ptr s64)
+                          (cpde-u8-arr-ptr m64)
+                          (cpde-flt-arr-ptr d64)
+                          pw)))))))))
+        (PdeGrid.pack-to-f16! sg)
+        n-rock)))
+
+  ;; Inject impact / kick / overpressure velocity shock `(dvx, dvy, dvz)` at BLAS voxel `(svx, svy, svz)`!
+  (defn inject-impulse! [sol svx svy svz rad dvx dvy dvz radial-outward?]
+    (let [sg    (PdeSolidGrid.sgrid sol)
+          sblas (PdeGrid.blas sg)
+          gx    (- svx (Double.from-int @(PdeSolidGrid.ox sol)))
+          gy    (- svy (Double.from-int @(PdeSolidGrid.oy sol)))
+          gz    (- svz (Double.from-int @(PdeSolidGrid.oz sol)))
+          n     (tmv-psol-inject-impulse-c
+                  (cslab-arr-ptr (PyramidBlas64.dir sblas))
+                  (cslab-arr-ptr (PyramidBlas64.headers sblas))
+                  (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
+                  (cpde-flt-arr-ptr (PdeGrid.dst-buf sg))
+                  gx gy gz rad dvx dvy dvz (if radial-outward? 1 0))]
+      (do
+        (when (> n 0)
+          (do
+            (PdeGrid.pack-to-f16! sg)
+            (PdeSolidGrid.set-awake! sol true)
+            (PdeSolidGrid.set-calm-ticks! sol 0)))
+        n)))
+
+  ;; Inject thermoelastic cold-quench / laser-heat shock at BLAS voxel `(svx, svy, svz)`!
+  (defn inject-thermal-quench! [sol blas pool gpu-headers dirty-mask dirty-slots svx svy svz rad t-quench-k]
+    (let [sg    (PdeSolidGrid.sgrid sol)
+          sblas (PdeGrid.blas sg)
+          gx    (- svx (Double.from-int @(PdeSolidGrid.ox sol)))
+          gy    (- svy (Double.from-int @(PdeSolidGrid.oy sol)))
+          gz    (- svz (Double.from-int @(PdeSolidGrid.oz sol)))
+          dpids (Array.replicate 256 &0)
+          nd    [0]
+          n     (tmv-psol-inject-quench-c
+                  (cslab-arr-ptr (PyramidBlas64.dir blas))
+                  (cslab-arr-ptr (PyramidBlas64.headers blas))
+                  (RingPool.raw-ptr pool)
+                  @(PyramidBlas64.dim blas)
+                  @(PyramidBlas64.bdim blas)
+                  @(RingPool.cap-pow2 pool)
+                  (cslab-arr-ptr gpu-headers)
+                  (cpde-u8-arr-ptr dirty-mask)
+                  (cblas-int-arr-ptr &dpids)
+                  (cblas-int-arr-ptr &nd) 256
+                  @(PdeSolidGrid.ox sol) @(PdeSolidGrid.oy sol) @(PdeSolidGrid.oz sol)
+                  (cslab-arr-ptr (PyramidBlas64.dir sblas))
+                  (cslab-arr-ptr (PyramidBlas64.headers sblas))
+                  (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
+                  (cpde-flt-arr-ptr (PdeGrid.dst-buf sg))
+                  gx gy gz rad t-quench-k)]
+      (do
+        (for [i 0 @(Array.unsafe-nth &nd 0)]
+          (Array.push-back! dirty-slots @(Array.unsafe-nth &dpids i)))
+        (when (> n 0)
+          (do
+            (PdeGrid.pack-to-f16! sg)
+            (PdeSolidGrid.set-awake! sol true)
+            (PdeSolidGrid.set-calm-ticks! sol 0)))
+        n)))
+
+  ;; Inject outward centrifugal spin body-velocity `-omega x (omega x r) * scale-dt` around BLAS CoM `(cvx, cvy, cvz)`!
+  (defn inject-centrifugal! [sol cvx cvy cvz wx wy wz scale-dt]
+    (let [sg    (PdeSolidGrid.sgrid sol)
+          sblas (PdeGrid.blas sg)
+          cx    (- cvx (Double.from-int @(PdeSolidGrid.ox sol)))
+          cy    (- cvy (Double.from-int @(PdeSolidGrid.oy sol)))
+          cz    (- cvz (Double.from-int @(PdeSolidGrid.oz sol)))
+          n     (tmv-psol-inject-centrifugal-c
+                  (cslab-arr-ptr (PyramidBlas64.dir sblas))
+                  (cslab-arr-ptr (PyramidBlas64.headers sblas))
+                  (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
+                  (cpde-flt-arr-ptr (PdeGrid.dst-buf sg))
+                  cx cy cz wx wy wz scale-dt)]
+      (do
+        (when (> n 0)
+          (do
+            (PdeGrid.pack-to-f16! sg)
+            (PdeSolidGrid.set-awake! sol true)
+            (PdeSolidGrid.set-calm-ticks! sol 0)))
+        n)))
+
+  ;; Advance `:f16` `:rk3` `TmvSolidPde` in `PdeSolidGrid` (`<= 2` RK3 substeps/frame -> `0` frame-drop spiral-of-death!)
+  (defn step-only! [sol dt]
+    (if (or (not @(PdeSolidGrid.awake sol)) (<= dt 0.00001))
+      0
+      (let [sg     (PdeSolidGrid.sgrid sol)
+            dt-cl  (min 0.018 dt)
+            params (default-params)]
+        (TmvSolidPde.step-cfl-cpu! sg &params dt-cl 0.85 2))))
+
+  ;; Returns `true` iff `sol` actually has at least one new `damage_q5` (`1..30`) or sever (`>= 0.95`) write ready for `blas`
+  ;; (enabling zero-allocation Copy-on-Crack so purely elastic bounces on shared BLAS prototypes never clone `PyramidBlas64`!).
+  (defn has-pending-write? [sol blas pool]
+    (if (not @(PdeSolidGrid.awake sol))
+      false
+      (let [sg    (PdeSolidGrid.sgrid sol)
+            sblas (PdeGrid.blas sg)]
+        (/= (tmv-psol-has-pending-write-c
+              (cslab-arr-ptr (PyramidBlas64.dir sblas))
+              (cslab-arr-ptr (PyramidBlas64.headers sblas))
+              (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
+              (cslab-arr-ptr (PyramidBlas64.dir blas))
+              (cslab-arr-ptr (PyramidBlas64.headers blas))
+              (RingPool.raw-ptr pool)
+              @(PyramidBlas64.dim blas)
+              @(PyramidBlas64.bdim blas)
+              @(PdeSolidGrid.ox sol) @(PdeSolidGrid.oy sol) @(PdeSolidGrid.oz sol))
+            0))))
+
+  ;; Harvest newly-increased `damage_q5` (`1..30`) + severed (`>= 0.95`) crack-sheet voxels after `step-only!`!
+  (defn harvest-only! [sol blas pool gpu-headers dirty-mask dirty-slots out-fold4 out-sever3]
+    (if (not @(PdeSolidGrid.awake sol))
+      0
+      (let [sg     (PdeSolidGrid.sgrid sol)
+            sblas  (PdeGrid.blas sg)
+            dpids  (Array.replicate 512 &0)
+            fed4   (Array.replicate 1024 &0)
+            sev3   (Array.replicate 1536 &0)
+            st4    [0.0 0.0 0.0 0.0]
+            ct2    [0 0]]
+        (do
+          (tmv-psol-harvest-c
+            (cslab-arr-ptr (PyramidBlas64.dir sblas))
+            (cslab-arr-ptr (PyramidBlas64.headers sblas))
+            (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
+            (cpde-flt-arr-ptr (PdeGrid.dst-buf sg))
+            (cslab-arr-ptr (PyramidBlas64.dir blas))
+            (cslab-arr-ptr (PyramidBlas64.headers blas))
+            (RingPool.raw-ptr pool)
+            @(PyramidBlas64.dim blas)
+            @(PyramidBlas64.bdim blas)
+            @(RingPool.cap-pow2 pool)
+            @(PdeSolidGrid.ox sol) @(PdeSolidGrid.oy sol) @(PdeSolidGrid.oz sol)
+            (cslab-arr-ptr gpu-headers)
+            (cpde-u8-arr-ptr dirty-mask)
+            (cblas-int-arr-ptr &dpids) 512
+            (cblas-int-arr-ptr &fed4) 256
+            (cblas-int-arr-ptr &sev3) 512
+            (cblas-dbl-arr-ptr &st4)
+            (cblas-int-arr-ptr &ct2))
+          (let [ndirty @(Array.unsafe-nth &ct2 0)
+                nfold  @(Array.unsafe-nth &ct2 1)
+                pkv    @(Array.unsafe-nth &st4 0)
+                pkd    @(Array.unsafe-nth &st4 1)
+                ncrk   (Double.to-int @(Array.unsafe-nth &st4 2))
+                nsev   (Double.to-int @(Array.unsafe-nth &st4 3))]
+            (do
+              (for [di 0 ndirty]
+                (Array.push-back! dirty-slots @(Array.unsafe-nth &dpids di)))
+              (for [fi 0 (* nfold 4)]
+                (Array.push-back! out-fold4 @(Array.unsafe-nth &fed4 fi)))
+              (for [si 0 (* nsev 3)]
+                (Array.push-back! out-sever3 @(Array.unsafe-nth &sev3 si)))
+              (when (> (+ nsev ncrk) 0)
+                (PdeGrid.pack-to-f16! sg))
+              (PdeSolidGrid.set-peak-vel! sol pkv)
+              (PdeSolidGrid.set-peak-dmg! sol pkd)
+              (PdeSolidGrid.set-cracked-total! sol (+ @(PdeSolidGrid.cracked-total sol) ncrk))
+              (PdeSolidGrid.set-severed-total! sol (+ @(PdeSolidGrid.severed-total sol) nsev))
+              (if (and (< pkv 0.22) (= (+ ncrk nsev) 0))
+                (let [ct (+ @(PdeSolidGrid.calm-ticks sol) 1)]
+                  (do
+                    (PdeSolidGrid.set-calm-ticks! sol ct)
+                    (when (>= ct 5)
+                      (PdeSolidGrid.set-awake! sol false))))
+                (PdeSolidGrid.set-calm-ticks! sol 0))
+              nsev))))))
+
+  (defn step-and-harvest! [sol blas pool dt gpu-headers dirty-mask dirty-slots out-fold4 out-sever3]
+    (if (or (not @(PdeSolidGrid.awake sol)) (<= dt 0.00001))
+      0
+      (do
+        (ignore (step-only! sol dt))
+        (harvest-only! sol blas pool gpu-headers dirty-mask dirty-slots out-fold4 out-sever3))))
+)
