@@ -137,7 +137,7 @@ static inline void tmv_psol_wake_brick_neighbors(const uint32_t* sdir, uint32_t*
             for (int dx = -1; dx <= 1; dx++) {
                 int nx = bx + dx;
                 if (nx < 0 || nx >= 8) continue;
-                if ((dx != 0) + (dy != 0) + (dz != 0) > 1) continue;
+                if ((dx != 0) + (dy != 0) + (dz != 0) > 2) continue;
                 uint32_t sl = sdir[(nz * 8 + ny) * 8 + nx];
                 if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
                 uint32_t pid = sl & CPDE_PAYLOAD30;
@@ -338,7 +338,7 @@ static inline int tmv_psol_inject_centrifugal_c(
                     float ax = (w2 * rx - wdotr * owx) * sc;
                     float ay = (w2 * ry - wdotr * owy) * sc;
                     float az = (w2 * rz - wdotr * owz) * sc;
-                    if (ax * ax + ay * ay + az * az > 1.0e-6f) {
+                    if (ax * ax + ay * ay + az * az > 0.04f) {
                         size_t sb = (size_t)pid * 8u * 64u + (size_t)bit;
                         float nvx = cpde_clamp(sbuf[sb + 3u * 64u] + ax, -240.0f, 240.0f);
                         float nvy = cpde_clamp(sbuf[sb + 4u * 64u] + ay, -240.0f, 240.0f);
@@ -442,16 +442,25 @@ static inline void tmv_psol_harvest_damage_c(
                 if (h8[2] == 0xFFFFFFFFu && h8[3] == 0xFFFFFFFFu) continue;
 
                 size_t fbase = (size_t)pid * 8u * 64u;
+                bool border_wave = false;
                 for (int bit = 0; bit < 64; bit++) {
                     if (cpde_hdr_bit(h8, 2, bit)) continue;
 
+                    bool is_awake = cpde_hdr_bit(h8, 4, bit);
                     float vx_f = sbuf[fbase + 3u * 64u + (size_t)bit];
                     float vy_f = sbuf[fbase + 4u * 64u + (size_t)bit];
                     float vz_f = sbuf[fbase + 5u * 64u + (size_t)bit];
                     float d_f  = sbuf[fbase + 6u * 64u + (size_t)bit];
                     float th_f = sbuf[fbase + 7u * 64u + (size_t)bit];
-                    float spd  = sqrtf(vx_f * vx_f + vy_f * vy_f + vz_f * vz_f) + 0.15f * fabsf(th_f);
-                    if (spd > pk_vel) pk_vel = spd;
+                    if (is_awake) {
+                        float v_only = sqrtf(vx_f * vx_f + vy_f * vy_f + vz_f * vz_f);
+                        float spd    = v_only + 0.15f * fabsf(th_f);
+                        if (spd > pk_vel) pk_vel = spd;
+                        if (v_only > 0.18f) {
+                            int lx = bit & 3, ly = (bit >> 2) & 3, lz = (bit >> 4) & 3;
+                            if (lx == 0 || lx == 3 || ly == 0 || ly == 3 || lz == 0 || lz == 3) border_wave = true;
+                        }
+                    }
                     if (d_f > pk_dmg) pk_dmg = d_f;
 
                     if (d_f < 0.032f) continue;
@@ -466,16 +475,16 @@ static inline void tmv_psol_harvest_damage_c(
 
                     if (d_f >= 0.95f) {
                         /* Full Griffith / Phase-Field fracture -> convert to traction-free crack face! */
-                        uint32_t msk = 1u << (uint32_t)(bit & 31);
-                        int woff = bit >> 5;
-                        h8[2 + woff] |= msk;
-                        h8[4 + woff] &= ~msk;
-                        for (size_t c = 0; c < 8u; c++) {
-                            sbuf[fbase + c * 64u + (size_t)bit] = 0.0f;
-                            dbuf[fbase + c * 64u + (size_t)bit] = 0.0f;
-                        }
-                        tmv_psol_wake_brick_neighbors(sdir, shdr, bx, by, bz);
                         if (n_sever < max_sever) {
+                            uint32_t msk = 1u << (uint32_t)(bit & 31);
+                            int woff = bit >> 5;
+                            h8[2 + woff] |= msk;
+                            h8[4 + woff] &= ~msk;
+                            for (size_t c = 0; c < 8u; c++) {
+                                sbuf[fbase + c * 64u + (size_t)bit] = 0.0f;
+                                dbuf[fbase + c * 64u + (size_t)bit] = 0.0f;
+                            }
+                            tmv_psol_wake_brick_neighbors(sdir, shdr, bx, by, bz);
                             out_sever3[n_sever * 3 + 0] = svx;
                             out_sever3[n_sever * 3 + 1] = svy;
                             out_sever3[n_sever * 3 + 2] = svz;
@@ -510,6 +519,9 @@ static inline void tmv_psol_harvest_damage_c(
                         }
                     }
                 }
+                if (border_wave) {
+                    tmv_psol_wake_brick_neighbors(sdir, shdr, bx, by, bz);
+                }
             }
         }
     }
@@ -520,6 +532,68 @@ static inline void tmv_psol_harvest_damage_c(
     out_stats4[3]  = (double)n_sever;
     out_counts2[0] = n_dirty;
     out_counts2[1] = n_fold;
+}
+
+/* Scan unfolded bricks of a heated `PyramidBlas64` (`blas-therm[b] == true`) for passive `T > tmelt_lut[mat_id]`
+ * phase transition (e.g. `I^2 R` overloaded Obsidian/Gold fuses or plasma-heated containment walls melting open!).
+ * Writes `[svx, svy, svz]` triples into `out_melt3` and returns `n_melted` (`0` if all voxels `<= T_melt`). */
+static inline int tmv_passive_melt_hot_blas_c(
+    const uint32_t* bdir, const uint32_t* bhdr, const uint32_t* bpool,
+    int bdim_src, const float* tmelt_lut256,
+    int* out_melt3, int max_melt
+) {
+    if (!bdir || !bhdr || !bpool || !tmelt_lut256 || !out_melt3 || max_melt <= 0) return 0;
+    int nm = 0;
+    int nb = bdim_src * bdim_src * bdim_src;
+    for (int bi = 0; bi < nb && nm < max_melt; bi++) {
+        uint32_t sl = bdir[bi];
+        if (sl == 0u) continue;
+        int bx = bi % bdim_src;
+        int by = (bi / bdim_src) % bdim_src;
+        int bz = bi / (bdim_src * bdim_src);
+        if ((sl & CPDE_FOLD_BIT) != 0u) {
+            uint32_t fraw = sl & CPDE_PAYLOAD30;
+            if (fraw == 0u || ((fraw >> 28u) & 3u) != 0u || !tmv_blas_raw_inside_sdf(fraw)) continue;
+            uint32_t ftq = (fraw >> 16u) & 0x7Fu;
+            if (ftq < 45u) continue;
+            float ftk = 300.0f + 20.0f * (float)ftq;
+            uint32_t fmid = fraw & 0xFFu;
+            float ftm = (tmelt_lut256[fmid] > 350.0f) ? tmelt_lut256[fmid] : 1520.0f;
+            if (ftk > ftm) {
+                for (int bit = 0; bit < 64 && nm < max_melt; bit++) {
+                    out_melt3[nm * 3 + 0] = bx * 4 + (bit & 3);
+                    out_melt3[nm * 3 + 1] = by * 4 + ((bit >> 2) & 3);
+                    out_melt3[nm * 3 + 2] = bz * 4 + ((bit >> 4) & 3);
+                    nm++;
+                }
+            }
+            continue;
+        }
+        uint32_t pid = sl & CPDE_PAYLOAD30;
+        const uint32_t* h8 = &bhdr[(size_t)pid * 8u];
+        uint64_t smask = ((uint64_t)h8[3] << 32) | (uint64_t)h8[2];
+        if (smask == 0ULL) continue;
+        const uint32_t* p64 = &bpool[(size_t)pid * 64u];
+        while (smask != 0ULL && nm < max_melt) {
+            int bit = __builtin_ctzll(smask);
+            smask &= (smask - 1ULL);
+            uint32_t raw = p64[bit];
+            if (raw == 0u || ((raw >> 28u) & 3u) != 0u) continue;
+            if (!tmv_blas_raw_inside_sdf(raw)) continue;
+            uint32_t tq = (raw >> 16u) & 0x7Fu;
+            if (tq < 45u) continue; /* `< 1,200 K` fast skip */
+            float tk  = 300.0f + 20.0f * (float)tq;
+            uint32_t mid = raw & 0xFFu;
+            float tm  = (tmelt_lut256[mid] > 350.0f) ? tmelt_lut256[mid] : 1520.0f;
+            if (tk > tm) {
+                out_melt3[nm * 3 + 0] = bx * 4 + (bit & 3);
+                out_melt3[nm * 3 + 1] = by * 4 + ((bit >> 2) & 3);
+                out_melt3[nm * 3 + 2] = bz * 4 + ((bit >> 4) & 3);
+                nm++;
+            }
+        }
+    }
+    return nm;
 }
 
 #endif /* TMV_PDE_SOLID_H */

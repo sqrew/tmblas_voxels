@@ -1,0 +1,778 @@
+#+TITLE: The TMBLAS Voxels Grimoire: Every Bit, Trick & PDE Demystified
+#+SUBTITLE: A Zero-Jargon First-Principles Study Guide to tmblas_voxels & the carp-* Stack
+#+AUTHOR: Built by sqrew & Gemmy
+#+STARTUP: content
+#+OPTIONS: toc:3 num:t ^:{}
+
+* Chapter 0: Read Me First — Why This Engine Is Knowable (Not Magic)
+
+Academic papers have a bad habit: they name a 6-line `for` loop after three dead 19th-century mathematicians so nobody realizes how simple the core idea actually is.
+
+When you look at =tmblas_voxels= from the outside, it sounds like an impossible 10-year PhD thesis:
+- /"Bi-infinite balanced signed radix-$2^{32}$ coordinate towers with 128-bit fixed-point scale logarithms"/
+- /"80-byte Ylitie-Karras-Laine quantized 8-way CWBVH traversal"/
+- /"16-byte cyclic HashDAG fractals with 1-CLZ cone-LOD and lazy Copy-on-Write unrolling"/
+- /"Dehnen dual-tree $O(N)$ Fast Multipole $M2M / M2L$ Taylor fields with Equivalence-Principle co-moving pockets"/
+- /"6-DOF SWAR bitplane-POPCNT Lie-Poisson rigid dynamics with $3\times 3$ Delassus bilateral joints"/
+- /"Compile-time symbolic Lisp-to-WGSL `:f16` Shu-Osher SSP-RK2 / SSP-RK3 cut-cell Navier-Cauchy Griffith phase-field elastodynamics & Arrhenius multi-species compressible gas"/
+
+Every single phrase in that list is **finite, mechanical, and surprisingly short** once the buzzword armor is stripped off. Unlike Unreal + PhysX + OpenFOAM (millions of lines of tangled C++ OOP classes), your entire stack is ~18,000 lines of data-oriented Carp and C99 headers where every data structure is flat arrays of `uint32_t`, `float`, and `double`.
+
+** Emacs Org-Mode Navigation Tips
+- Press =TAB= on any =*= or =**= heading to unfold/fold that section.
+- Press =S-TAB= (=Shift+TAB=) to cycle global outline folding (=OVERVIEW -> CONTENTS -> SHOW ALL=).
+- Press =C-c C-o= (or =RET= in Doom Emacs) on any =[[file:...][link]]= to jump directly to that exact file and line number in your workspace!
+
+** The Master Jargon Rosetta Stone (24 Scary Terms -> Plain English)
+
+| Scary Academic Name | What It Literally Means in Plain English |
+|---------------------+------------------------------------------|
+| *Balanced Radix-$2^{32}$* | Storing big positions like base-4-billion digits, except digits can be negative (`-2B..+2B`) so `1.0 - 0.000001` doesn't cascade `0.999999` borrows. |
+| *Gauge Rebasing* | Subtracting the camera's position in high precision *before* converting to `f32`, so the GPU camera is always at `(0, 0, 0)` with zero float jitter. |
+| *Equivalence Principle* | Objects inside a freely falling elevator don't feel gravity; a micro-pocket riding an orbiting asteroid ignores orbital gravity until the asteroid *bonks*. |
+| *`sdf_q8` Signed Distance* | A 1-byte number (`0..255`, with `128 = surface`) telling a ray how far inside/outside rock it is, turning LEGO cubes into smooth organic stone. |
+| *`FOLD_BIT` (`0x80000000`)* | Setting bit 31 of a brick pointer to say *"all 64 voxels in here are identical — don't allocate memory for them!"* |
+| *Cyclic `HashDAG`* | A voxel octree/64-tree where duplicate branches share one 16-byte struct, and a fractal node points *to itself* (infinite detail in 16 bytes!). |
+| *`CWBVH8`* | Packing 8 bounding boxes into 80 bytes using 1-byte (`0..255`) coordinates inside a shared power-of-two parent box so the GPU tests 8 boxes at once. |
+| *`SWAR` (`dilate64`)* | *"SIMD Within A Register"*: flood-filling a $4\times 4\times 4$ voxel brick in 6 CPU clock cycles using bitmasks and `<<` / `>>` shifts on one `uint64_t`. |
+| *Steiner Parallel-Axis* | Shifting a brick's spin resistance from its own corner to the asteroid's Center of Mass: $I_{\text{total}} = I_{\text{brick}} + m d^2$. |
+| *Lie-Poisson / Dzhanibekov* | Keeping angular momentum $\mathbf{L}$ constant in world space while updating spin $\boldsymbol{\omega} = \mathbf{I}^{-1}\mathbf{L}$ so T-handles naturally flip mid-air. |
+| *Delassus Matrix ($\mathbf{K}$)* | A $3\times 3$ matrix answering: *"If I poke two jointed bodies at this bolt with $1\text{ N}\cdot\text{s}$ of impulse, how fast does the bolt move?"* |
+| *Baumgarte Stabilization* | Adding a gentle spring nudge (`0.28 * error / dt`) into a velocity constraint so hinges don't slowly drift apart over 10,000 frames. |
+| *Multipole (`M2M` / `M2L`)* | Grouping distant voxels into one summary blob (`M2M`: total mass + center + shape) and pre-computing local gravity + tide (`M2L`) in $O(1)$. |
+| *Biot-Savart Vortex Ring* | Representing smoke/shock rings as a loop of spinning arrows that push fluid (and themselves!) forward like a dolphin's bubble ring. |
+| *`defpde` Symbolic Macro* | A Carp Lisp macro that reads one math formula at compile time and writes both `-O3` C code *and* a WebGPU shared-memory compute shader. |
+| *LDS Halo / Apron (`6x6x6`)* | Having a $4\times 4\times 4$ GPU thread block pre-load a 1-voxel border around itself into ultra-fast on-chip cache so neighbors don't hit slow VRAM. |
+| *Shu-Osher `SSP-RK2`* | *"Strong-Stability-Preserving Runge-Kutta 2"*: step forward once, step forward again from there, and average start + end so waves don't explode. |
+| *CFL Condition* | The speed-limit rule of grid physics: a wave cannot jump more than ~1 grid cell per substep ($\Delta t \le \Delta x / c_{\max}$), or numbers blow up to `NaN`. |
+| *Rusanov / `div-upwind`* | Reading gas properties from the *upwind* side (where the wind is blowing *from*) plus wave damping so shockwaves stay sharp without ringing. |
+| *Arrhenius Kinetics* | Fire rate $\propto e^{-T_{\text{act}}/T}$: near zero when cold, then suddenly vertical above `535 K` so one spark triggers a self-sustaining flame front. |
+| *`D3Q19` Lattice-Boltzmann* | Simulating liquid by tracking 19 arrow directions per cell (rest + 6 faces + 12 edges) doing two dead-simple steps: *relax* locally, *shift* to neighbors. |
+| *ALE Co-Moving Grid* | *"Arbitrary Lagrangian-Eulerian"*: letting a $32^3$ water simulation box slide through space alongside a flying splash instead of meshing the whole universe. |
+| *Drucker-Prager / Von Mises* | Measuring shear twist ($\sigma_{\text{vm}}$) plus pull/push pressure ($p$): rock hates being pulled apart ($1.85\times$ weaker) way more than being squeezed! |
+| *Griffith Phase-Field (`dmg`)* | Tracking micro-cracks as a smooth `0.0 -> 1.0` float that weakens stiffness as $(1-\text{dmg})^2$, automatically concentrating stress at sharp crack tips. |
+| *Beer-Lambert + Gyroid* | Fading light exponentially through smoke ($e^{-\text{density}\cdot\text{dist}}$) sculpted by `dot(sin(p), cos(p.yzx))` so clouds look like 3D cauliflower. |
+
+** The Map of the Territory (Where Everything Lives)
+
+#+BEGIN_SRC text
+  +-----------------------------------------------------------------------------+
+  |                     tmblas_voxels/src/main.carp (60 FPS Loop)               |
+  |  1. harvest-gpu-pde!   (non-blocking async MapRead of last frame's GPU PDEs)|
+  |  2. step-orbits!       (6-DOF bodies, collisions, joints, fluids, gas, rock)|
+  |  3. queue-gpu-pde!     (single-encoder WebGPU compute: Acoustic/Atmos/Solid)|
+  |  4. tmv_render_frame   (camera gauge rebase -> single-pass WGSL raymarcher) |
+  +-----------------------------------------------------------------------------+
+          |                   |                    |                   |
+          v                   v                    v                   v
+  +---------------+   +---------------+   +-----------------+   +---------------+
+  |  carp-coords  |   |   carp-blas   |   | carp-blas-phys  |   |   carp-pde    |
+  | InfiniteScale |   | PyramidBlas64 |   | Bitplane POPCNT |   | (defpde ...)  |
+  | InfinitePos   |   | FOLD_BIT      |   | 6-DOF + SDF Col |   | C99 + WGSL    |
+  | Time Dilation |   | 16B HashDag64 |   | SWAR Fracture   |   | :f16 SSP-RK2/3|
+  +---------------+   +---------------+   | Delassus Joints |   | PdeGpuSession |
+          |                   |           +-----------------+   +---------------+
+          v                   v                    |                   |
+  +---------------+   +---------------+            v                   v
+  |   carp-tlas   |   |   carp-mlas   |   +-----------------+   +---------------+
+  | 80B CWBVH8    |   | 20-dbl Moment |   | carp-fvm / lbm  |   |  carp-tmblas  |
+  | Octant Stack  |   | M2M / M2L FMM |   | ALE FluidParcel |   | Nested Pockets|
+  +---------------+   | Kelvin Vortex |   | D3Q19 GPU Bricks|   | Equiv. Princ. |
+                      +---------------+   +-----------------+   +---------------+
+#+END_SRC
+
+Jump directly into the top-level files:
+- Engine loop & hotkeys: [[file:/home/sqrew/Desktop/tmblas_voxels/src/main.carp::1][tmblas_voxels/src/main.carp]]
+- Scene orchestrator: [[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_geode.carp::1][tmblas_voxels/src/scene_geode.carp]]
+- Entity structs & constants: [[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_types.carp::29][tmblas_voxels/src/scene_types.carp]]
+- WebGPU raymarcher & volumetrics: [[file:/home/sqrew/Desktop/tmblas_voxels/src/shaders_tmblas.carp::1][tmblas_voxels/src/shaders_tmblas.carp]]
+- WebGPU C/Dawn host & buffers: [[file:/home/sqrew/Desktop/tmblas_voxels/src/tmblas_wgpu.h::1][tmblas_voxels/src/tmblas_wgpu.h]]
+
+-----
+
+* Chapter 1: Bi-Infinite Coordinates & Chrono-Scale (=carp-coords=)
+
+** 1. The 10-Second Intuition
+Standard game engines store positions as 32-bit floats (`f32`). An `f32` only has **24 bits of mantissa** (~7 decimal digits).
+- Walk `16 km` (`16,384 m`) from `(0,0,0)` and the smallest step an `f32` can represent is `2 millimeters` — your gun starts shaking in your hands (*floating-point jitter*).
+- Zoom down below $10^{-45}\text{ m}$ and `f32` underflows to `0.0`. Even `f64` dies completely past $10^{\pm 308}\text{ m}$.
+
+=carp-coords= breaks out of IEEE floats completely using three ideas:
+1. **`InfiniteScale`**: Store zoom level as `mant * 2^exp2` where `exp2` is a **64-bit integer** (`int64_t`). That spans $2^{-2^{62}}$ to $2^{+2^{62}}$ meters ($\approx 10^{-1.38 \times 10^{18}}$ to $10^{+1.38 \times 10^{18}}$ meters — trillions of universes larger than the observable universe and trillions of orders smaller than the Planck length!).
+2. **`InfinitePos`**: Store 3D position as a **sparse list of `(limb_index k, dx, dy, dz)` chunks** in base $2^{32}$, using *signed* digits so adding a nanometer offset at a light-year coordinate only stores **2 chunks** instead of a million zeros!
+3. **Camera Gauge Rebasing**: Right before rendering, subtract the camera's `InfinitePos` from every object's `InfinitePos` and divide by the camera's `InfiniteScale`. On the GPU, the camera is **always at `(0, 0, 0)`** and nearby objects have clean `O(1.0)` `f32` coordinates!
+
+** 2. The Exact Bits & Math
+
+*** A. `InfiniteScale` & 128-Bit Fixed-Point Powers of 10
+In [[file:/home/sqrew/Desktop/carp-coords/infinite_bits.h::14][carp-coords/infinite_bits.h]], a scale is normalized so:
+$$S = m \cdot 2^{e_2}, \qquad m \in [1.0, 2.0), \quad e_2 \in \texttt{int64\_t}$$
+
+How do you print $S$ in decimal scientific notation (like `1.00e-500000 m` on the HUD) when `pow(10.0, -500000)` is `0.0` in C?
+Take $\log_{10}(S)$:
+$$\log_{10}(m \cdot 2^{e_2}) = \log_{10}(m) + e_2 \cdot \log_{10}(2)$$
+If $e_2 = -1{,}660{,}964$, multiplying $e_2$ by a `double` approximation of $\log_{10}(2)$ loses precision in the fractional part after $2^{53}$! So [[file:/home/sqrew/Desktop/carp-coords/infinite_bits.h::33][infinite_bits.h:33-37]] stores $\log_{10}(2)$ as a **128-bit unsigned fixed-point constant**:
+- `CCOORDS_LOG10_2_FHI = 0x4D104D427DE7FBCCULL` ($\lfloor \log_{10}(2) \cdot 2^{64} \rfloor$)
+- `CCOORDS_LOG10_2_FLO = 0x47C0A8C70EB1A0C9ULL` (next 64 fractional bits!)
+
+Using `ccoords_umul128` (which breaks $64\times 64 \to 128$-bit multiply into four 32-bit halves so it works natively in 32-bit WebAssembly!), it separates the exact integer power `e10` from the tiny `[0, 1)` fractional remainder `f10`, and only calls `pow(10.0, f10)` on that safe `[0, 1)` fraction!
+
+*** B. Why *Balanced Signed* Radix-$2^{32}$ Kills the Borrow Cascade
+Suppose you stand at $X = +1\text{ meter}$ (`k = 0, d = +1`) and step backward by $10^{-300}\text{ meters}$ (`k = -31, d = -1`).
+
+In ordinary *unsigned* base-10 or base-$2^{32}$ arithmetic (like standard BigInt libraries):
+$$1.000000000\dots - 0.000000001 = 0.999999999\dots$$
+Every single intermediate limb from `k = -1` down to `k = -30` fills up with `0xFFFFFFFF`! If you step back and forth across `1.0`, you allocate and flip **millions of limbs** across empty scale gaps.
+
+In **balanced signed radix-$2^{32}$** ([[file:/home/sqrew/Desktop/carp-coords/infinite_bits.h::46][ccoords_bal32_digit]]), each digit is signed `int32_t` in $[-2^{31}, +2^{31}-1]$:
+#+BEGIN_SRC c
+static inline int32_t ccoords_bal32_digit(int64_t s, int64_t* out_carry) {
+    int32_t d = (int32_t)(uint32_t)((uint64_t)s); // wraps uniquely into [-2^31, +2^31 - 1]!
+    *out_carry = (s - (int64_t)d) / 4294967296LL; // exact integer division by 2^32!
+    return d;
+}
+#+END_SRC
+Look at that 3-line C gem: casting `(int32_t)(uint32_t)s` automatically picks the unique remainder $d \in [-2^{31}, 2^{31}-1]$, so $s - d$ is *guaranteed* to be an exact multiple of $2^{32}$!
+
+Result:
+#+BEGIN_SRC text
+  Unsigned BigInt for (2^0 - 2^-992):
+  [k=-1: 0xFFFFFFFF] [k=-2: 0xFFFFFFFF] ... (31 dense limbs!) ... [k=-31: 0xFFFFFFFF]
+
+  Balanced Signed InfinitePos for (2^0 - 2^-992):
+  [k=0: +1]  .................. (ZERO limbs stored in gap!) ..................  [k=-31: -1]
+#+END_SRC
+Two limbs total! And when you step $+2^{-992}$ back across the seam, `-1 + 1 = 0`, the `k = -31` limb vanishes cleanly, and `k = 0` never even flinched.
+
+*** C. Scale-Coupled Time Dilation (`Chrono-Scale`)
+Why does `tmblas_voxels` scale simulation $\Delta t$ with pocket size when Time Dilation (`T`) is active?
+Think about physical wave & drop speeds:
+- Drop a pebble from height $h = 1\text{ cm}$ vs an asteroid from $h = 1\text{ km}$ under comparable local stress/acceleration, or send a $3{,}000\text{ m/s}$ acoustic shockwave across a $1\text{ }\mu\text{m}$ crystal ($\Delta t_{\text{cross}} = 0.33\text{ nanoseconds}$) vs a $1\text{ km}$ megastructure ($\Delta t_{\text{cross}} = 0.33\text{ seconds}$).
+- Natural physical characteristic timescales scale linearly with characteristic length $L$:
+  $$\tau_{\text{char}} \sim \frac{L}{c_s}$$
+When your camera shrinks to $S_{\text{cam}} = 10^{-6}\text{ m}$, `pocket-time-scale` slows world time proportionally so micro-scale T-handles spin at comfortable human-eye speeds while the `64 m` macro boulders outside freeze into majestic slow-motion monuments!
+
+** 3. Code Map (`C-c C-o` to Jump)
+- 128-bit `log2(10)` / `log10(2)` & balanced limb arithmetic: [[file:/home/sqrew/Desktop/carp-coords/infinite_bits.h::27][carp-coords/infinite_bits.h]]
+- `InfiniteScale` & `InfinitePos` Carp API + `rebase-delta`: [[file:/home/sqrew/Desktop/carp-coords/infinite_pos.carp::1][carp-coords/infinite_pos.carp]]
+- Pocket-to-camera gauge rebasing in `GeodeScene`: [[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_atmos.carp::1670][tmblas_voxels/src/scene_atmos.carp]]
+
+** 4. Study Lab Experiment
+1. Fly down into the `16 mm` Emerald Vault (`3`) and down again to the `1 µm` Micron Gyro-Astrolabe (`4`) while watching the HUD scale readout.
+2. Toggle `T` (Chrono-Scale Time Dilation) off and on while looking *up* out of the vault toward the macro orbiting shards: notice how their relative speed changes while **zero vertex jitter** occurs even at $10^{-6}\text{ m}$, because `ro` in WGSL is still `(0.0, 0.0, 0.0)`!
+
+-----
+
+* Chapter 2: The 32-Bit Voxel Word, `64-Tree` Pyramids & `16-Byte` Cyclic Fractals (=carp-slab= & =carp-blas=)
+
+** 1. The 10-Second Intuition
+How do you fit destructible smooth rock, glowing heat, micro-cracks, boiling water, magma, and a 68-billion-voxel Menger megastructure inside a 64 MB browser WASM tab at 60 FPS?
+1. **One `uint32_t` per voxel**: Instead of fat structs, every physical property of a solid voxel (`material`, `smooth SDF distance`, `temperature`, `crack damage`, and `phase`) packs into **one 32-bit integer**.
+2. **`64-Tree` (`4x4x4` Branching) instead of Octrees (`2x2x2`)**: An octree takes 6 pointer hops to reach $64^3$. A 64-tree (`4x4x4` per level) uses **64-bit bitmasks** (`uint64_t`), where every bit is one child, reaching $64^3$ in just **3 hops** (`s2 -> s1 -> leaf brick`) using single-instruction CPU/GPU bit-ops!
+3. **`FOLD_BIT`**: Deep inside a solid boulder (or out in empty vacuum), all 64 voxels in a $4\times 4\times 4$ brick are identical. Instead of allocating 64 `uint32_t` words (`256 bytes`) in the pool, we set the top bit (`0x80000000u`) of the directory pointer and inline the shared voxel properties directly in the lower 30 bits (**0 bytes of pool memory!**).
+4. **Cyclic `HashDAG`**: If two tree branches are identical, hash-intern them to the *same* 16-byte node. If a fractal branch is identical to *its own parent*, point its child index **at itself** — creating an infinite self-similar megastructure in **16 bytes**!
+
+** 2. The Exact Bits & Layouts
+
+*** A. Anatomy of the 32-Bit Solid Voxel Word (`phase == 0`)
+#+BEGIN_SRC text
+  Bit:  31  30..28   27....23   22......16   15........8   7.........0
+       +---+-------+----------+------------+-------------+-------------+
+       | 0 | phase | damage_q5|  temp_q7   |   sdf_q8    |   mat_id    |
+       +---+-------+----------+------------+-------------+-------------+
+             3 bits   5 bits      7 bits       8 bits        8 bits
+             (0=sol)  (0..31)    (Kelvin)   (128 + 80*d)    (1..255)
+#+END_SRC
+
+Let's decode every field:
+- **`bits 0..7` (`mat_id`, `0..255`)**: Indexes directly into the unified 256-entry `MaterialTable` ([[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_materials.carp::18][scene_materials.carp:18]]):
+  - `1` = Volcanic Basalt (`450 kg/m^3`, melts `1520 K`)
+  - `2` = Rift Aether Core (`1800 kg/m^3`, melts `2450 K`)
+  - `3` = Cyan Crystal (`520 kg/m^3`, brittle quartz)
+  - `4` = Obsidian Fuse Stone (`1450 kg/m^3`, resistive heater, melts `1340 K`!)
+  - `5` = Emerald Vault Aerogel (`210 kg/m^3`, floats on water & magma!)
+  - `7` = Sculpted Gold (`4500 kg/m^3` = $10\times$ basalt, low-resistance conductor, melts `1950 K`)
+  - `8` = Gilded Amethyst Menger Stone (`900 kg/m^3`)
+- **`bits 8..15` (`sdf_q8`, `0..255`)**: Quantized Signed Distance Field!
+  $$\texttt{sdf\_q8} = \text{clamp}_{1..255}\!\big(\text{round}(128 + 80 \cdot d_{\text{vox}})\big), \qquad d_{\text{vox}} = \frac{\texttt{sdf\_q8} - 128}{80.0}$$
+  - `sdf_q8 == 128` $\implies d = 0.0$ (exact rock surface!)
+  - `sdf_q8 < 128` $\implies d < 0.0$ (inside solid rock, down to $-1.5875$ voxels)
+  - `sdf_q8 > 128` $\implies d > 0.0$ (outside rock halo apron, up to $+1.5875$ voxels, allowing smooth trilinear interpolation across voxel boundaries without staircase facets!)
+- **`bits 16..22` (`temp_q7`, `0..127`)**: Quantized solid temperature above ambient (`~295 K` up to incandescent `> 2,500 K`), driving blackbody thermal glow in WGSL and passive melting when $T > T_{\text{melt}}(\texttt{mat\_id})$!
+- **`bits 23..27` (`damage_q5`, `0..31`)**: Persistent Griffith phase-field fracture & cyclic fatigue damage ($\text{dmg} = \texttt{damage\_q5} / 31.0 \in [0, 1]$). Zero extra VRAM buffers needed — cracks live right inside the voxel word and render as glowing/darkened fissures!
+- **`bits 28..30` (`phase`, `0..7`)**:
+  - `0` = Solid SDF matter
+  - `1` = Liquid (`FluidParcel` water/magma cell)
+  - `2` = Boiled Steam / Vapor cloud
+
+*** B. `PyramidBlas64` & `FOLD_BIT` Directory Layout
+A `64 x 64 x 64` object (`262,144` voxels) is divided into $16 \times 16 \times 16 = 4{,}096$ bricks of $4\times 4\times 4$ voxels each:
+#+BEGIN_SRC text
+  Level 2 (Root):  s2_occ (1 x uint64_t)         -> 4x4x4 coarse regions (each 16^3 voxels)
+                        |
+  Level 1:         s1_occ (64 x uint64_t)        -> 4x4x4 bricks inside each 16^3 region
+                        |
+  Level 0 (Dir):   dir[4096] (uint32_t slot)
+                     |-- 0x00000000              -> Empty vacuum (skip!)
+                     |-- 0x80000000 | payload30  -> FOLD_BIT! Uniform solid/liquid brick (0 pool slots!)
+                     +-- 0x40000000 | pool_id    -> Unfolded boundary brick in RingPool[pool_id]:
+                                                      - headers[pool_id * 8 + 0..1]: 64-bit occ mask
+                                                      - headers[pool_id * 8 + 2..3]: 64-bit solid mask
+                                                      - headers[pool_id * 8 + 4..5]: 64-bit awake mask
+                                                      - RingPool[pool_id * 64 + 0..63]: 64 x uint32_t voxels
+#+END_SRC
+Why is `FOLD_BIT` such a cheat code? Because in any 3D solid object of width $N$, the interior volume is $O(N^3)$ while the surface skin is only $O(N^2)$! Only the thin 1-brick surface skin allocates `RingPool` slots; the entire solid core folds into single `dir[bi]` integers.
+
+*** C. The `16-Byte` 1-Node Cyclic Menger Sponge (`HashDag64`)
+Look at how a `HashDag64` internal node works:
+#+BEGIN_SRC text
+  16-Byte HashDag64 Node (4 x uint32_t):
+  +-----------------------------------+-----------------------------------+
+  | w0: occ_lo (bits 0..31 of 4x4x4)  | w1: occ_hi (bits 32..63 of 4x4x4) |
+  +-----------------------------------+-----------------------------------+
+  | w2: first_child_edge_offset       | w3: mat_tag / hash_meta           |
+  +-----------------------------------+-----------------------------------+
+#+END_SRC
+Instead of storing 64 child pointers (which would cost 256 bytes per node!), a node only stores pointers for its **occupied** bits (`popcnt64(occ)` edges). To find the child for bit `b`:
+1. Check `(occ & (1ULL << b)) != 0`. If `0`, it's empty air!
+2. If `1`, its child pointer is at `edges[first_child_edge_offset + popcnt64(occ & ((1ULL << b) - 1))]`!
+
+Now here is the mind-bender for the **`1.2 km` Menger Megastructure**:
+- A $4\times 4\times 4$ Menger sponge carves out the center $2\times 2$ cross along X, Y, and Z (`24` carved sub-cubes, `40` solid sub-cubes).
+- What sits inside each of those `40` occupied sub-cubes? **Another identical $4\times 4\times 4$ Menger sponge!**
+- So we create **Node `#1`** with `popcnt(occ) == 40`, and set all 40 of its child edges to point back to **Node `#1`**!
+- At `max_depth = 6`, that single 16-byte node + 40 `u32` edges (`176 bytes` total!) defines a $64^6 \times 64 = (4^6)^3 = 4{,}096^3 \approx \mathbf{68.7\text{ billion}}$ voxel cathedral!
+- **Cone-LOD (`1-CLZ`)**: When a ray is `800 m` away, descending all 6 levels would alias sub-pixel details and waste GPU cycles. The raymarcher computes the pixel footprint `cone_radius = cone_tan * t_cam` and stops descending the DAG the instant `node_voxel_size <= cone_radius`!
+- **Lazy Copy-on-Write (`CoW`) Carving**: What happens when you shoot a cannonball into that 1-node cyclic fractal? You obviously don't want a crater in one pillar to appear in *every* pillar across all `1.2 km`! So `HashDag64` unrolls *only* the single 6-node root-to-leaf spine touched by the crater, allocating ~6 new 16-byte nodes while the other `39` untouched siblings at every level keep pointing straight back into the original 16-byte cyclic node!
+
+** 3. Code Map (`C-c C-o` to Jump)
+- `PyramidBlas64` (`s2 -> s1 -> dir -> RingPool` & `FOLD_BIT`): [[file:/home/sqrew/Desktop/carp-blas/blas_pyramid.carp::1][carp-blas/blas_pyramid.carp]]
+- `HashDagPool64` (`16-byte` interned cyclic DAG, Cone-LOD & lazy CoW): [[file:/home/sqrew/Desktop/carp-blas/blas_hashdag.carp::1][carp-blas/blas_hashdag.carp]]
+- `HashDag64` GPU encoding tag (`0x40000000 | (depth << 24) | root_id`): [[file:/home/sqrew/Desktop/carp-tmblas/tmblas_hierarchy.carp::10][carp-tmblas/tmblas_hierarchy.carp]]
+
+** 4. Study Lab Experiment
+1. Fly out to the `1.2 km` Gilded Amethyst Menger Megastructure and fire a boulder or laser crater into one pillar.
+2. Watch the HUD `Pool` / `DAG` telemetry: carving a detailed crater into a multi-billion-voxel fractal only allocates a tiny handful of new 16-byte DAG spine nodes, leaving the entire rest of the `1.2 km` cathedral pointing to Node `#1`!
+
+-----
+
+* Chapter 3: World Broadphase — The `80-Byte` `CWBVH8` (=carp-tlas=)
+
+** 1. The 10-Second Intuition
+Before the raymarcher steps through voxels inside an asteroid, it has to know *which* of the 100+ asteroids, shards, contraptions, and fluid parcels a camera ray actually hits.
+- Testing all 100 boxes per pixel at $1920\times 1080$ is $200\text{ million}$ box tests per frame (lag city).
+- A classic binary BVH (2 children per node) forces GPU threads in a 32-wide warp to chase deep pointer chains and diverge wildly (`if left {} else {}`).
+- **Ylitie-Karras-Laine `CWBVH8`** solves both: every node holds **up to 8 children** compressed into **80 bytes** (`5 x vec4<u32>`). Why 80 bytes? Because instead of storing six 32-bit floats (`24 bytes` $\times 8 = 192\text{ bytes}$) for the 8 child boxes, it stores the parent's `pmin` (`3 floats`), **three 1-byte power-of-two exponents** `(ex, ey, ez)`, and packs all 8 children's `min/max` walls as **1-byte (`0..255`) grid ticks** inside the parent!
+
+** 2. The Exact 80-Byte Bit Layout & IEEE-754 Trick
+From [[file:/home/sqrew/Desktop/carp-tlas/tlas_cwbvh8.h::15][carp-tlas/tlas_cwbvh8.h:15-27]]:
+#+BEGIN_SRC text
+  vec4 #0 (w[0..3]):   [ pmin.x (f32) | pmin.y (f32) | pmin.z (f32) | child_mask8:ez:ey:ex ]
+  vec4 #1 (w[4..7]):   [ imask8       | child_base32 | prim_base32  | mlas_node_id32       ]
+  vec4 #2 (w[8..11]):  [ qlox_0..3    | qlox_4..7    | qhix_0..3    | qhix_4..7            ] (8 x u8 X slabs)
+  vec4 #3 (w[12..15]): [ qloy_0..3    | qloy_4..7    | qhiy_0..3    | qhiy_4..7            ] (8 x u8 Y slabs)
+  vec4 #4 (w[16..19]): [ qloz_0..3    | qloz_4..7    | qhiz_0..3    | qhiz_4..7            ] (8 x u8 Z slabs)
+                       ---------------------------------------------------------------------
+                       Total = 20 x uint32_t = 80 bytes!
+#+END_SRC
+
+Look at the two ultra-clean bit tricks inside `tlas_cwbvh8.h`:
+1. **Zero-Math Power-of-Two Step Decode (`cb_cwbvh8_e8_step`)**:
+   An IEEE-754 `float` has `sign (1 bit) | exponent (8 bits, bits 23..30) | mantissa (23 bits)`.
+   When mantissa = `0`, shifting an 8-bit biased exponent `e` left by 23 bits (`u2f(e << 23u)`) constructs $2^{e - 127}$ **in a single bit-shift + bitcast** (`0` `powf` calls, `0` multiplies, and multiplying by a power of two in `f32` has **zero mantissa rounding error**!).
+2. **Conservative `floor` / `ceil` Verification (`cb_cwbvh8_quantize_child`)**:
+   Child `c`'s decoded box is:
+   $$\text{cmin}_x = \text{pmin}_x + \texttt{qlox}_c \cdot 2^{e_x - 127}, \qquad \text{cmax}_x = \text{pmin}_x + \texttt{qhix}_c \cdot 2^{e_x - 127}$$
+   Lines [[file:/home/sqrew/Desktop/carp-tlas/tlas_cwbvh8.h::95][95-96]] explicitly verify in `f32` that `decoded_min <= true_min` (decrementing `qlo` if `f32` addition rounded up) and `decoded_max >= true_max` (incrementing `qhi` if `f32` addition rounded down). That guarantees a quantized box is *strictly conservative* — **never** clipping a grazing ray!
+3. **`popcnt` Child Indexing (`imask8`)**:
+   Instead of storing 8 child IDs (`32 bytes`), the node stores just `child_base32` (first internal child node) and `prim_base32` (first leaf instance), plus an 8-bit mask `imask8` (`1` = internal node, `0` = leaf).
+   Child slot `c`'s array index is simply:
+   - Internal node: `child_base32 + popcnt(imask8 & ((1u << c) - 1u))`
+   - Leaf instance: `prim_base32 + popcnt((child_mask8 & ~imask8) & ((1u << c) - 1u))`
+
+** 3. Code Map (`C-c C-o` to Jump)
+- 8-bin SAH builder -> greedy 8-way collapse -> `80B` quantizer: [[file:/home/sqrew/Desktop/carp-tlas/tlas_cwbvh8.h::15][carp-tlas/tlas_cwbvh8.h]]
+- Carp `TlasIndex` & `CWBVH8` wrapper: [[file:/home/sqrew/Desktop/carp-tlas/tlas_cwbvh8.carp::1][carp-tlas/tlas_cwbvh8.carp]]
+- GPU front-to-back priority-stack `CWBVH8` traversal in WGSL: [[file:/home/sqrew/Desktop/tmblas_voxels/src/shaders_tmblas.carp::1][tmblas_voxels/src/shaders_tmblas.carp]]
+
+** 4. Study Lab Experiment
+Spam 40+ tumbling shards and contraptions (`G` / `B`) in the same pocket while watching FPS: because `CWBVH8` sorts hit children front-to-back (`t_near`), the raymarcher enters the closest opaque asteroid *first* and immediately prunes all 39 occluded asteroids behind it without ever touching their `PyramidBlas64` bricks!
+
+-----
+
+* Chapter 4: Nested Scale Pockets, Equivalence Principle & `MLAS` Multipole Fields (=carp-mlas= & =carp-tmblas=)
+
+** 1. The 10-Second Intuition
+Suppose you shrink a `16 mm` Emerald Vault (`Pocket #2`) and bolt it onto an orbiting `8 m` asteroid (`Pocket #1`) inside a `64 m` Geode (`Pocket #0`), and inside that `16 mm` Vault sits a `1 µm` spinning Gyro-Astrolabe (`Pocket #3`).
+
+Two huge physics questions appear immediately:
+1. **Why doesn't the `1 µm` gyro slam into the wall of the `16 mm` vault at $20\text{ m/s}$ (= $20{,}000{,}000\text{ }\mu\text{m/s}$!) while the host asteroid orbits the Rift Core?**
+   Because of **Einstein's Equivalence Principle**! Inside the International Space Station orbiting Earth at $7{,}700\text{ m/s}$, a floating pen doesn't slam into the wall — *both* the station and the pen fall in the same macro gravitational field. Only **tidal gradients** (stretching across the room) and **non-gravitational contact jolts** (thrusters or meteor impacts!) are felt inside the co-moving pocket!
+2. **How do gravity, electric charge, thermal light, acoustic blast waves, and magnetic vortex rings cross between scale pockets in $O(1)$ without $N^2$ loops?**
+   Through **`MLAS` (`Multipole Level Acceleration Structure`)** — a tree where every node summarizes all matter inside it as a **20-double multipole** (`M2M` bottom-up), and pushes smooth background fields + tidal gradients back down (`M2L` top-down)!
+
+** 2. The Exact Physics & Math
+
+*** A. The Unified 20-Double `MlasMoment` ($l \le 2$ Expansion)
+Gravity ($\Phi_g = -GM/r$), electrostatics ($\Phi_e = k_e Q/r$), isotropic acoustic volume sources ($\Phi_a = -\dot{V}/(4\pi r)$), and Biot-Savart streamfunctions ($\boldsymbol{\Psi} = \frac{1}{4\pi}\boldsymbol{\alpha}/r$) are **all governed by the exact same $1/r$ Green's function of the 3D Laplacian** ($\nabla^2 (1/r) = -4\pi\delta(\mathbf{x})$)!
+
+So instead of building 5 separate spatial trees, `MlasMoment` ([[file:/home/sqrew/Desktop/carp-mlas/mlas_moments.carp::1][carp-mlas/mlas_moments.carp]]) stores one 20-double tuple per cluster centered at $\mathbf{x}_c$:
+1. **Monopoles ($l = 0$)**: Mass $M$, Electric Charge $Q$, Radiant Luminosity $L$, Acoustic Volume Rate $\dot{V}$.
+2. **Dipoles ($l = 1$)**: Electric Dipole $\mathbf{p}$ (`3 doubles`), Magnetic / Vorticity-Volume Dipole $\boldsymbol{\mu}$ (`3 doubles`).
+3. **Traceless Quadrupole Tensor ($l = 2$)**: $Q_{ij} = \sum m_k \big(3 \Delta x_{k,i}\Delta x_{k,j} - |\Delta\mathbf{x}_k|^2 \delta_{ij}\big)$ (`6 symmetric doubles`: `Qxx, Qyy, Qzz, Qxy, Qyz, Qzx` — capturing whether an asteroid is pancake-shaped, cigar-shaped, or dumbbell-shaped!).
+
+*** B. Bottom-Up `M2M` & Cross-Pocket Scale Powers ($s^0, s^1, s^2$)
+- **Superbrick Homogenization (`extract-unit-moments`)**: A `64^3` `PyramidBlas64` has up to $4{,}096$ `4x4x4` bricks. At spawn/carve time, [[file:/home/sqrew/Desktop/carp-tmblas/tmblas_hierarchy.carp::79][tmblas_hierarchy.carp:79]] collapses them via exact parallel-axis `MlasMoment.combine` into at most **64** ($4\times 4\times 4$) unit-frame moments (`35x` speedup!). When the asteroid tumbles, we simply rotate & translate those $\le 64$ moments (`0` stale field ghosts!).
+- **Cross-Octave Rescaling**: When a child pocket of scale $s_{\text{child}}$ reports its `root-moment` up to its parent pocket of scale $s_{\text{parent}}$, let $s = s_{\text{child}} / s_{\text{parent}}$:
+  - Monopoles ($M, Q, L$) scale as **$s^0$** (1 kg inside a millimeter box is still 1 kg!).
+  - Dipoles ($\mathbf{p}, \boldsymbol{\mu}$) have units of $[\text{charge}\cdot\text{length}]$, so they scale by **$s^1$**.
+  - Quadrupoles ($Q_{ij}$) have units of $[\text{mass}\cdot\text{length}^2]$, so they scale by **$s^2$**.
+
+*** C. Top-Down `M2L` Local Taylor Expansion & Equivalence-Principle Jolts
+Going back *down* the hierarchy (`M2L`), distant masses at displacement $\mathbf{r}$ from a pocket anchor contribute a smooth local Taylor field (`MlasLocalTaylor`):
+$$\mathbf{g}(\mathbf{x}_0 + \delta\mathbf{x}) \approx \underbrace{\mathbf{g}(\mathbf{x}_0)}_{\text{uniform free-fall}} + \underbrace{\mathbf{H}_{\text{tidal}} \, \delta\mathbf{x}}_{\text{3x3 tidal stretch/squeeze!}}$$
+Look at `TmblasPocket.host-accel` in [[file:/home/sqrew/Desktop/carp-tmblas/tmblas_pocket.carp::66][tmblas_pocket.carp:66]]:
+- If a nested pocket is riding *on* a free-falling `host-inst-id` asteroid, the uniform background gravity $\mathbf{g}(\mathbf{x}_0)$ accelerates *the host asteroid itself*, so inside the co-moving pocket frame it **cancels out identically**!
+- Only **tidal differential gravity** ($\mathbf{H}_{\text{tidal}}\,\delta\mathbf{x}$) plus **contact collision jolts** ($\mathbf{a}_{\text{jolt}} = -\Delta\mathbf{v}_{\text{contact}} / \Delta t$ when another boulder smashes into the host asteroid!) shake the objects inside the miniature vault! That's why hitting the host asteroid outside visibly rattles the `16 mm` & `1 µm` relics inside!
+
+*** D. Gridless 3D Kelvin Vortex Rings (`MlasVortexCloud`)
+In [[file:/home/sqrew/Desktop/carp-mlas/mlas_vortex.carp::89][carp-mlas/mlas_vortex.carp:89]], explosions and shock wands spawn closed circular rings of regularized Rosenhead-Winckelmans vortex filaments ($\boldsymbol{\alpha}_k = \Gamma \, (\hat{\mathbf{n}} \times \hat{\mathbf{e}}_r)\,ds$).
+By the **Biot-Savart Law**:
+$$\mathbf{u}(\mathbf{x}) = \frac{1}{4\pi} \sum_k \frac{\boldsymbol{\alpha}_k \times (\mathbf{x} - \mathbf{x}_k)}{\big(|\mathbf{x} - \mathbf{x}_k|^2 + \sigma_k^2\big)^{3/2}}$$
+Every segment of the ring induces forward velocity on the *opposite* side of the ring — so a Kelvin vortex ring **propels itself forward across pure `0`-byte vacuum gaps** without needing any Eulerian grid cells at all, and two coaxial rings even **leapfrog** through each other via `O(N)` Dual-Tree FMM velocity + 3D Helmholtz stretching $\frac{d\boldsymbol{\alpha}}{dt} = (\boldsymbol{\alpha}\cdot\nabla)\mathbf{u}$!
+
+** 3. Code Map (`C-c C-o` to Jump)
+- 20-double `MlasMoment`, `M2M` parallel-axis combine & `M2L` `MlasLocalTaylor`: [[file:/home/sqrew/Desktop/carp-mlas/mlas_moments.carp::1][carp-mlas/mlas_moments.carp]]
+- 3D Kelvin Vortex Rings & Blast Pulses (`MlasVortexCloud`): [[file:/home/sqrew/Desktop/carp-mlas/mlas_vortex.carp::18][carp-mlas/mlas_vortex.carp]]
+- `TmblasPocket` & `TmblasWorld` cross-scale cascade: [[file:/home/sqrew/Desktop/carp-tmblas/tmblas_pocket.carp::48][carp-tmblas/tmblas_pocket.carp]] and [[file:/home/sqrew/Desktop/carp-tmblas/tmblas_hierarchy.carp::12][carp-tmblas/tmblas_hierarchy.carp]]
+
+** 4. Study Lab Experiment
+Zoom so you can see inside the `16 mm` Co-Moving Emerald Vault while its host shard orbits, then fire a heavy boulder (`G`) into the *outside* of that host shard: watch the Equivalence-Principle inertial jolt $-\Delta\mathbf{v}_{\text{host}}$ kick the miniature crystals inside the vault in the exact opposite direction of the impact!
+
+-----
+
+* Chapter 5: 6-DOF Voxel Rigid Bodies, Dzhanibekov Flips, `SWAR` Fracture & `Delassus` Joints (=carp-blas-physics=)
+
+** 1. The 10-Second Intuition
+How do destructible multi-material voxel asteroids bounce, spin like real asymmetric T-handles in zero-G, snap into momentum-conserving pieces with **zero visual pop**, and lock together via motorized hinges and breakable welds?
+1. **Bitplane `POPCNT` + `1/12` Exact Inertia**: Count `x=1,2,3` bitplanes of a 64-bit brick occupancy mask with hardware `__builtin_popcountll` (no 64-voxel inner loop!), weight by `dens_lut[mat_id]`, and add the exact $\frac{1}{12} m_0 h^2$ self-inertia of each cubic voxel.
+2. **World-Space Angular Momentum $\mathbf{L}$ (Dzhanibekov Effect)**: Never store spin $\boldsymbol{\omega}$ as independent scalar speeds! Store **conserved angular momentum $\mathbf{L}$**, and recompute $\boldsymbol{\omega} = \mathbf{R}\,\mathbf{I}_{\text{body}}^{-1}\,\mathbf{R}^T\,\mathbf{L}$ every substep — asymmetric T-handles automatically do the famous space-station 180-degree flip!
+3. **`SWAR dilate64` Island Fracture + Integer-Brick Recentering**: When you carve a rock bridge in half, flood-fill connectivity in 64-bit registers (`cbphys_dilate64`), split disconnected islands into new `BlasRigidBody` shards, shift bricks by whole multiples of `4 * voxel_size`, and advance `geom_pos` by the *exact* canceling vector (`0.000000 m` visual pop!).
+4. **$3\times 3$ Delassus Joint Matrix**: Anchor bolts to **geometric center** (not Center of Mass, so mining half an asteroid or adding a Gold counterweight *never* teleports a hinge bolt off its physical voxel!), and solve coupled 3-axis impulses directly via a $3\times 3$ linear system.
+
+** 2. The Exact Bits & Equations
+
+*** A. Loop-Free Bitplane `POPCNT` Moments & Where `1/12` Comes From!
+In a $4\times 4\times 4$ brick, bit index `b = x | (y << 2) | (z << 4)` (`0..63`).
+Look at the constant masks in [[file:/home/sqrew/Desktop/carp-blas-physics/blas_phys_bits.h::23][blas_phys_bits.h:23-33]]:
+- `CBPHYS_X1 = 0x2222222222222222ULL` (all 16 voxels with `x == 1`)
+- `CBPHYS_X2 = 0x4444444444444444ULL` (all 16 voxels with `x == 2`)
+- `CBPHYS_X3 = 0x8888888888888888ULL` (all 16 voxels with `x == 3`)
+
+Instead of looping `for (int i = 0; i < 64; i++)`, [[file:/home/sqrew/Desktop/carp-blas-physics/blas_phys_bits.h::65][cbphys_accum_bitplane64]] computes $\sum x$ and $\sum x^2$ across all 64 voxels in **three CPU `POPCNT` instructions**:
+#+BEGIN_SRC c
+int cx1 = __builtin_popcountll(m & CBPHYS_X1);
+int cx2 = __builtin_popcountll(m & CBPHYS_X2);
+int cx3 = __builtin_popcountll(m & CBPHYS_X3);
+double lx  = (double)(cx1 + 2*cx2 + 3*cx3); // exact sum(x_i)!
+double lxx = (double)(cx1 + 4*cx2 + 9*cx3); // exact sum(x_i^2)!
+#+END_SRC
+And if `FOLD_BIT` is set? [[file:/home/sqrew/Desktop/carp-blas-physics/blas_phys_bits.h::101][cbphys_accum_solid_cube]] doesn't even touch bitmasks — it uses closed-form Gauss sums $\sum_{k=0}^{W-1} k = \frac{W(W-1)}{2}$ and $\sum_{k=0}^{W-1} k^2 = \frac{(W-1)W(2W-1)}{6}$ in $O(1)$!
+
+Now look at line [[file:/home/sqrew/Desktop/carp-blas-physics/blas_phys_bits.h::171][171]] of `blas_phys_bits.h`:
+#+BEGIN_SRC c
+double vxx = fmax(0.05 * fn, (M->sxx - M->sx * mx) + fn * (1.0 / 12.0));
+#+END_SRC
+**Why `+ fn * (1.0 / 12.0)`?**
+Suppose a shard is eroded down to **1 single voxel** (`fn = 1`). Its center *is* the Center of Mass, so `M->sxx - M->sx * mx == 0`! Without the self-inertia of a solid cube of width $h = 1$, a 1-voxel rock would have $I = 0$ and dividing by $I$ would explode to `Infinity`!
+For a unit cube $[-1/2, +1/2]^3$:
+$$\int_{-1/2}^{+1/2} x^2 \, dx = \left[ \frac{x^3}{3} \right]_{-1/2}^{+1/2} = \frac{1/8 - (-1/8)}{3} = \frac{1}{12}$$
+Adding $\frac{1}{12}$ per voxel gives the **exact analytical continuous integral** of the solid polycube ($I_{xx} = m_0 h^2 (v_{yy} + v_{zz}) = \frac{1}{6} m_0 h^2$ for a single cube)!
+
+*** B. Why the Dzhanibekov / Tennis-Racket Flip Happens Automatically
+In empty space ($\boldsymbol{\tau} = \mathbf{0}$), angular momentum $\mathbf{L} = \mathbf{I}_{\text{world}}\,\boldsymbol{\omega}$ is strictly constant ($\dot{\mathbf{L}} = \mathbf{0}$), while orientation quaternion $\mathbf{q}$ rotates at rate $\dot{\mathbf{q}} = \frac{1}{2}\,(0, \boldsymbol{\omega}) \otimes \mathbf{q}$.
+In body coordinates, Euler's equations are:
+$$I_1 \dot{\omega}_1 = (I_2 - I_3)\,\omega_2 \omega_3, \qquad I_2 \dot{\omega}_2 = (I_3 - I_1)\,\omega_3 \omega_1, \qquad I_3 \dot{\omega}_3 = (I_1 - I_2)\,\omega_1 \omega_2$$
+Suppose $I_1 < I_2 < I_3$ (like a T-handle spinning mostly around its **middle** axis $\omega_2 \approx \Omega$, with tiny perturbations $\omega_1, \omega_3 \ll \Omega$). Differentiating $\dot{\omega}_1$ and plugging in $\dot{\omega}_3$:
+$$\ddot{\omega}_1 \approx \underbrace{\frac{(I_2 - I_3)(I_1 - I_2)}{I_1 I_3}}_{> \, 0 \text{ because } (I_2-I_3)<0 \text{ and } (I_1-I_2)<0!} \Omega^2 \, \omega_1$$
+Because that coefficient is **positive**, small wobbles around the intermediate axis $I_2$ grow **exponentially** ($e^{+\lambda t}$) until the T-handle flips $180^\circ$, reverses $\omega_2 \to -\Omega$, stabilizes, and flips $180^\circ$ back again periodically! Zero scripted animation — pure $3\times 3$ inertia math!
+
+*** C. `SWAR dilate64`: 6-Cycle Register Flood-Fill
+How does [[file:/home/sqrew/Desktop/carp-blas-physics/blas_phys_bits.h::46][cbphys_dilate64]] expand a 64-bit seed mask `s` to all 6 face-adjacent `(±X, ±Y, ±Z)` neighbors inside a $4\times 4\times 4$ brick without wrapping around brick edges?
+#+BEGIN_SRC c
+static inline uint64_t cbphys_dilate64(uint64_t s, uint64_t valid) {
+    uint64_t n = s
+               | ((s & ~CBPHYS_FACE_PX) << 1)   // +X step (+1 bit), masking off x==3 wall!
+               | ((s & ~CBPHYS_FACE_NX) >> 1)   // -X step (-1 bit), masking off x==0 wall!
+               | ((s & ~CBPHYS_FACE_PY) << 4)   // +Y step (+4 bits), masking off y==3 wall!
+               | ((s & ~CBPHYS_FACE_NY) >> 4)   // -Y step (-4 bits), masking off y==0 wall!
+               | ((s & ~CBPHYS_FACE_PZ) << 16)  // +Z step (+16 bits), masking off z==3 wall!
+               | ((s & ~CBPHYS_FACE_NZ) >> 16); // -Z step (-16 bits), masking off z==0 wall!
+    return n & valid;
+}
+#+END_SRC
+Masking off `CBPHYS_FACE_PX` (`0x8888888888888888ULL`, every 4th bit) before `<< 1` prevents `x = 3` from wrapping into `x = 0` of the next row! Repeating `s = cbphys_dilate64(s, occ)` until `s == prev` finds an entire 3D connected component inside a 64-voxel brick purely in CPU registers, and the 6 face masks (`s & CBPHYS_FACE_PX`, etc.) bridge directly across neighbor bricks!
+
+When an asteroid splits into two islands $A$ and $B$ from parent velocity $(\mathbf{v}_0, \boldsymbol{\omega}_0)$ about parent $\mathbf{x}_{\text{com},0}$:
+- Each daughter fragment shifts its bricks by an **integer brick offset** $\Delta\mathbf{b} \in \mathbb{Z}^3$ toward `(8, 8, 8)` and shifts its geometric world position by $\mathbf{R}\,(4 \cdot v_{\text{size}} \cdot \Delta\mathbf{b})$ so **every surviving voxel stays at the exact same world millimeter (`0.000000` pop)**!
+- Daughter $k$ inherits velocity $\mathbf{v}_k = \mathbf{v}_0 + \boldsymbol{\omega}_0 \times (\mathbf{x}_{\text{com},k} - \mathbf{x}_{\text{com},0})$ and $\boldsymbol{\omega}_k = \boldsymbol{\omega}_0$, conserving total linear and angular momentum!
+
+*** D. The $3\times 3$ Delassus Matrix & Scale-Covariant Blueprints (`blas_joints.carp`)
+Look at [[file:/home/sqrew/Desktop/carp-blas-physics/blas_joints.carp::112][blas_joints.carp:112-128]]. Suppose Body $A$ and Body $B$ are pinned together at world bolt point $\mathbf{p}$, with lever arms $\mathbf{r}_A = \mathbf{p} - \mathbf{x}_{\text{com},A}$ and $\mathbf{r}_B = \mathbf{p} - \mathbf{x}_{\text{com},B}$.
+If we apply an unknown 3D linear impulse $\mathbf{J}$ ($+ \mathbf{J}$ to $A$, $-\mathbf{J}$ to $B$), how much does the relative velocity $\Delta\mathbf{v}_{\text{bolt}} = \mathbf{v}_{\text{bolt},A} - \mathbf{v}_{\text{bolt},B}$ change?
+- Linear velocity changes by $(m_A^{-1} + m_B^{-1})\,\mathbf{J}$.
+- Angular velocity of $A$ changes by $\Delta\boldsymbol{\omega}_A = \mathbf{I}_A^{-1}(\mathbf{r}_A \times \mathbf{J})$, moving the bolt by $\Delta\boldsymbol{\omega}_A \times \mathbf{r}_A = \big(\mathbf{I}_A^{-1}(\mathbf{r}_A \times \mathbf{J})\big) \times \mathbf{r}_A$.
+Putting all 3 unit basis impulses $\mathbf{e}_0, \mathbf{e}_1, \mathbf{e}_2$ into columns gives the symmetric positive-definite **$3\times 3$ Delassus Matrix $\mathbf{K}$**:
+$$\Delta\mathbf{v}_{\text{bolt}} = \mathbf{K}\,\mathbf{J} \quad \Longrightarrow \quad \mathbf{J} = \mathbf{K}^{-1}\!\Big(-\mathbf{v}_{\text{rel}} - \frac{0.28}{\Delta t}(\mathbf{p}_A - \mathbf{p}_B)\Big)$$
+Solving $\mathbf{K}\mathbf{J} = \mathbf{b}$ with a direct $3\times 3$ Cramer/Cholesky solver (`cbphys_solve_sym3x3`) couples X, Y, and Z simultaneously (unlike scalar 1D Gauss-Seidel constraints, heavy Gold pendulums on light Emerald hinges don't stretch like rubber bands!).
+
+And what happens when you stamp a **Contraption Blueprint** (`B`) at $10^{-6}\text{ m}$ vs $10^{+2}\text{ m}$ (scale ratio $s$)?
+- Volume & Mass scale as **$s^3$** ($M \propto \rho L^3$).
+- Moment of Inertia scales as **$s^5$** ($I \propto M L^2 \propto L^5$).
+- Break Force scales as **$s^4$** (or cross-sectional area $\times$ dynamic scale), and Motor / Break Torque scales as **$s^5$** ($\tau = I \alpha \propto s^5$), so the exact same turbine blueprint spins at the same angular acceleration whether stamped on a table or inside a micron dust speck!
+
+** 3. Code Map (`C-c C-o` to Jump)
+- Bitplane `POPCNT` + `1/12` inertia, `SWAR dilate64` & SDF narrowphase C kernels: [[file:/home/sqrew/Desktop/carp-blas-physics/blas_phys_bits.h::15][carp-blas-physics/blas_phys_bits.h]]
+- `Weld / Ball / Hinge / Slider` $3\times 3$ Delassus joint & motor solver: [[file:/home/sqrew/Desktop/carp-blas-physics/blas_joints.carp::21][carp-blas-physics/blas_joints.carp]]
+- Multi-material `dens_lut` & Blueprint serializer: [[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_materials.carp::18][tmblas_voxels/src/scene_materials.carp]]
+
+** 4. Study Lab Experiment
+1. Switch to the T-Handle / Cannon launcher and fire an asymmetric T-handle spinning in zero-G: watch it execute clean periodic 180-degree **Dzhanibekov flips**!
+2. Paint a heavy **Sculpted Gold (`mat 7`)** lump onto one tip of a spinning hinge rotor or asteroid: watch `refresh-material-body-inertia!` shift the Center of Mass toward the Gold tip so it immediately wobbles eccentrically around its heavy end while its physical hinge bolt stays locked to its exact voxel!
+
+-----
+
+* Chapter 6: The `defpde` Symbolic Lisp-to-C99/WGSL Compiler & GPU Bank (=carp-pde= & =pde_gpu_bridge.carp=)
+
+** 1. The 10-Second Intuition
+Earlier we laughed about how *"generalized PDE solvers aren't really a thing"* in mainstream C++ — and why?
+Because if you write a runtime C++ OOP framework (`virtual float computeFlux(Cell* c)`), virtual-call overhead + pointer chasing + dense 3D arrays kill 99% of your CPU/GPU throughput. On the flip side, hand-writing separate sparse active-brick C99 kernels *and* Dawn/Tint WebGPU shared-memory (`var<workgroup>`) `:f16` compute shaders for every new physics equation (acoustics, compressible fire, elastic rock fracture) normally takes thousands of lines of bug-prone boilerplate per PDE.
+
+Your Lisp-to-C superpower (`carp-pde`) cheats that tradeoff at **compile time**:
+1. You write **one** 30-to-80-line declarative `(defpde Name [:channels ... :storage :f16 :integrator :rk2] ...)` S-expression.
+2. During Carp macro expansion (`defndynamic`), `pde_compiler.carp` walks your math AST once to inspect its stencil radius (`±1` $\implies 6^3$ apron, or `±2` $\implies 8^3$ apron if `div-muscl` / `biharmonic` appears!), then emits **both**:
+   - A fused, zero-overhead `-O3` C99 sparse-brick kernel (`Name.step-cfl-cpu!`), **and**
+   - A Dawn/Tint-strict `@workgroup_size(4, 4, 4)` WebGPU compute shader (`Name.wgsl`) with `var<workgroup>` LDS halo caching, `pack2x16float` `:f16` VRAM compression, cut-cell obstacle reflection, and Shu-Osher `SSP-RK2` / `SSP-RK3` time integration!
+
+** 2. The Exact Architecture, Stencils & Math
+
+*** A. Why `@workgroup_size(4, 4, 4)` + `6x6x6` LDS Halo Apron?
+Every active brick in `PdeGrid` is $4\times 4\times 4 = 64$ voxels — matching a 64-thread GPU wavefront/warp (`4 x 4 x 4 = 64` threads) 1-to-1!
+To compute a 3D Laplacian or upwind divergence on voxel `(lx, ly, lz)` inside `[0..3]^3`, each thread needs to read its `±1` neighbors (reaching `-1` and `+4` into adjacent bricks in `PyramidBlas64`!).
+If all 64 threads fetched 7 neighbors directly from global VRAM, adjacent threads would redundantly re-read the same global addresses $7\times$ and stall on memory latency.
+
+Instead, every `defpde` WGSL workgroup allocates a **`6 x 6 x 6 = 216`-cell on-chip shared memory (`var<workgroup>`) apron**:
+#+BEGIN_SRC text
+       6x6x6 Workgroup LDS Apron (216 cells = 4x4x4 core + 1-voxel halo shell)
+      +-----------------------+
+      | . . . . . .           |   1. 64 threads cooperatively load all 216 apron
+      | . +-------------+ .   |      cells (216 / 64 = max 4 loads/thread),
+      | . | 4x4x4 Core  | .   |      resolving FOLD_BIT & neighbor brick IDs ONCE.
+      | . | (64 threads)| .   |   2. workgroupBarrier();
+      | . +-------------+ .   |   3. All (nbr u dx dy dz), (laplacian u), and
+      | . . . . . .           |      (div-upwind ...) read purely from ~1-cycle LDS!
+      +-----------------------+
+#+END_SRC
+And notice the comment in [[file:/home/sqrew/Desktop/carp-pde/pde_compiler.carp::11][pde_compiler.carp:11]]: *"zero early returns above barriers"*. Dawn/Tint's strict WebGPU validator rejects any shader where one thread in a workgroup might return early before `workgroupBarrier()` (uniform control flow rule). `pde_compiler.carp` structures every load and RK stage so *all 64 threads* hit every barrier in lockstep!
+
+*** B. `:storage :f16` (`pack2x16float` = 50% VRAM & 2x Bandwidth)
+Wave equations (`TmvAcousticPde`) and elastodynamic stress waves (`TmvSolidPde`) are **memory-bandwidth bound**, not ALU bound.
+By specifying `:storage :f16`, `carp-pde` packs pairs of channels (`(ch0, ch1)`, `(ch2, ch3)`, ...) into single `uint32_t` words using WGSL hardware `pack2x16float` / `unpack2x16float` (and IEEE-754 half-float bit-shifts in C99):
+- Cuts `RingPool` / GPU storage buffer size in **half** (`8` channels $\times 64$ voxels = `256 x u32` = `1 KB` per brick instead of `2 KB`!).
+- Meanwhile, all math *inside* the registers and `var<workgroup>` apron still runs in full `f32`, so finite-difference derivatives don't suffer `f16` rounding noise!
+
+*** C. Cut-Cell Obstacle Boundaries (`ap_sol`)
+What happens when a shockwave hits a curved asteroid wall, or an elastic shear wave inside rock reaches empty vacuum?
+`defpde` carries a 1-bit obstacle mask `smem_sol[216]` per apron cell:
+- For **fluid / gas / acoustic PDEs**: solid rock is `sol == 1`. Stencil operators like `(laplacian u)` and `(grad-x p)` automatically substitute the center cell's scalar (`Neumann zero-flux`: $\nabla p \cdot \hat{\mathbf{n}} = 0$) and zero normal velocity ($\mathbf{u}\cdot\hat{\mathbf{n}} = 0$), so sound waves and gas pressure **bounce cleanly off arbitrary voxel walls** instead of leaking through!
+- For **`TmvSolidPde` (the clever domain flip!)**: inside `pde_solid.carp`, *solid rock* is marked as the **open PDE domain** (`sol == 0`), while *empty vacuum and severed cracks (`dmg >= 0.95`)* are marked as **obstacles** (`sol == 1`)! That automatically enforces **traction-free rock surfaces** ($\boldsymbol{\sigma}\cdot\hat{\mathbf{n}} = \mathbf{0}$) on every boulder wall and freshly opened crack face!
+
+*** D. Shu-Osher `SSP-RK2` / `SSP-RK3` & the `CFL` Speed Limit
+Why does Forward Euler ($u^{n+1} = u^n + \Delta t \, L(u^n)$) blow up on sharp waves, and what is **Shu-Osher `SSP-RK2`**?
+It is literally just **Heun's Predictor-Corrector** written in convex form:
+1. **Stage 1 (Predict Euler step)**:
+   $$u^{(1)} = u^n + \Delta t \, L(u^n)$$
+2. **Stage 2 (Step again from $u^{(1)}$, then average with start!)**:
+   $$u^{n+1} = \frac{1}{2}\,u^n + \frac{1}{2}\,\Big(u^{(1)} + \Delta t \, L(u^{(1)})\Big)$$
+Why do numerical analysts call it *"Strong-Stability-Preserving"* (`SSP`)? Because $u^{n+1}$ is an exact $50\% / 50\%$ convex average of $u^n$ and a forward Euler step from $u^{(1)}$! If a single upwind step doesn't create fake overshoots (Total Variation Diminishing), **neither can their convex average** — while boosting accuracy from $O(\Delta t)$ to $O(\Delta t^2)$! (`:rk3` in `TmvSolidPde` adds one third convex stage $\frac{1}{3} u^n + \frac{2}{3}(\dots)$ so undamped elastic P/S waves stay rock-solid without artificial damping!).
+
+And what does `(cfl-speed! s_max)` do?
+The **Courant-Friedrichs-Lewy (CFL)** condition says information moving at physical wave speed $c$ cannot travel farther than one grid cell $\Delta x$ in one explicit substep:
+$$\Delta t_{\text{sub}} \le C_{\text{CFL}} \frac{\Delta x}{s_{\max}}$$
+Each active brick reports its local peak wave speed `s_max` (e.g. sound speed $\sqrt{\gamma R T} + |\mathbf{u}|$ in gas, or P-wave speed $\sqrt{(\lambda + 2\mu)/\rho}$ in rock), and the stepper automatically splits the frame's `dt` into safe substeps (`1..14`)!
+
+*** E. The Zero-Stall Single-Encoder WebGPU PDE Bank (`pde_gpu_bridge.carp`)
+In WebAssembly + WebGPU, calling a synchronous GPU->CPU readback (`emscripten_sleep` waiting on `wgpuBufferMapAsync`) stalls the browser's main thread for `1..4 ms` *per buffer*.
+Look at how [[file:/home/sqrew/Desktop/tmblas_voxels/src/pde_gpu_bridge.carp::123][pde_gpu_bridge.carp]] achieves **`0.000 ms` stalls**:
+1. **Top of Frame (`harvest-gpu-pde!`)**: Non-blocking poll of *last* frame's async `MapRead` staging ring (tagged with monotonic `gpu-epoch` integers so if an `AtmosVolume` slot was recycled mid-flight, stale readbacks are cleanly discarded!). Harvests only compact active-brick frontier dilation bits (`AwakeBrick64`), rigid-body pressure forces/torques, and newly cracked `damage_q5` rock voxels.
+2. **Single Command Encoder (`flush-gpu-pde!`)**: Encodes all substep dispatches for `TmvAcousticPde` (`64^3 :f16 :rk2`), all 8 `TmvAtmosPde` volumes (`32^3 :f32`), and all 6 `TmvSolidPde` volumes (`32^3 :f16 :rk3`) into **one** WebGPU command submission!
+3. **Zero-Copy Compute-to-Raymarcher (`cs_atmos_pack -> atmos_buf`)**: For gas/fire rendering, `cs_atmos_pack` packs density, temperature, flame plasma, and steam directly on the GPU into `@binding(8) atmos_buf` so the fragment raymarcher renders live 60 FPS GPU fire/fog **without round-tripping 2 MB of voxel clouds through WASM CPU memory**!
+
+*** F. Unified `v8` Multiphysics Operators & Dual-Target `defpipeline` (`carp-pde`)
+With the `v8` multiphysics upgrade, `defpde` + `defpipeline` now cover **every** continuum PDE class in the engine — hyperbolic, parabolic, elliptic, free-surface, geodesic, and phase-change — on both CPU C99 and VRAM-resident WebGPU:
+1. **2-Level Galerkin WebGPU Multigrid (`solve-helmholtz-mg-resident!`, `project-incompressible-mg-resident!`)**:
+   - Inside each $4\times 4\times 4$ brick, a 64-bit `SWAR dilate64` register flood-fill isolates the primary connected conductive/fluid component `(comp_lo, comp_hi)` (`0.0 V` leak across 1-voxel bulkheads or parallel wires sharing a brick!) while summing exact Galerkin cross-wall conductances $A_c = P^T A P$.
+   - The entire $8^3 = 512$-brick coarse system solves inside **one single `@workgroup_size(4, 4, 4)` GPU dispatch** (`storageBarrier()`), then prolongates with Napov-Notay over-relaxed aggregation ($\alpha_p = 1.85 < 2.0$), shooting voltage `75x+` further around 1200:1 Gold/Nichrome wire corners than 20 fine Red-Black SOR sweeps!
+2. **Inhomogeneous 3D Cut-Cell Godunov Eikonal (`(eikonal-solve phi cost-expr)`)**:
+   - Solves the sorted 3-axis Godunov quadratic $\sum_{k=1}^m (T - a_k)^2 = (\text{cost}\cdot h)^2$ directly inside `defpde` C99/WGSL aprons while pinning `mat_lut` `dirichlet?` electrodes (`T = 0`), enabling GPU dielectric lightning breakdown through low-cost ionized plasma channels!
+3. **Donor-Acceptor Sharp Free-Surface VOF (`(div-vof vx vy vz alpha c-sharp)`) + Zero-Copy ALE Window Shift (`recenter-ale-resident!`)**:
+   - Auto-promotes `defpde` to an `8x8x8` (`±2` halo) LDS apron and combines 2nd-order MC advection with an upwind Donor-Acceptor compressive flux $c_{\text{sharp}} |\mathbf{u}_f| \,\Phi_{\text{DA}}(a_L, a_R, n_d)\,n_d$ ($\Phi_{\text{DA}} = a_L(1-a_R)$ for $n_d \ge 0$, else $a_R(1-a_L)$), keeping $\alpha \in [0, 1]$ invariant with `< 1e-6` mass drift while sharpening liquid droplets!
+   - When a flying liquid blob drifts off-center, `shift-bricks!` permutes **only** the 512 `dir[]` brick pointers in $O(\text{bdim}^3)$ (`0` VRAM field buffer copies, `0` numerical advection blur!).
+4. **32-Bit `PyramidBlas64` Voxel-Word Bridge & Stefan Melting (`sync-from-voxel-blas!`, `writeback-to-voxel-blas-resident!`)**:
+   - Unpacks 32-bit `mat_id | sdf_q8 | temp_q7 | damage_q5` `RingPool` words into `:solid-channels [volt temp sdf]` and writes Joule-heated temperatures + Stefan phase-change melting ($T > T_{\text{melt}}[\text{mat}] \implies \text{sdf} \uparrow \to \text{0u}$) directly back into `vox_pool` on the GPU (e.g. blowing an overloaded Obsidian fuse open!).
+5. **Dual-Target `(defpipeline Name [:channels [...] :solver PrimaryPde] ...)`**:
+   - Compiles multi-stage coupled loops (`step-pde!`, `solve-poisson-mg!`, `project-incompressible-mg!`, `recenter-ale!`, `far-field-poisson!`) into both `Name.step-cpu!` and `Name.step-resident!`.
+
+** 3. Code Map (`C-c C-o` to Jump)
+- `defpde` AST scanner & dual C99/WGSL compiler: [[file:/home/sqrew/Desktop/carp-pde/pde_compiler.carp::1][carp-pde/pde_compiler.carp]]
+- `PdeGrid` sparse `AwakeBrick64` + `:f16` + Multigrid/Chorin projection: [[file:/home/sqrew/Desktop/carp-pde/pde_grid.carp::1][carp-pde/pde_grid.carp]]
+- WebGPU `PdeGpuSession` & `PdeGpuPipelines`: [[file:/home/sqrew/Desktop/carp-pde/pde_wgpu.carp::1][carp-pde/pde_wgpu.carp]]
+- Zero-stall `TmvPdeGpuBank` bridge: [[file:/home/sqrew/Desktop/tmblas_voxels/src/pde_gpu_bridge.carp::93][tmblas_voxels/src/pde_gpu_bridge.carp]]
+- `TmvAcousticPde` (9-line 19-point isotropic shockwave PDE!): [[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_types.carp::29][tmblas_voxels/src/scene_types.carp]]
+
+** 4. Study Lab Experiment
+Read lines `29..37` of [[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_types.carp::29][scene_types.carp]] (`TmvAcousticPde`) — it is only **9 lines of Carp**, yet calling `(TmvAcousticPde.wgsl)` prints an entire production Dawn/Tint `:f16` `SSP-RK2` `6x6x6` shared-memory WebGPU compute shader!
+
+-----
+
+* Chapter 7: SS13 Multi-Species Gas, Venturi Blowdown, 3D Lightning & Joule Voxel Circuits (=pde_atmos.carp= & =scene_atmos.carp=)
+
+** 1. The 10-Second Intuition
+Space Station 13's legendary atmospheric emergencies — hull breaches sucking air into vacuum, supersonic white frost jets, purple plasma igniting with oxygen into roaring fireballs, overpressurized rooms blowing out weak walls, lightning arcing preferentially through low-pressure ionized gas, and overloaded electrical wires blowing obsidian fuses — all come out of **four coupled rules** in `TmvAtmosPde` (`8` channels: `rho, o2, steam, plasma, temp, vx, vy, vz`):
+1. **Zero-Storage Ideal Gas Law**: Pressure $P = \rho R_{\text{gas}} T$ isn't even stored in memory! Every thread computes `p = rho * r_gas * temp` in a register and takes `-(grad p) / rho` to accelerate wind from high pressure into vacuum.
+2. **Rusanov Upwind Transport (`div-upwind`)**: Carries mass, $O_2$, steam, and plasma cleanly across 1000-to-1 vacuum density cliffs without negative-density `NaN`s.
+3. **Adiabatic Expansion Cooling (`-temp * div_u`)**: When compressed gas bursts through a hull breach into vacuum, $\nabla\cdot\mathbf{u} > 0$ (rapid expansion) drops its temperature below `300 K`, condensing the supersonic Venturi jet into crisp white vapor mist!
+4. **Arrhenius Plasma Deflagration (`Plasma + 2 O2 -> Exhaust + Heat`)**: Cold plasma + oxygen mix harmlessly until a spark, hot laser, magma face, or vacuum radiation pushes $T > 535\text{ K}$, triggering exponential `exp(-T_act / T)` runaway combustion up to `4,500+ K`!
+
+** 2. The Exact Equations & Couplings
+
+*** A. Rusanov / Local Lax-Friedrichs Flux (`div-upwind`)
+Why can't you compute $\nabla\cdot(\rho\mathbf{u})$ with simple central differences $\frac{(\rho u)_{i+1} - (\rho u)_{i-1}}{2\Delta x}$?
+Because at a sharp vacuum edge ($\rho_i = 1.2$, $\rho_{i+1} = 0.0$), central differencing rings like a struck bell (Gibbs oscillations), producing **negative density** $\rho < 0 \implies c_s = \sqrt{\dots} = \texttt{NaN}$ on frame 2!
+Across each cell face $(i, i+1)$, `div-upwind` uses the **Rusanov flux**:
+$$F_{i + 1/2} = \frac{1}{2}\big(f(q_i) + f(q_{i+1})\big) - \frac{c_{\text{loc}}}{2}\,(q_{i+1} - q_i)$$
+That second term $-\frac{c_{\text{loc}}}{2}(q_{i+1} - q_i)$ acts as an exact shock-capturing artificial viscosity scaled to local wave speed `c-loc` ([[file:/home/sqrew/Desktop/tmblas_voxels/src/pde_atmos.carp::38][pde_atmos.carp:38]]), keeping $\rho, O_2, \text{plasma} \ge 0$ unconditionally across supersonic vacuum blowdowns!
+
+*** B. Adiabatic Venturi Cooling vs Arrhenius Runaway Fire
+Look at `dtemp` in [[file:/home/sqrew/Desktop/tmblas_voxels/src/pde_atmos.carp::76][pde_atmos.carp:76-80]]:
+$$\frac{\partial T}{\partial t} = \underbrace{-\mathbf{u}\cdot\nabla T}_{\text{advection}} + \underbrace{k_{\text{therm}}\nabla^2 T}_{\text{conduction}} \underbrace{- 0.14 \, T \, (\nabla\cdot\mathbf{u})}_{\text{adiabatic } P\,dV \text{ work!}} + \underbrace{q_{\text{cv}} \frac{\dot{\omega}_{\text{burn}}}{\rho}}_{\text{fire heat!}} - \underbrace{c_{\text{rad}}(T - 620)^3/\rho}_{\text{radiative cooling}}$$
+- **Hull Breach ($\nabla\cdot\mathbf{u} \gg 0$)**: Gas expands rapidly into vacuum $\implies -0.14\,T\,(\nabla\cdot\mathbf{u}) < 0$ chills the jet (`tkel <= 302 K`), which the shader renders as a bright white Venturi condensation plume!
+- **Compression / Shock ($\nabla\cdot\mathbf{u} < 0$)**: Compressing gas heats it up!
+- **Arrhenius Burn Rate (`burn`)**:
+  $$\dot{\omega}_{\text{raw}} = k_{\text{burn}} \cdot \exp\!\left(-\frac{T_{\text{act}}}{T}\right) \cdot [O_2] \cdot [\text{Plasma}] \qquad (T > 535\text{ K})$$
+  Clamped to stoichiometric fuel availability $\min\big([\text{Plasma}], \tfrac{1}{2}[O_2]\big)$ so one substep can never burn more $O_2$ or Plasma than actually exists in the cell (`- 2.0 * burn` on `o2`, `- 1.0 * burn` on `plasma`), while dumping massive enthalpy into `temp` and rising pressure $P = \rho R T$!
+
+*** C. Cut-Cell 6-DOF Rocket Recoil, BLEVE Blowouts & Vacuum $T^4$ Radiation
+1. **Cold-Gas / Fireball Rocket Thruster Recoil**: Every solid asteroid face bordering gas integrates $P\,\hat{\mathbf{n}}\,dA$ for linear force $\mathbf{F}$ and $(\mathbf{r} - \mathbf{x}_{\text{com}}) \times (P\,\hat{\mathbf{n}}\,dA)$ for torque $\boldsymbol{\tau}$. Puncture one side of a pressurized floating canister and the escaping Venturi jet physically **propels and spins the canister across space like a rocket**!
+2. **Griffith / Hoop-Stress Bulkhead Rupture**: When internal gas pressure $P$ exceeds a thin wall's material tensile strength (`mat-tensile`, e.g., thin Crystal or pre-damaged Basalt), overpressure punches out the weakest bulkhead voxel into flying shrapnel (`BLEVE` = Boiling Liquid Expanding Vapor Explosion)!
+3. **Vacuum Stefan-Boltzmann $T^4 / r^2$ Thermal Radiation (`radiate-vacuum-emitter!`)**: Across `P = 0` vacuum where conduction cannot cross, incandescent magma (`1820 K`) and fireballs (`> 1450 K`) cast raytraced `pocket-vacuum-los?` lines of sight ([[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_atmos.carp::1770][scene_atmos.carp:1770]]). Unshielded rock faces heat up at $\propto (T/1000)^4 / r^2$ and ignite distant gas clouds, while standing *behind* a solid rock shield casts a real **thermal shadow**!
+
+*** D. 3D Dielectric Breakdown Lightning & $I^2 R$ Voxel Circuits
+- **Paschen / Ionized-Path 3D Lightning**: Why does lightning zig-zag and jump toward plasma plumes or metal rods? Because dielectric breakdown resistance drops sharply in conductive metal (`Gold`), hot ionized `Plasma`, and low-density Paschen gas channels, while solid insulating `Crystal`/`Basalt` blocks it — so a weighted 3D pathfinder + jittered dielectric noise arcs naturally along ionized gas corridors, superheating the air channel into an acoustic thunderclap (`TmvAcousticPde`) and igniting `O2 + Plasma`!
+- **3D Voxel Ohm/Kirchhoff Circuits & Blowable Obsidian Fuses**: Applying voltage across `+V / 0V` terminal voxels (`mat 20, 21`) solves steady-state current $\nabla\cdot(\sigma\nabla\phi) = 0$ through connected conductive voxels:
+  - **Sculpted Gold (`mat 7`, high $\sigma$, $T_{\text{melt}} = 1950\text{ K}$)** carries heavy current cleanly with minimal heating.
+  - **Obsidian Fuse Stone (`mat 4`, moderate-low $\sigma$, low $T_{\text{melt}} = 1340\text{ K}$)** dissipates concentrated **Joule heating $P_{\text{Joule}} = I^2 R = \sigma |\nabla\phi|^2$**, glows cherry-orange in `temp_q7`, and **melts open at `1340 K`**, physically breaking the circuit!
+  - **PDE-Coupled Joint Motors (`GeodeJoint.pde-motor-gain`)**: Pressure/wind differentials $\Delta P$ across turbine blades and electrical voltage $\Delta\phi$ across motorized hinges directly drive `BlasJoints.set-motor!` torque!
+
+** 3. Code Map (`C-c C-o` to Jump)
+- `TmvAtmosPde` 8-channel compressible gas & Arrhenius fire declaration: [[file:/home/sqrew/Desktop/tmblas_voxels/src/pde_atmos.carp::22][tmblas_voxels/src/pde_atmos.carp]]
+- Co-moving 6-DOF `AtmosVolume` manager, wake streamers & vacuum $T^4$ radiation: [[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_atmos.carp::58][tmblas_voxels/src/scene_atmos.carp]]
+- Cut-cell pressure wrench & hoop-stress blowout coupler: [[file:/home/sqrew/Desktop/carp-pde/pde_coupling.carp::1][carp-pde/pde_coupling.carp]]
+
+** 4. Study Lab Experiment
+1. Pressurize a hollow grotto or domed asteroid chamber with $O_2$ + cold purple Plasma, then carve a 1-voxel pinhole into vacuum: watch the **cold white Venturi jet** shoot out and push the asteroid backward by rocket recoil!
+2. Now fire a spark or laser into the remaining purple gas: watch Arrhenius runaway snap $T$ past `3,000 K`, blowing out weakened walls!
+
+-----
+
+* Chapter 8: Multiphase `D3Q19` LBM / ALE Fluids, Boiling & Archimedes Buoyancy (=carp-fvm=, =carp-lbm= & =scene_fluids.carp=)
+
+** 1. The 10-Second Intuition
+Simulating splashing water and glowing lava across an infinite universe usually hits an impossible wall: you can't allocate a $1{,}000{,}000^3$ grid for empty space, and if you rotate a small local fluid grid along with a tumbling asteroid, centrifugal grid artifacts make the water spin like a shaken snowglobe.
+
+`tmblas_voxels` solves this with **Co-Moving `FluidParcel`s** + **`D3Q19` Lattice-Boltzmann / Cut-Cell ALE FVM**:
+1. **Zero-Snowglobe Co-Moving ALE Box**: Each `FluidParcel` (`32^3` cells, up to 14 active parcels) translates its center `pos` along with the liquid's Center of Mass while keeping its orientation **strictly axis-aligned (`rot = Identity`)**! As the liquid sloshes 2 voxels off-center, the integer grid window shifts by 2 voxels in the opposite direction (Arbitrary Lagrangian-Eulerian recentering), letting a single `32^3` parcel ride a flying meteor across kilometers!
+2. **`D3Q19` Active-Brick GPU Compute**: Instead of solving a global matrix across all $32^3 = 32{,}768$ cells, a GPU compute dispatch (`tmv_gpu_init_fluid_compute`) runs *only* on occupied `4x4x4` fluid bricks (`0` compute workgroups when a crater pool settles calm!).
+3. **3-Phase Alchemy (`Water + Magma -> Steam + Basalt Crust`)**: Where `Water` (`1000 kg/m^3`, `300 K`) touches `Magma` (`2650 kg/m^3`, `1820 K`), water flash-boils into rising `phase == 2` volumetric steam while quenched magma solidifies directly into new `PyramidBlas64` **Volcanic Basalt (`mat 1`)** voxels!
+
+** 2. The Exact Math & Mechanics
+
+*** A. What `D3Q19` Lattice-Boltzmann (`LBM`) Actually Is
+Forget Navier-Stokes partial derivatives for a second! Imagine every voxel is an intersection with **19 little one-way lanes** (`D3` = 3 dimensions, `Q19` = 19 discrete velocity vectors $\mathbf{c}_q$):
+- `q = 0`: standing still `(0, 0, 0)` (weight $w_0 = 1/3$)
+- `q = 1..6`: 6 face neighbors `(±1, 0, 0), (0, ±1, 0), (0, 0, ±1)` (weight $w_q = 1/18$)
+- `q = 7..18`: 12 diagonal edge neighbors `(±1, ±1, 0), ...` (weight $w_q = 1/36$)
+
+Macroscopic density and velocity are just weighted sums of those 19 populations $f_q$:
+$$\rho = \sum_{q=0}^{18} f_q, \qquad \rho\mathbf{u} = \sum_{q=0}^{18} f_q \mathbf{c}_q$$
+And every LBM timestep is just **two embarrassingly parallel GPU steps**:
+1. **BGK Collision (Local Relaxation)**: At each cell, nudge each $f_q$ toward the Maxwell-Boltzmann equilibrium distribution $f_q^{\text{eq}}(\rho, \mathbf{u})$:
+   $$f_q^\star = f_q - \frac{1}{\tau}\big(f_q - f_q^{\text{eq}}(\rho, \mathbf{u})\big) + F_q(\mathbf{g})$$
+   where relaxation time $\tau = \frac{1}{2} + 3\nu$ directly sets kinematic viscosity $\nu$ (low $\tau \to$ splashy water; high $\tau \to$ syrupy magma!), and $f_q^{\text{eq}} = w_q \rho \big(1 + 3(\mathbf{c}_q\cdot\mathbf{u}) + \tfrac{9}{2}(\mathbf{c}_q\cdot\mathbf{u})^2 - \tfrac{3}{2}|\mathbf{u}|^2\big)$.
+2. **Streaming (Exact Neighbor Shift)**: Move $f_q^\star(\mathbf{x})$ one step along its arrow to $\mathbf{x} + \mathbf{c}_q$! If $\mathbf{x} + \mathbf{c}_q$ is a solid rock voxel, **bounce-back** ($f_{\bar{q}} \leftarrow f_q^\star$, reversing the arrow!) automatically enforces a no-slip solid wall!
+By the Chapman-Enskog expansion, those two trivial arithmetic rules recover the full 3D Navier-Stokes equations!
+
+*** B. Multi-Material Archimedes Buoyancy (`dens_lut`)
+Look at the densities in [[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_materials.carp::18][scene_materials.carp:18-35]]:
+$$\mathbf{F}_{\text{buoy}} = -\rho_{\text{fluid}} \, V_{\text{submerged}} \, \mathbf{g}_{\text{local}}$$
+Because rigid-body mass uses the *exact same* `dens_lut[mat_id]` as fluid displacement (`Water = 1000 kg/m^3`, `Magma = 2650 kg/m^3`):
+- **Emerald Vault Aerogel (`210 kg/m^3`)** bobs high like a cork on **both** Water and Magma!
+- **Volcanic Basalt (`450 kg/m^3`)** floats half-submerged on Water and high on Magma.
+- **Obsidian (`1450 kg/m^3`)** and **Rift Core (`1800 kg/m^3`)** **sink to the bottom of Water**, yet **float on dense Magma** (just like real solid granite floating on molten mantle)!
+- **Sculpted Gold (`4500 kg/m^3`)** plunges straight to the bottom of **both** Water and Magma! (And attaching a Gold keel to the bottom of an Emerald boat makes it self-righting!).
+
+** 3. Code Map (`C-c C-o` to Jump)
+- Sparse folded-brick `D3Q19` LBM & WGSL generators: [[file:/home/sqrew/Desktop/carp-lbm/carp-lbm.carp::1][carp-lbm/carp-lbm.carp]]
+- Cut-cell continuum / ALE FVM grid (`FvmAleGrid`): [[file:/home/sqrew/Desktop/carp-fvm/carp-fvm.carp::1][carp-fvm/carp-fvm.carp]]
+- `FluidParcel` struct & sleep/wake state: [[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_types.carp::71][tmblas_voxels/src/scene_types.carp]]
+- Water/Magma boiling, basalt crust solidification & Archimedes buoyancy: [[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_fluids.carp::1][tmblas_voxels/src/scene_fluids.carp]]
+
+** 4. Study Lab Experiment
+Pour a pool of glowing **Magma** into a basalt crater, drop a **Rift Core (`1800`)** shard and a **Gold (`4500`)** shard in (watch one float and one sink!), then pour **Water** on top: watch the flash-boiled `phase == 2` Gyroid steam cloud billow upward while a solid **Basalt crust** freezes across the lava lake!
+
+-----
+
+* Chapter 9: Zero-Tensor Navier-Cauchy Elastodynamics & Griffith Phase-Field Fracture (=pde_solid.carp= & =scene_solid_stress.carp=)
+
+** 1. The 10-Second Intuition
+Earlier you asked: *"Which PDE solves for structural stress and such? Like tensile/shear/compressive/fatigue/whateva?"* — and we built `TmvSolidPde` ([[file:/home/sqrew/Desktop/tmblas_voxels/src/pde_solid.carp::29][pde_solid.carp:29]])!
+
+Normally, 3D solid mechanics finite-element solvers eat insane amounts of RAM because they store:
+- 3 displacements $(u_x, u_y, u_z)$
+- 3 velocities $(v_x, v_y, v_z)$
+- 6 symmetric strain components $(\varepsilon_{xx}, \varepsilon_{yy}, \varepsilon_{zz}, \varepsilon_{xy}, \varepsilon_{xz}, \varepsilon_{yz})$
+- 6 symmetric Cauchy stress components $(\sigma_{xx}, \sigma_{yy}, \sigma_{zz}, \sigma_{xy}, \sigma_{xz}, \sigma_{yz})$
+- damage + temperature = **20 floats (`80 bytes`) per voxel**!
+
+`TmvSolidPde` cuts that from **80 bytes/voxel down to 16 bytes/voxel (`8 x :f16`)** with **ZERO stored stress or strain tensors**:
+- Channels stored (`8 x :f16`): `[ux uy uz vx vy vz dmg th]` (3 displacements, 3 velocities, 1 phase-field crack damage `dmg`, 1 thermal shock anomaly `th`).
+- Inside the GPU registers of each `:rk3` substep, it differentiates `(ux, uy, uz)` on-the-fly from the `6x6x6` LDS apron to get the full $3\times 3$ strain $\varepsilon_{ij}$, Hooke/Lamé stress $\sigma_{ij}$, elastic wave force $\nabla\cdot\boldsymbol{\sigma}$, hydrostatic tension $p_{\text{tens}}$, and $J_2$ Von Mises shear $\sigma_{\text{vm}}$ — and writes persistent cracks straight into `bits 23..27` (`damage_q5`) of the asteroid's `PyramidBlas64` voxel word!
+
+** 2. The Exact Equations Line-by-Line in `pde_solid.carp`
+
+Open [[file:/home/sqrew/Desktop/tmblas_voxels/src/pde_solid.carp::29][src/pde_solid.carp:29-105]] beside this section — every variable below matches the Carp code 1-for-1!
+
+*** A. Phase-Field Stiffness Degradation (`gd`)
+A healthy rock voxel has `dmg = 0.0`; a completely cracked voxel has `dmg = 1.0`.
+Line 36 computes the **Francfort-Marigo / Griffith degradation factor**:
+$$g(d) = (1 - d)^2 + 0.002$$
+Effective Lamé moduli become $\mu_{\text{eff}} = g(d)\,\mu_{\text{mat}}$ and $\lambda_{\text{eff}} = g(d)\,\lambda_{\text{mat}}$.
+Why $(1 - d)^2$? As micro-cracks grow ($d \to 1$), that voxel loses its load-bearing stiffness, forcing its tensile load to **reroute around the crack tip** — which automatically concentrates huge stress right at the sharp tip of a notch so cracks unzip in realistic branching lightning-like fracture planes instead of dissolving uniformly!
+
+*** B. Navier-Cauchy Elastic Wave Equation (`fx-el, fy-el, fz-el`)
+Lines 41–52 evaluate the 3D **Navier-Cauchy PDE** of linear thermoelasticity:
+$$\rho \frac{\partial^2 \mathbf{u}}{\partial t^2} = \nabla\cdot\boldsymbol{\sigma} = \mu_{\text{eff}}\,\nabla^2 \mathbf{u} + (\lambda_{\text{eff}} + \mu_{\text{eff}})\,\nabla(\nabla\cdot\mathbf{u}) - g(d)\,\beta_{\text{th}}\,\nabla\theta$$
+Notice the mixed diagonal 4-corner finite differences (`duxy`, `duxz`, ...) on lines 44–49:
+$$\frac{\partial^2 u_y}{\partial x \partial y} \approx \frac{u_y(x+1, y+1) + u_y(x-1, y-1) - u_y(x+1, y-1) - u_y(x-1, y+1)}{4}$$
+That couples compressional **P-waves** ($\nabla(\nabla\cdot\mathbf{u})$, longitudinal sound waves in rock at speed $c_p = \sqrt{(\lambda + 2\mu)/\rho}$) with transverse **S-waves** ($\mu\nabla^2\mathbf{u}$, shear waves at speed $c_s = \sqrt{\mu/\rho}$)!
+
+*** C. Inline Cauchy Stress $\sigma_{ij}$, Von Mises Shear $\sigma_{\text{vm}}$ & Asymmetric Drucker-Prager Failure
+Lines 54–77 compute the 3D stress state in registers:
+1. **Small-Strain Tensor**: $\varepsilon_{xx} = \partial_x u_x$, ..., engineering shear $\gamma_{xy} = \partial_y u_x + \partial_x u_y$, volumetric dilation $\text{tr}(\boldsymbol{\varepsilon}) = \varepsilon_{xx} + \varepsilon_{yy} + \varepsilon_{zz}$.
+2. **Thermoelastic Hooke's Law**:
+   $$\sigma_{xx} = \lambda_{\text{eff}}\,\text{tr}(\boldsymbol{\varepsilon}) + 2\mu_{\text{eff}}\,\varepsilon_{xx} - g(d)\beta_{\text{th}}\theta, \qquad \sigma_{xy} = \mu_{\text{eff}}\,\gamma_{xy}$$
+3. **Hydrostatic Mean Stress (`p-tens`)**:
+   $$p_{\text{tens}} = \frac{\sigma_{xx} + \sigma_{yy} + \sigma_{zz}}{3} \qquad (> 0 \text{ when pulled apart in tension; } < 0 \text{ when compressed!})$$
+4. **Deviatoric Shear & $J_2$ Von Mises Stress (`sig-vm`)**:
+   Subtract out uniform pressure ($s_{xx} = \sigma_{xx} - p_{\text{tens}}$) to isolate pure shape-distorting shear:
+   $$J_2 = \frac{1}{2}(s_{xx}^2 + s_{yy}^2 + s_{zz}^2) + \sigma_{xy}^2 + \sigma_{xz}^2 + \sigma_{yz}^2, \qquad \sigma_{\text{vm}} = \sqrt{3 J_2}$$
+5. **Asymmetric Drucker-Prager Rock Criterion (`p-eff`, `sig-eq`, lines 76–77)**:
+   Ductile steel fails symmetrically in tension and compression ($\sigma_{\text{vm}} > \sigma_y$). Brittle rock (basalt, quartz crystal, concrete) is **~6x weaker in tension than under confined compression**!
+   Line 76 captures that in one clean asymmetric branch:
+   $$\sigma_{\text{eq}} = \max\!\Big(0,\; \sigma_{\text{vm}} + \begin{cases} 1.85\,p_{\text{tens}} & \text{if } p_{\text{tens}} > 0 \text{ (tensile pull / hoop spalling!)}\\ 0.32\,p_{\text{tens}} & \text{if } p_{\text{tens}} \le 0 \text{ (confining compression strengthens rock!)} \end{cases}\Big)$$
+
+*** D. Three Ways Rock Shatters (`r-pf`, `r-fat`, & Thermal Quench `th`)
+Look at lines 79–104:
+1. **Dynamic Impact / Griffith Crack Unzipping (`r-pf`)**: When $\sigma_{\text{eq}} > \sigma_{\text{crit}}$, overload `ov` plus positive neighbor crack curvature `pf-nb = max(0, laplacian(dmg))` drives $\dot{d}_{\text{pf}} > 0$. Once `dmg >= 0.95`, the voxel cleaves open (`ap_sol -> 1`) and triggers `BlasFracture.split-pyramid-islands!` if a rock bridge severs completely!
+2. **Miner-Paris Cyclic Fatigue & Centrifugal Burst (`r-fat`)**: Even **below** ultimate fracture strength ($\sigma_{\text{eq}} > 0.30\,\sigma_{\text{crit}}$), oscillating strain velocity `v-mag` accumulates irreversible micro-damage $\dot{d}_{\text{fat}} \propto f_{\text{exc}}^2 |\mathbf{v}| (1 - d)$ — so hammering an anvil repeatedly or spinning an asteroid to extreme angular velocity $\boldsymbol{\omega}$ (`tmv_psol_inject_centrifugal_c`, $\mathbf{f}_{\text{cent}} = -\boldsymbol{\omega} \times (\boldsymbol{\omega} \times \mathbf{r})$) builds tensile hoop fatigue until it explodes from the inside out!
+3. **Thermoelastic Cold-Water Quench Spalling (`th`)**: Splash cold `300 K` water onto `1,400 K` glowing basalt (`tmv_psol_inject_thermal_quench_c`). Sudden surface contraction ($\theta < 0$) creates a fierce tensile skin stress $-g(d)\beta_{\text{th}}\theta > 0$ (`p-tens >> 0`), flaking and cracking the hot rock skin just like real fire-setting mining!
+
+** 3. Code Map (`C-c C-o` to Jump)
+- `TmvSolidPde` `:f16 :rk3` Navier-Cauchy + Griffith + Miner-Paris PDE: [[file:/home/sqrew/Desktop/tmblas_voxels/src/pde_solid.carp::29][tmblas_voxels/src/pde_solid.carp]]
+- C helpers for `damage_q5`, collision impulse, thermal quench & centrifugal body load: [[file:/home/sqrew/Desktop/tmblas_voxels/src/tmv_pde_solid.h::1][tmblas_voxels/src/tmv_pde_solid.h]]
+- Rigid-body collision -> `SolidVolume` coupling & Copy-on-Crack cleavage: [[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_solid_stress.carp::1][tmblas_voxels/src/scene_solid_stress.carp]]
+
+** 4. Study Lab Experiment
+1. Heat a `Cyan Crystal` (`mat 3`, brittle!) or `Basalt` boulder glowing orange-hot, then splash a **Water** parcel onto it: watch `damage_q5` fracture fissures spiderweb across the quenched face and spall shards loose!
+2. Carve a thin waist into a boulder (creating a geometric stress riser) and hit the far end with a kinetic pulse (`K`): watch the S/P elastic wave travel through the intact head and snap the narrow neck where $\sigma_{\text{eq}}$ concentrates!
+
+-----
+
+* Chapter 10: Single-Pass WebGPU Raymarching, Tetrahedral Normals & Gyroid Volumetrics (=shaders_tmblas.carp=)
+
+** 1. The 10-Second Intuition
+`tmblas_voxels` draws **zero triangles** (except a single fullscreen screen-quad of 3 vertices!).
+Every pixel on your monitor runs one unified fragment shader (`fs_main` in [[file:/home/sqrew/Desktop/tmblas_voxels/src/shaders_tmblas.carp::1][shaders_tmblas.carp]]) that shoots a ray from `(0, 0, 0)` into the camera-rebased `CWBVH8` world and renders:
+- Smooth sub-voxel `sdf_q8` organic rock, metallic Gold, glowing Rift Suns, and 68-billion-voxel Cyclic Menger cathedrals
+- Refractive/emissive multiphase Water & Magma `FluidParcel` surfaces
+- Secondary hard + penumbra raymarched shadows and ambient occlusion
+- Band-limited `damage_q5` fracture fissures
+- Volumetric ray-jittered **3D Gyroid Beer-Lambert clouds**, glowing purple/orange SS13 plasma flames, and boiled steam plumes!
+
+** 2. The Exact Shader Tricks & Math
+
+*** A. Hierarchical `16 -> 4 -> 1` Amanatides-Woo DDA + Trilinear `sdf_q8` Root Polish
+Stepping 1 voxel at a time across a `64^3` grid takes up to 110 steps even through empty air.
+Instead, inside each hit `PyramidBlas64` OBB, the raymarcher runs a **3-tier hierarchical DDA**:
+1. Check `s2_occ` (`16^3`-voxel super-cell): if bit == `0`, jump straight to the next `16`-voxel boundary in 1 step!
+2. Check `s1_occ` / `dir[bi]` (`4^3`-voxel brick): if `slot == 0`, jump straight across `4` voxels! If `FOLD_BIT` is set and solid, hit immediately!
+3. Inside an unfolded boundary brick, march `1`-voxel sub-cells and sample **trilinearly interpolated `sdf_q8`** (`d_vox = (sdf_q8 - 128) / 80.0`), polishing the exact `d == 0.0` zero-crossing with secant/bisection refinement so spheres and chamfers look mathematically smooth at sub-millimeter zoom!
+
+*** B. Why the 4-Tap Tetrahedral Normal Beats 6-Tap Central Differences
+To shade lighting on a smooth SDF surface $f(\mathbf{p}) = 0$, you need the surface normal $\hat{\mathbf{n}} = \text{normalize}(\nabla f)$.
+Standard central differences take **6 trilinear SDF fetches** ($\pm X, \pm Y, \pm Z$):
+$$\nabla f \approx \big(f(x+h)-f(x-h),\; f(y+h)-f(y-h),\; f(z+h)-f(z-h)\big)$$
+Instead, `shaders_tmblas.carp` uses **Paulo Falcão / IQ's 4-Tap Regular Tetrahedron Stencil** using 4 corners of a cube:
+$$\mathbf{k}_0 = (+1, -1, -1), \quad \mathbf{k}_1 = (-1, -1, +1), \quad \mathbf{k}_2 = (-1, +1, -1), \quad \mathbf{k}_3 = (+1, +1, +1)$$
+Look at what happens when you sum $\sum_{i=0}^3 \mathbf{k}_i \, f(\mathbf{p} + h\,\mathbf{k}_i)$ via Taylor expansion $f(\mathbf{p} + h\mathbf{k}_i) \approx f(\mathbf{p}) + h\,(\mathbf{k}_i \cdot \nabla f)$:
+- Since $\mathbf{k}_0 + \mathbf{k}_1 + \mathbf{k}_2 + \mathbf{k}_3 = (0, 0, 0)$, the constant $f(\mathbf{p})$ cancels to **0**!
+- Since $\sum_{i=0}^3 \mathbf{k}_i \mathbf{k}_i^T = 4\,\mathbf{I}_{3\times 3}$, all cross-axes cancel and leave **$4 h \, \nabla f$**!
+Exact same $O(h^2)$ centered gradient accuracy with **33% fewer 3D voxel buffer reads (4 taps instead of 6)**!
+
+*** C. Nyquist Pixel-Footprint Band-Limiting (`pix_vox`)
+Why did distant `damage_q5` cracks shimmer with 1-pixel moiré static before we band-limited `tmv_fracture_fissure`?
+Because a procedural 3D Voronoi/ridge crack pattern has spatial frequencies sharper than 1 voxel. When an asteroid is far away, 1 screen pixel covers `pix_vox = (cone_tan * hit.t_cam) / voxel_size` voxels (`> 1.5` voxels/pixel). By widening the smoothstep threshold proportionally to `pix_vox` and fading high-frequency detail when `pix_vox > 1.5` (Nyquist limit!), cracks stay razor-sharp up close (`pix_vox < 0.2`) and fade cleanly without shimmering at long range!
+
+*** D. Beer-Lambert Radiative Transfer & 2-Octave 3D Gyroid FBM Clouds
+How does the shader turn coarse `32^3` `AtmosVolume` gas grids and blocky `phase == 2` steam voxels into billowing, self-shadowed volumetric clouds without boxy grid lines?
+1. **Beer-Lambert Law of Light Extinction**:
+   As a ray marches in jittered steps $\Delta s$ (`blue/hash ray-offset jitter` trades rigid staircase bands for filmic micro-dither!) through an absorbing/scattering cloud of extinction coefficient $\sigma_t$:
+   $$T_{\text{step}} = e^{-\sigma_t \, \Delta s}, \qquad L_{\text{accum}} \leftarrow L_{\text{accum}} + T_{\text{total}} \, (1 - T_{\text{step}}) \, \mathbf{C}_{\text{scatter+emit}}, \qquad T_{\text{total}} \leftarrow T_{\text{total}} \cdot T_{\text{step}}$$
+   - Why $(1 - e^{-\sigma_t \Delta s})$? Because energy conservation requires a slab that blocks fraction $(1 - T_{\text{step}})$ of background light to emit/scatter that exact complementary weight — guaranteeing alpha compositing never blows past `1.0` regardless of step size $\Delta s$!
+2. **3D Schoen Gyroid Minimal-Surface Cauliflower FBM**:
+   Evaluating 3D Perlin/Simplex noise inside a volumetric raymarch loop requires 8-to-16 random hash lookups *per ray step* (way too slow!).
+   Instead, `tmv_gyroid_fbm(p)` uses Alan Schoen's 1970 **3D Gyroid triply-periodic minimal surface**:
+   $$G(\mathbf{p}) = \sin(p_x)\cos(p_y) + \sin(p_y)\cos(p_z) + \sin(p_z)\cos(p_x) = \texttt{dot(sin(p), cos(p.yzx))}$$
+   One `sin`, one `cos`, and one `dot`! Stacking **two rotated/advected octaves** (`1.0 - abs(G(p1))` and `1.0 - abs(G(2.17 * p2))`) carves billowing, turbulent cauliflower lobes out of smooth trilinear gas density — unifying cold white Venturi jets, boiled `phase == 2` lava-water steam, dark cooling explosion soot, and incandescent `3,500 K` blackbody fireballs in a single shader pass!
+
+** 3. Code Map (`C-c C-o` to Jump)
+- Full WGSL single-pass raymarcher, `CWBVH8` stack, `PyramidBlas64` + `HashDag64` DDA, tetrahedral normals & Gyroid Beer-Lambert volumetrics: [[file:/home/sqrew/Desktop/tmblas_voxels/src/shaders_tmblas.carp::1][tmblas_voxels/src/shaders_tmblas.carp]]
+- WebGPU uniform packing, bind-group layout (`@binding(0..11)`) & frame submission: [[file:/home/sqrew/Desktop/tmblas_voxels/src/tmblas_wgpu.h::1][tmblas_voxels/src/tmblas_wgpu.h]]
+
+-----
+
+* Chapter 11: How to Study This Without Feeling Overwhelmed (A Finite 4-Slice Tour)
+
+You do **not** need 10 years to own every line of this engine. Remember why:
+- There are **no hidden black-box engines** underneath. When Carp compiles `src/main.carp`, the *entire* universe sits in one standalone C99 file (`src/main.c`) + your `carp-*/` headers.
+- Every subsystem is decoupled and small enough to read in **one coffee session (~200–500 lines at a time)**.
+
+Whenever you feel like studying a slice, pick **one** self-contained pairing below, open both files side-by-side in Emacs (`C-c C-o`), and read just the top 150 lines:
+
+1. **Weekend Slice A — Space, Scale & Voxels**
+   - Read [[file:/home/sqrew/Desktop/carp-coords/infinite_bits.h::10][carp-coords/infinite_bits.h]] (`ccoords_bal32_digit` & `ccoords_scale_from_pow10`)
+   - Read [[file:/home/sqrew/Desktop/carp-blas/blas_hashdag.carp::1][carp-blas/blas_hashdag.carp]] (how 16 bytes makes a 68.7-billion-voxel Menger cathedral)
+2. **Weekend Slice B — Rigid Bodies, T-Handles & Contraptions**
+   - Read [[file:/home/sqrew/Desktop/carp-blas-physics/blas_phys_bits.h::46][carp-blas-physics/blas_phys_bits.h]] (`cbphys_dilate64`, `cbphys_accum_bitplane64`, and the `1.0 / 12.0` line!)
+   - Read [[file:/home/sqrew/Desktop/carp-blas-physics/blas_joints.carp::112][carp-blas-physics/blas_joints.carp]] (`build-point-delassus` & `quat-error-vec3`)
+3. **Weekend Slice C — The `defpde` Lisp Superpower (3 Complete Physics Solvers in ~170 Lines Total!)**
+   - Read [[file:/home/sqrew/Desktop/tmblas_voxels/src/scene_types.carp::29][TmvAcousticPde]] (9 lines: 3D shockwaves)
+   - Read [[file:/home/sqrew/Desktop/tmblas_voxels/src/pde_atmos.carp::22][TmvAtmosPde]] (85 lines: compressible gas, Venturi cooling, SS13 plasma fire)
+   - Read [[file:/home/sqrew/Desktop/tmblas_voxels/src/pde_solid.carp::29][TmvSolidPde]] (76 lines: 3D elastic P/S waves, Drucker-Prager stress, Griffith cracks & thermal quench)
+   - Then peek at [[file:/home/sqrew/Desktop/carp-pde/pde_compiler.carp::109][carp-pde/pde_compiler.carp]] to see how Lisp turns those 170 lines into C99 + WebGPU!
+4. **Weekend Slice D — Light, Smoke & Multipoles**
+   - Read [[file:/home/sqrew/Desktop/carp-tlas/tlas_cwbvh8.h::15][carp-tlas/tlas_cwbvh8.h]] (`80-byte` 8-way BVH quantization)
+   - Read [[file:/home/sqrew/Desktop/carp-mlas/mlas_vortex.carp::89][carp-mlas/mlas_vortex.carp]] (`spawn-vortex-ring!`)
+   - Read [[file:/home/sqrew/Desktop/tmblas_voxels/src/shaders_tmblas.carp::1][tmblas_voxels/src/shaders_tmblas.carp]] (DDA, 4-tap tetrahedral normals, and Gyroid Beer-Lambert clouds)
+
+Everything in here works from first principles — and you're the maniac who put Carp + WebGPU + multiscale PDEs together into one living toybox. Happy studying, pardner!

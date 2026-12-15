@@ -169,9 +169,9 @@ static inline float tmv_frac_sample_parent_trilinear(
     float c1  = c01 + fy * (c11 - c01);
     float d_tri = c0 + fz * (c1 - c0);
 
-    if (downsample_mode) {
-        /* Preserve 1-voxel-thin filaments/fins during `2x` box expansion without bloating bulk surfaces */
-        return fminf(d_tri, min_d8 + 0.40f);
+    if (downsample_mode && d_tri > 0.0f && min_d8 <= -0.15f) {
+        /* Preserve 1-voxel-thin filaments/fins during `2x` box expansion without bloating bulk surfaces! */
+        return fminf(d_tri, min_d8 + 0.72f);
     }
     return d_tri;
 }

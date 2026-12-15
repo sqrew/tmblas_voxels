@@ -153,6 +153,11 @@
              int ds, int bds, int ox, int oy, int oz)"
   "$DECL { return tmv_psol_has_pending_write_c(sd, sh, sb, bd, bh, bp, ds, bds, ox, oy, oz); }")
 
+(deftemplate tmv-passive-melt-hot-blas-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int (Ptr Float) (Ptr Int) Int] Int)
+  "int $NAME(uint32_t* bd, uint32_t* bh, uint32_t* bp, int bds, float* tmlut, int* out3, int maxm)"
+  "$DECL { return tmv_passive_melt_hot_blas_c(bd, bh, bp, bds, tmlut, out3, maxm); }")
+
 (deftemplate tmv-psol-harvest-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
        (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int Int
@@ -175,6 +180,7 @@
   oz            Int
   awake         Bool
   calm-ticks    Int
+  cpu-dirty     Bool
   peak-vel      Double
   peak-dmg      Double
   cracked-total Int
@@ -201,13 +207,13 @@
     [140.0 120.0 3.2 2.2 18.0 28.0 0.55 0.45])
 
   (defn new []
-    (let [sg (PdeGrid.new 8 32 1024 1.0 2 0.065 0.025)
+    (let [sg (PdeGrid.new 8 32 1024 1.0 1 1.05 0.025)
           zb (Byte.from-int 0)]
       (do
         (configure-lut! &sg)
         (PdeGrid.enable-equilibrium-folding! &sg 0.030)
         (PdeSolidGrid.init
-          sg 16 16 16 false 0 0.0 0.0 0 0
+          sg 16 16 16 false 0 true 0.0 0.0 0 0
           (Array.replicate 64 &zb)
           (Array.replicate 64 &zb)
           (Array.replicate 64 &0.0f)))))
@@ -268,7 +274,11 @@
                          (cpde-flt-arr-ptr d64))]
                 (if (<= nr 0)
                   (PyramidBlas64.set-folded-brick! sblas spool bx by bz ftag)
-                  (let [pid (PyramidBlas64.ensure-unfolded-brick! sblas spool bx by bz false)]
+                  (let [bi-s   (PyramidBlas64.brick-index sblas bx by bz)
+                        sl-pre @(Array.unsafe-nth (PyramidBlas64.dir sblas) bi-s)
+                        z-u32  (Uint32.from-long 0l)
+                        pw-b   (if (and (= pw 1) (and (not (Uint32.= sl-pre z-u32)) (not (cblas-fold? sl-pre)))) 1 0)
+                        pid    (PyramidBlas64.ensure-unfolded-brick! sblas spool bx by bz false)]
                     (when (> pid 0)
                       (do
                         (set! n-rock (+ n-rock nr))
@@ -281,8 +291,9 @@
                           (cpde-u8-arr-ptr s64)
                           (cpde-u8-arr-ptr m64)
                           (cpde-flt-arr-ptr d64)
-                          pw)))))))))
+                          pw-b)))))))))
         (PdeGrid.pack-to-f16! sg)
+        (PdeSolidGrid.set-cpu-dirty! sol true)
         n-rock)))
 
   ;; Inject impact / kick / overpressure velocity shock `(dvx, dvy, dvz)` at BLAS voxel `(svx, svy, svz)`!
@@ -302,6 +313,7 @@
         (when (> n 0)
           (do
             (PdeGrid.pack-to-f16! sg)
+            (PdeSolidGrid.set-cpu-dirty! sol true)
             (PdeSolidGrid.set-awake! sol true)
             (PdeSolidGrid.set-calm-ticks! sol 0)))
         n)))
@@ -338,6 +350,7 @@
         (when (> n 0)
           (do
             (PdeGrid.pack-to-f16! sg)
+            (PdeSolidGrid.set-cpu-dirty! sol true)
             (PdeSolidGrid.set-awake! sol true)
             (PdeSolidGrid.set-calm-ticks! sol 0)))
         n)))
@@ -359,18 +372,23 @@
         (when (> n 0)
           (do
             (PdeGrid.pack-to-f16! sg)
+            (PdeSolidGrid.set-cpu-dirty! sol true)
             (PdeSolidGrid.set-awake! sol true)
             (PdeSolidGrid.set-calm-ticks! sol 0)))
         n)))
 
-  ;; Advance `:f16` `:rk3` `TmvSolidPde` in `PdeSolidGrid` (`<= 2` RK3 substeps/frame -> `0` frame-drop spiral-of-death!)
-  (defn step-only! [sol dt]
+  ;; Advance `:f16` `:rk3` `TmvSolidPde` in `PdeSolidGrid` (`<= max-sub` RK3 substeps/frame -> `0` frame-drop spiral-of-death!)
+  (defn step-only-capped! [sol dt max-sub]
     (if (or (not @(PdeSolidGrid.awake sol)) (<= dt 0.00001))
       0
       (let [sg     (PdeSolidGrid.sgrid sol)
             dt-cl  (min 0.018 dt)
+            m-sub  (Int.clamp 1 2 max-sub)
             params (default-params)]
-        (TmvSolidPde.step-cfl-cpu! sg &params dt-cl 0.85 2))))
+        (TmvSolidPde.step-cfl-cpu! sg &params dt-cl 0.85 m-sub))))
+
+  (defn step-only! [sol dt]
+    (step-only-capped! sol dt 2))
 
   ;; Returns `true` iff `sol` actually has at least one new `damage_q5` (`1..30`) or sever (`>= 0.95`) write ready for `blas`
   ;; (enabling zero-allocation Copy-on-Crack so purely elastic bounces on shared BLAS prototypes never clone `PyramidBlas64`!).
@@ -437,15 +455,17 @@
                 (Array.push-back! out-sever3 @(Array.unsafe-nth &sev3 si)))
               (when (> (+ nsev ncrk) 0)
                 (PdeGrid.pack-to-f16! sg))
+              (when (> nsev 0)
+                (PdeSolidGrid.set-cpu-dirty! sol true))
               (PdeSolidGrid.set-peak-vel! sol pkv)
               (PdeSolidGrid.set-peak-dmg! sol pkd)
               (PdeSolidGrid.set-cracked-total! sol (+ @(PdeSolidGrid.cracked-total sol) ncrk))
               (PdeSolidGrid.set-severed-total! sol (+ @(PdeSolidGrid.severed-total sol) nsev))
-              (if (and (< pkv 0.22) (= (+ ncrk nsev) 0))
+              (if (and (< pkv 0.72) (= (+ ncrk nsev) 0))
                 (let [ct (+ @(PdeSolidGrid.calm-ticks sol) 1)]
                   (do
                     (PdeSolidGrid.set-calm-ticks! sol ct)
-                    (when (>= ct 5)
+                    (when (>= ct 3)
                       (PdeSolidGrid.set-awake! sol false))))
                 (PdeSolidGrid.set-calm-ticks! sol 0))
               nsev))))))

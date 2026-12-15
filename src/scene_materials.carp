@@ -1,0 +1,167 @@
+;; =============================================================================
+;; tmblas_voxels / src/scene_materials.carp
+;; Unified Physical `MaterialTable` (Single Source of Truth across 6-DOF Rigid
+;; Inertia, Archimedes Fluid Buoyancy, `carp-pde` Thermal/Electrical/Tensile LUT,
+;; Laser/Joule Melting, & Passive `T > T_melt` Fuse/Containment Phase Change!)
+;; =============================================================================
+
+(defmodule GeodeScene
+  ;; Build the canonical `256`-entry solid density table (`kg/m^3` per `mat_id`):
+  ;;   1 = Volcanic Basalt       (`450`  — structural asteroid baseline)
+  ;;   2 = Rift Aether Core      (`1800` — sinks in Water `1000`, floats on Magma `2650`!)
+  ;;   3 = Cyan Grotto Crystal   (`520`  — brittle piezo quartz)
+  ;;   4 = Obsidian Fuse Stone   (`1450` — dense resistive heater / blowable fuse; sinks in Water!)
+  ;;   5 = Emerald Vault Lattice (`210`  — buoyant aerogel/pumice hull; floats high on Water & Magma!)
+  ;;   6 = Trans-Planck Violet   (`820`  — hyper-crystal)
+  ;;   7 = Sculpted Gold         (`4500` — `10x` Basalt / `21x` Emerald! Sinks through Water & Magma; shifts CoM!)
+  ;;   8 = Gilded Amethyst Stone (`900`  — architectural Menger stone)
+  (defn build-density-lut []
+    (let [lut (Array.replicate 256 &450.0f)]
+      (do
+        (Array.aset! &lut 0 450.0f)
+        (Array.aset! &lut 1 450.0f)
+        (Array.aset! &lut 2 1800.0f)
+        (Array.aset! &lut 3 520.0f)
+        (Array.aset! &lut 4 1450.0f)
+        (Array.aset! &lut 5 210.0f)
+        (Array.aset! &lut 6 820.0f)
+        (Array.aset! &lut 7 4500.0f)
+        (Array.aset! &lut 8 900.0f)
+        (Array.aset! &lut 9 1000.0f)
+        (Array.aset! &lut 10 2650.0f)
+        (Array.aset! &lut 11 1.2f)
+        (Array.aset! &lut 20 4500.0f)
+        (Array.aset! &lut 21 4500.0f)
+        lut)))
+
+  ;; Build the canonical `256`-entry melting temperature table (`Kelvin` per `mat_id`):
+  ;;   - `Obsidian (mat 4)` (`1340 K`) & `Emerald (mat 5)` (`1320 K`) act as low-melt thermal/electrical fuses!
+  ;;   - `Basalt (mat 1)` (`1520 K`) melts into dripping `Magma` (`1820 K`)!
+  ;;   - `Sculpted Gold (mat 7)` (`1950 K`) conducts `1,900 K` across bulkheads intact, melting above `1,950 K`!
+  ;;   - `Cyan Crystal (mat 3)` (`2250 K`), `Rift Core (mat 2)` (`2450 K`), & `+V/0V` Terminals (`20, 21` = `2600 K`) hold!
+  (defn build-tmelt-lut []
+    (let [lut (Array.replicate 256 &1520.0f)]
+      (do
+        (Array.aset! &lut 0 1520.0f)
+        (Array.aset! &lut 1 1520.0f)
+        (Array.aset! &lut 2 2450.0f)
+        (Array.aset! &lut 3 2250.0f)
+        (Array.aset! &lut 4 1340.0f)
+        (Array.aset! &lut 5 1320.0f)
+        (Array.aset! &lut 6 2200.0f)
+        (Array.aset! &lut 7 1950.0f)
+        (Array.aset! &lut 8 2300.0f)
+        (Array.aset! &lut 20 2600.0f)
+        (Array.aset! &lut 21 2600.0f)
+        lut)))
+
+  (defn material-density-kgm3 [sc mat-id]
+    (let [m (Int.clamp 0 255 mat-id)]
+      (Double.from-float @(Array.unsafe-nth (GeodeScene.dens-lut sc) m))))
+
+  (defn material-tmelt-k [sc mat-id]
+    (let [m (Int.clamp 0 255 mat-id)]
+      (Double.from-float @(Array.unsafe-nth (GeodeScene.tmelt-lut sc) m))))
+
+  ;; Construct a multi-material `BlasRigidBody` using `sc.dens-lut` (`O(1)` on `FOLD_BIT` bricks!)
+  (defn make-material-body [sc inst-id blas-id geom-pos rot vel omega-world voxel-size restitution friction is-static]
+    (BlasDynamics.body-from-pyramid-lut
+      inst-id blas-id
+      (Array.unsafe-nth (GeodeScene.blas-list sc) blas-id)
+      (GeodeScene.ring-pool sc)
+      true geom-pos rot vel omega-world
+      voxel-size (GeodeScene.dens-lut sc) TMV_SHARD_DENS
+      restitution friction is-static))
+
+  ;; Refresh multi-material mass, shifted CoM, & `3x3` inertia tensor on `body` after carving/stamping/melting!
+  (defn refresh-material-body-inertia! [sc body blas-id]
+    (BlasDynamics.refresh-inertia-from-pyramid-lut!
+      body
+      (Array.unsafe-nth (GeodeScene.blas-list sc) blas-id)
+      (GeodeScene.ring-pool sc)
+      true (GeodeScene.dens-lut sc) TMV_SHARD_DENS))
+
+  ;; Losslessly serialize a `64^3` `PyramidBlas64` (`FOLD_BIT` + unfolded `sdf_q8 / temp_q7 / damage_q5 / mat_id`
+  ;; bricks) into a `0-RingPool-slot` `TmvBlueprintPart` normalized by `ref-scale`!
+  (defn pack-blas-to-blueprint-part [src-blas ring-pool rel-pos rel-rot rel-vs rel-hdiag is-static]
+    (let [bd    @(PyramidBlas64.bdim src-blas)
+          dir   (PyramidBlas64.dir src-blas)
+          hdr   (PyramidBlas64.headers src-blas)
+          folds (the (Array Uint32) [])
+          raws  (the (Array Uint32) [])
+          z     (Uint32.from-long 0l)]
+      (do
+        (for [bz 0 bd]
+          (for [by 0 bd]
+            (for [bx 0 bd]
+              (let [bi   (PyramidBlas64.brick-index src-blas bx by bz)
+                    slot @(Array.unsafe-nth dir bi)]
+                (when (not (Uint32.= slot z))
+                  (let [bi-u (Uint32.from-long (Long.from-int bi))]
+                    (if (cblas-fold? slot)
+                      (do
+                        (Array.push-back! &folds bi-u)
+                        (Array.push-back! &folds (cblas-payload30 slot)))
+                      (let [spid (cblas-payload-int slot)
+                            shb  (* spid 8)]
+                        (do
+                          (Array.push-back! &raws bi-u)
+                          (Array.push-back! &raws @(Array.unsafe-nth hdr (+ shb 0)))
+                          (Array.push-back! &raws @(Array.unsafe-nth hdr (+ shb 1)))
+                          (Array.push-back! &raws @(Array.unsafe-nth hdr (+ shb 2)))
+                          (Array.push-back! &raws @(Array.unsafe-nth hdr (+ shb 3)))
+                          (for [bit 0 64]
+                            (Array.push-back! &raws (RingPool.read-word ring-pool spid bit))))))))))))
+        (TmvBlueprintPart.init @rel-pos @rel-rot rel-vs rel-hdiag is-static folds raws))))
+
+  ;; Starter Blueprint `#0` Part 0: Buoyant Emerald Vault Lattice pedestal + Obsidian bearing column
+  (defn sdf-bp-turbine-stator [x y z]
+    (let [base-d (CSG.sd-chamfer-box x (+ y 0.28) z 0.56 0.14 0.56 0.05)
+          post-d (CSG.sd-chamfer-box x (- y 0.02) z 0.16 0.28 0.16 0.04)
+          d      (CSG.dmin base-d post-d)
+          mat    (if (< post-d base-d) 4.0f 5.0f)]
+      (MatSDF.init d mat)))
+
+  ;; Starter Blueprint `#0` Part 1: Cyan Crystal rotor crossbar with Sculpted Gold (`4,500 kg/m^3`) flywheel tips!
+  (defn sdf-bp-turbine-rotor [x y z]
+    (let [arm-x  (CSG.sd-chamfer-box x y z 0.76 0.09 0.13 0.035)
+          hub-d  (CSG.sd-chamfer-box x y z 0.18 0.15 0.18 0.04)
+          tip-p  (- (Double.sqrt (+ (* (- x 0.64) (- x 0.64)) (+ (* y y) (* z z)))) 0.17)
+          tip-n  (- (Double.sqrt (+ (* (+ x 0.64) (+ x 0.64)) (+ (* y y) (* z z)))) 0.17)
+          tips   (CSG.dmin tip-p tip-n)
+          d      (CSG.dmin (CSG.dmin arm-x hub-d) tips)
+          mat    (if (< tips (+ arm-x 0.03)) 7.0f 3.0f)]
+      (MatSDF.init d mat)))
+
+  ;; Build preloaded Scale-Invariant Starter Contraption Blueprint `#0` (`"Aether Turbine Rig"`):
+  ;; Uses a temporary scratch `RingPool` that frees immediately (`0` live `GeodeScene.ring-pool` slots consumed at boot!)
+  (defn build-starter-blueprints []
+    (let [tmp-pool (RingPool.new 64 2048)
+          b-stat   (PyramidBlas64.new &tmp-pool 64 1)
+          b-rot    (PyramidBlas64.new &tmp-pool 64 1)
+          q0       (Quaternion.identity)
+          ax-y     (Vector3.init 0.0 1.0 0.0)]
+      (do
+        (GeodeBaker.bake-csg-pyramid! &b-stat &tmp-pool &sdf-bp-turbine-stator)
+        (GeodeBaker.bake-csg-pyramid! &b-rot  &tmp-pool &sdf-bp-turbine-rotor)
+        ;; Reference scale = `1.0`: `vs = 0.05` (`64 * 0.05 = 3.2` span -> `half-diag = 2.6`)
+        ;; Stator at `(0, -0.14, 0)`, Rotor at `(0, +0.28, 0)`, Hinge axle pivot at `(0, +0.18, 0)`:
+        ;;   - `anchor-a = (0, +0.32, 0)` -> voxel `(32, 38, 32)` deep inside solid Obsidian bearing pin (`vy = 24..41`)!
+        ;;   - `anchor-b = (0, -0.10, 0)` -> voxel `(32, 30, 32)` deep inside solid Crystal rotor hub (`vy = 27..36`)!
+        (let [p0 (pack-blas-to-blueprint-part
+                   &b-stat &tmp-pool &(Vector3.init 0.0 -0.14 0.0) &q0 0.05 2.4 false)
+              p1 (pack-blas-to-blueprint-part
+                   &b-rot  &tmp-pool &(Vector3.init 0.0  0.28 0.0) &q0 0.05 2.6 false)
+              j0 (TmvBlueprintJoint.init
+                   BLAS_JOINT_HINGE 0 1
+                   (Vector3.init 32 38 32)
+                   (Vector3.init 32 30 32)
+                   (Vector3.init 0.0  0.32 0.0)
+                   (Vector3.init 0.0 -0.10 0.0)
+                   (Vector3.copy &ax-y) ax-y q0
+                   1.0 -1.0
+                   5.5 52000.0
+                   0.0 0.0
+                   1.0)]
+          [(TmvBlueprint.init @"Aether Turbine Rig" [p0 p1] [j0])]))))
+)

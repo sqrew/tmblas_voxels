@@ -87,29 +87,86 @@
 ])
 
 (deftype AtmosVolume [
-  pocket-id     Int
-  anchor-kind   Int             ;; `0 = PyramidBlas64 (pid, inst-id)`, `1 = HashDag64 Menger`, `2 = Free-Space`
-  inst-id       Int
-  base-blas-id  Int             ;; Original template `blas-id` (`0..6`) for smart airlock dome geometry
-  gpu-slot      Int             ;; Persistent `[0..7]` VRAM slice in `atmos_buf` (`256 KB` / slot)
-  local-pos     (Vector3 Double)
-  local-rot     Quaternion
-  solids-dirty  Bool
-  slot-uploaded Bool
-  is-wake-trail Bool            ;; `true` only for projectile exit-streamer volumes (prevents self-recharging wake timers!)
-  last-touch    Int
-  dt-accum      Double          ;; Fractional FVM gas time accumulator for `< 1x` bullet-time & `> 1x` substepping!
-  grid          PdeAtmosGrid
+  pocket-id      Int
+  anchor-kind    Int             ;; `0 = PyramidBlas64 (pid, inst-id)`, `1 = HashDag64 Menger`, `2 = Free-Space`
+  inst-id        Int
+  base-blas-id   Int             ;; Original template `blas-id` (`0..6`) for smart airlock dome geometry
+  gpu-slot       Int             ;; Persistent `[0..7]` VRAM slice in `atmos_buf` (`256 KB` / slot)
+  local-pos      (Vector3 Double)
+  local-rot      Quaternion
+  solids-dirty   Bool
+  slot-uploaded  Bool
+  is-wake-trail  Bool            ;; `true` only for projectile exit-streamer volumes (prevents self-recharging wake timers!)
+  last-touch     Int
+  dt-accum       Double          ;; Fractional FVM gas time accumulator for `< 1x` bullet-time & `> 1x` substepping!
+  gpu-epoch      Int             ;; Monotonic generation tag (rejects stale async MapRead after slot recycle!)
+  gpu-reset-pend Bool            ;; `true` when slot was newly allocated / LRU-recycled and needs GPU session reset
+  gpu-in-flight  Bool            ;; `true` while an async `MapRead` is in flight (prevents continuous CPU wakes/steam from clobbering live VRAM!)
+  gpu-pend-dt    Double          ;; Queued FVM simulation `dt` for single-encoder WebGPU compute pass
+  gpu-pend-vrim  Int             ;; Queued vacuum-rim mode (`1` = anchored, `2` = free-space open cloud)
+  gpu-pend-msub  Int             ;; Queued max CFL substep cap (`1..14`)
+  grid           PdeAtmosGrid
 ])
 
 (deftype SolidVolume [
-  pocket-id    Int
-  inst-id      Int
-  blas-id      Int
-  solids-dirty Bool
-  last-touch   Int
-  dt-accum     Double
-  grid         PdeSolidGrid
+  pocket-id      Int
+  inst-id        Int
+  blas-id        Int
+  solids-dirty   Bool
+  last-touch     Int
+  dt-accum       Double
+  gpu-slot       Int             ;; Persistent `[0..5]` VRAM session index in `TmvPdeGpuBank.solid`
+  gpu-epoch      Int             ;; Monotonic generation tag for async MapRead validation
+  gpu-reset-pend Bool            ;; `true` when slot was newly allocated / LRU-recycled
+  gpu-pend-dt    Double          ;; Queued `:f16 :rk3` simulation `dt` for single-encoder WebGPU compute pass
+  gpu-pend-msub  Int             ;; Queued max RK3 substep cap (`1..6`)
+  grid           PdeSolidGrid
+])
+
+(deftype GeodeJoint [
+  pocket-id      Int
+  inst-a         Int              ;; `TlasEntry` `inst-id` (`< 0` = pinned to pocket frame at `joint.anchor-a`)
+  inst-b         Int              ;; `TlasEntry` `inst-id`
+  vox-a          (Vector3 Int)    ;; Anchor voxel `(vx, vy, vz)` in Body A (`(-1,-1,-1)` if world-pinned)
+  vox-b          (Vector3 Int)    ;; Anchor voxel `(vx, vy, vz)` in Body B
+  pde-motor-gain Double           ;; Coupling gain from `Atmos` wind/dP & `Electric` dPhi -> live motor drive!
+  joint          BlasJoint
+])
+
+(deftype TmvBlueprintPart [
+  rel-pos     (Vector3 Double)    ;; Offset from contraption centroid in `ref-scale` units
+  rel-rot     Quaternion
+  rel-vs      Double              ;; `voxel-size / ref-scale`
+  rel-hdiag   Double              ;; `half-diag / ref-scale`
+  is-static   Bool
+  fold-bricks (Array Uint32)      ;; Pairs `[bi, slot_u32]` for `FOLD_BIT` uniform bricks (`0` RingPool cost!)
+  raw-bricks  (Array Uint32)      ;; Blocks of `69` `Uint32`s `[bi, olo, ohi, slo, shi, ...64 words]`
+])
+
+(deftype TmvBlueprintJoint [
+  kind            Int
+  part-a          Int             ;; Index in `parts` (`-1` = pinned to pocket frame)
+  part-b          Int             ;; Index in `parts`
+  vox-a           (Vector3 Int)
+  vox-b           (Vector3 Int)
+  rel-anchor-a    (Vector3 Double)
+  rel-anchor-b    (Vector3 Double)
+  axis-a          (Vector3 Double)
+  axis-b          (Vector3 Double)
+  rel-rot         Quaternion
+  rel-min-lim     Double
+  rel-max-lim     Double
+  motor-vel       Double
+  rel-motor-force Double
+  rel-break-force Double
+  rel-break-torq  Double
+  pde-motor-gain  Double
+])
+
+(deftype TmvBlueprint [
+  name   String
+  parts  (Array TmvBlueprintPart)
+  joints (Array TmvBlueprintJoint)
 ])
 
 (deftype GeodeScene [
@@ -158,5 +215,21 @@
   rupture-count      Int                   ;; Count of Griffith overpressure bulkhead blowouts
   solid-vols         (Array SolidVolume)   ;; On-demand `32^3` `1:1` `:f16` `:rk3` `TmvSolidPde` stress/fracture/fatigue volumes (`<= 6` live)!
   solid-touch-seq    Int                   ;; Monotonic LRU touch counter for `SolidVolume` slot allocation
+  dens-lut           (Array Float)         ;; Unified `256`-material physical density LUT (`kg/m^3`) for `BlasInertia` & buoyancy!
+  tmelt-lut          (Array Float)         ;; Unified `256`-material melting point LUT (`Kelvin`) for passive & beam phase change!
+  joints             (Array GeodeJoint)    ;; Active 6-DOF bilateral constraints (`Weld`, `Ball`, `Hinge+Motor`, `Slider+Piston`)!
+  broken-joint-count Int                   ;; Telemetry: count of joints snapped by force/torque overload or melted/shattered anchors
+  joint-kind-sel     Int                   ;; Selected joint kind for interactive rigging (`0=Weld, 1=Ball, 2=Hinge, 3=Slider`)
+  joint-pend-pid     Int                   ;; Pending first-click pocket (`-1` = none)
+  joint-pend-iid     Int                   ;; Pending first-click instance (`-1` = world anchor)
+  joint-pend-vox     (Vector3 Int)         ;; Pending first-click voxel
+  joint-pend-loc     (Vector3 Double)      ;; Pending first-click pocket-local hit point
+  joint-pend-nrm     (Vector3 Double)      ;; Pending first-click pocket-local surface normal (default hinge/slider axis!)
+  blueprints         (Array TmvBlueprint)  ;; Scale-invariant single- & multi-BLAS contraption blueprint library!
+  active-bp          Int                   ;; Currently selected blueprint slot (`0..len-1`)
+  gpu-pde-on         Bool                  ;; `true` when WebGPU `TmvPdeGpuBank` runs Acoustic, Atmos & Solid PDEs in VRAM!
+  acou-cpu-dirty     Bool                  ;; `true` when `pde-grid` obstacles were re-synced on CPU
+  acou-epoch         Int                   ;; Monotonic generation tag for `TmvAcousticPde` async MapRead
+  acou-pend-dt       Double                ;; Queued `:f16 :rk2` acoustic `dt` for single-encoder WebGPU compute pass
 ])
 

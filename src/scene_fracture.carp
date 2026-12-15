@@ -1,0 +1,586 @@
+;; =============================================================================
+;; tmblas_voxels / src/scene_fracture.carp
+;; Topological Voxel Island Severance (`StaticBody` Overhangs & 6-DOF `DynBody`s),
+;; Tight-Fit `sdf_q8` Upsampling (`2x..8x` Finer `voxel-size` per Cleave/Whittle),
+;; & Dynamic `2x` Rim Box Expansion on RMB Clay Stamping!
+;; =============================================================================
+
+(relative-include "tmv_fracture.h")
+
+(deftemplate tmv-frac-plan-c (Fn [Int Int Int Int Int Int Int Double Int (Ptr Double)] Int)
+  "int $NAME(int mnx, int mxx, int mny, int mxy, int mnz, int mxz, int pdim, double pvs, int single_c, double* out5)"
+  "$DECL { return tmv_frac_plan_refinement_c(mnx, mxx, mny, mxy, mnz, mxz, pdim, pvs, single_c, out5); }")
+
+(deftemplate tmv-frac-eval-brick-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int
+       Double Double Double Double Double Int
+       Int Int Int (Ptr Uint32) (Ptr Uint32)] Int)
+  "int $NAME(uint32_t* sdir, uint32_t* shdr, uint32_t* pool, int sdim, int sbdim,
+             double pvs, double bcx, double bcy, double bcz, double nvs, int facets,
+             int dbx, int dby, int dbz, uint32_t* info5, uint32_t* words64)"
+  "$DECL { return tmv_frac_eval_resampled_brick_c(sdir, shdr, pool, sdim, sbdim, pvs, bcx, bcy, bcz, nvs, facets, dbx, dby, dbz, info5, words64); }")
+
+(defmodule GeodeScene
+  ;; True iff `(pid, iid)` is a live `DynBody` that does NOT host any nested child `TmblasPocket`
+  ;; (so its `TlasEntry` origin & `voxel-size` can freely tight-fit upsample or `2x` expand in-place!).
+  (defn non-host-dyn-body? [sc pid iid]
+    (if (< (find-dyn-body-idx sc pid iid) 0)
+      false
+      (let [pocks (TmblasWorld.pockets (GeodeScene.world sc))
+            host? false]
+        (do
+          (for [p 0 (Array.length pocks)]
+            (let [cp (Array.unsafe-nth pocks p)]
+              (when (and @(TmblasPocket.active cp)
+                         (and (= @(TmblasPocket.parent-pocket cp) pid)
+                              (= @(TmblasPocket.host-inst-id cp) iid)))
+                (set! host? true))))
+          (not host?)))))
+
+  ;; Integer-Brick Recentering (`0` bit-shifts, `0` unfolding, `0.000000` world-space voxel pop!):
+  ;; Shifts a severed child's `dir[]` slots so its occupied bricks sit centered near `(7, 7, 7)`,
+  ;; writing tight `half-diag` into `out-hdiag[0]` and returning local `delta-gpos` (`gpos_new = gpos_old + rot * delta`).
+  (defn recenter-fragment-bricks! [blas vsize out-hdiag]
+    (let [sb (BlasFracture.slab-bounds blas true)]
+      (if @(BlasSlabBounds.empty &sb)
+        (do
+          (Array.aset! out-hdiag 0 (* 4.0 vsize))
+          (Vector3.init 0.0 0.0 0.0))
+        (let [bd     @(PyramidBlas64.bdim blas)
+              min-bx (/ @(BlasSlabBounds.min-x &sb) 4)
+              max-bx (/ @(BlasSlabBounds.max-x &sb) 4)
+              min-by (/ @(BlasSlabBounds.min-y &sb) 4)
+              max-by (/ @(BlasSlabBounds.max-y &sb) 4)
+              min-bz (/ @(BlasSlabBounds.min-z &sb) 4)
+              max-bz (/ @(BlasSlabBounds.max-z &sb) 4)
+              cbx    (/ (+ min-bx max-bx) 2)
+              cby    (/ (+ min-by max-by) 2)
+              cbz    (/ (+ min-bz max-bz) 2)
+              sh-bx  (Int.clamp (- 0 min-bx) (- (- bd 1) max-bx) (- 7 cbx))
+              sh-by  (Int.clamp (- 0 min-by) (- (- bd 1) max-by) (- 7 cby))
+              sh-bz  (Int.clamp (- 0 min-bz) (- (- bd 1) max-bz) (- 7 cbz))
+              wx     (* (Double.from-int (+ (- @(BlasSlabBounds.max-x &sb) @(BlasSlabBounds.min-x &sb)) 3)) vsize)
+              wy     (* (Double.from-int (+ (- @(BlasSlabBounds.max-y &sb) @(BlasSlabBounds.min-y &sb)) 3)) vsize)
+              wz     (* (Double.from-int (+ (- @(BlasSlabBounds.max-z &sb) @(BlasSlabBounds.min-z &sb)) 3)) vsize)
+              hdiag  (max (* 3.5 vsize) (* 0.55 (Double.sqrt (+ (* wx wx) (+ (* wy wy) (* wz wz))))))
+              z      (Uint32.from-long 0l)]
+          (do
+            (Array.aset! out-hdiag 0 hdiag)
+            (when (or (/= sh-bx 0) (or (/= sh-by 0) (/= sh-bz 0)))
+              (let [old-dir @(PyramidBlas64.dir blas)]
+                (do
+                  (cslab-zero! (cslab-arr-ptr (PyramidBlas64.dir blas)) 0 (Array.length (PyramidBlas64.dir blas)))
+                  (for [bz 0 bd]
+                    (for [by 0 bd]
+                      (for [bx 0 bd]
+                        (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+                              slot @(Array.unsafe-nth &old-dir bi)]
+                          (when (not (Uint32.= slot z))
+                            (let [nbi (PyramidBlas64.brick-index blas (+ bx sh-bx) (+ by sh-by) (+ bz sh-bz))]
+                              (Array.aset! (PyramidBlas64.dir blas) nbi slot)))))))
+                  (rebuild-s1-occ! blas))))
+            (Vector3.init (* (Double.from-int (* (- 0 sh-bx) 4)) vsize)
+                          (* (Double.from-int (* (- 0 sh-by) 4)) vsize)
+                          (* (Double.from-int (* (- 0 sh-bz) 4)) vsize)))))))
+
+  ;; After `BlasFracture.split-pyramid-islands!` (`solid-only? = true`), prune orphaned air-halo cells on `blas`
+  ;; (preserving all 26-adjacent diagonal analytical halo corners!) and regenerate a complete 26-neighbor `+sdf_q8`
+  ;; exterior halo around all newly-exposed `solid` (`d <= 0`) fracture faces!
+  (defn refresh-sdf-narrowband-halo! [blas pool]
+    (let [bd @(PyramidBlas64.bdim blas)
+          dm @(PyramidBlas64.dim blas)
+          z  (Uint32.from-long 0l)]
+      (do
+        ;; Pass 1: Clear any `occ && !solid` positive-halo cell that has NO 26-adjacent (`3x3x3`) `solid` (`d <= 0`) neighbor
+        (for [bz 0 bd]
+          (for [by 0 bd]
+            (for [bx 0 bd]
+              (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+                    slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+                (when (and (not (Uint32.= slot z)) (not (cblas-fold? slot)))
+                  (let [pid  (cblas-payload-int slot)
+                        hb   (* pid 8)
+                        olo0 @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 0))
+                        ohi0 @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 1))
+                        slo0 @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 2))
+                        shi0 @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 3))
+                        mod? false]
+                    (do
+                      (for [bit 0 64]
+                        (when (and (cblas-bit? olo0 ohi0 bit) (not (cblas-bit? slo0 shi0 bit)))
+                          (let [vx (+ (* bx 4) (Int.bit-and bit 3))
+                                vy (+ (* by 4) (Int.bit-and (Int.bit-shift-right bit 2) 3))
+                                vz (+ (* bz 4) (Int.bit-and (Int.bit-shift-right bit 4) 3))
+                                adj? false]
+                            (do
+                              (for [dz -1 2]
+                                (for [dy -1 2]
+                                  (for [dx -1 2]
+                                    (when (and (not adj?)
+                                               (not (and (= dx 0) (and (= dy 0) (= dz 0)))))
+                                      (let [nx (+ vx dx) ny (+ vy dy) nz (+ vz dz)]
+                                        (when (and (>= nx 0) (and (< nx dm)
+                                                   (and (>= ny 0) (and (< ny dm)
+                                                        (and (>= nz 0) (< nz dm))))))
+                                          (when (cfvm-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool nx ny nz))
+                                            (set! adj? true))))))))
+                              (when (not adj?)
+                                (let [olo @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 0))
+                                      ohi @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 1))]
+                                  (do
+                                    (RingPool.write-word! pool pid bit z)
+                                    (Array.aset! (PyramidBlas64.headers blas) (+ hb 0) (cblas-clr-lo olo bit))
+                                    (Array.aset! (PyramidBlas64.headers blas) (+ hb 1) (cblas-clr-hi ohi bit))
+                                    (set! mod? true))))))))
+                      (when mod?
+                        (ignore (PyramidBlas64.try-fold-or-free-brick! blas pool bx by bz))))))))))
+        ;; Pass 2: Seed a smooth 26-neighbor `+sdf_q8` exterior halo into any empty (`word == 0`) cell bordering a solid face!
+        (for [bz 0 bd]
+          (for [by 0 bd]
+            (for [bx 0 bd]
+              (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+                    slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+                (when (not (Uint32.= slot z))
+                  (let [folded? (cblas-fold? slot)
+                        pid     (if folded? 0 (cblas-payload-int slot))
+                        slo     (if folded? (Uint32.from-long 0l) @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ (* pid 8) 2)))
+                        shi     (if folded? (Uint32.from-long 0l) @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ (* pid 8) 3)))]
+                    (for [bit 0 64]
+                      (when (or folded? (cblas-bit? slo shi bit))
+                        (let [lx (Int.bit-and bit 3)
+                              ly (Int.bit-and (Int.bit-shift-right bit 2) 3)
+                              lz (Int.bit-and (Int.bit-shift-right bit 4) 3)]
+                          (when (or (not folded?)
+                                    (or (= lx 0) (or (= lx 3) (or (= ly 0) (or (= ly 3) (or (= lz 0) (= lz 3)))))))
+                            (let [vx (+ (* bx 4) lx)
+                                  vy (+ (* by 4) ly)
+                                  vz (+ (* bz 4) lz)
+                                  sw (if folded? (cblas-payload30 slot) (RingPool.read-word pool pid bit))
+                                  m8 (max 1 (Int.bit-and (cslab-u2i sw) 255))
+                                  d0 (min 0.0 (cfvm-get-voxel-sdf sw))
+                                  tk (cfvm-get-voxel-temp-k sw)]
+                              (for [dz -1 2]
+                                (for [dy -1 2]
+                                  (for [dx -1 2]
+                                    (let [nx (+ vx dx) ny (+ vy dy) nz (+ vz dz)]
+                                      (when (and (>= nx 0) (and (< nx dm)
+                                                 (and (>= ny 0) (and (< ny dm)
+                                                      (and (>= nz 0) (and (< nz dm)
+                                                           (not (and (= dx 0) (and (= dy 0) (= dz 0))))))))))
+                                        (when (Uint32.= (PyramidBlas64.get-u32 blas pool nx ny nz) z)
+                                          (let [dist (Double.sqrt (Double.from-int (+ (* dx dx) (+ (* dy dy) (* dz dz)))))
+                                                dh   (+ d0 (* 0.88 dist))]
+                                            (when (<= dh 1.18)
+                                              (PyramidBlas64.set-u32!
+                                                blas pool nx ny nz
+                                                (cfvm-pack-solid-sdf-word m8 (Double.clamp 0.16 1.18 dh) tk)
+                                                false false)))))))))))))))))))))))
+
+  ;; Mark any overlapping or target-attached `AtmosVolume` & `SolidVolume` dirty when solid voxels carve, stamp, melt, or fracture!
+  (defn mark-atmos-dirty-target! [sc pid anchor-kind iid loc-pt rad]
+    (let [avols (GeodeScene.atmos-vols sc)
+          svols (GeodeScene.solid-vols sc)]
+      (do
+        (for [vi 0 (Array.length avols)]
+          (let [av (Array.unsafe-nth avols vi)]
+            (when (= @(AtmosVolume.pocket-id av) pid)
+              (let [cs   (PdeAtmosGrid.cell-size (AtmosVolume.grid av))
+                    same (and (= @(AtmosVolume.anchor-kind av) anchor-kind)
+                              (and (>= iid 0) (= @(AtmosVolume.inst-id av) iid)))
+                    near (< (Vector3.mag &(Vector3.sub loc-pt (AtmosVolume.local-pos av)))
+                            (+ (* 20.0 cs) rad))]
+                (when (or same near)
+                  (AtmosVolume.set-solids-dirty! av true))))))
+        (when (and (= anchor-kind TMV_ATMOS_ANCHOR_BLAS) (>= iid 0))
+          (for [si 0 (Array.length svols)]
+            (let [sv (Array.unsafe-nth svols si)]
+              (when (and (= @(SolidVolume.pocket-id sv) pid) (= @(SolidVolume.inst-id sv) iid))
+                (SolidVolume.set-solids-dirty! sv true))))))))
+
+  ;; Fast early-exit solid voxel counter (`d <= 0` solid bits) used to distinguish macroscopic cleaved chunks
+  ;; (`>= min-solid-voxels`) from microscopic thermal spall dust crumbs!
+  (defn count-solid-voxels-capped [blas cap]
+    (let [dir (PyramidBlas64.dir blas)
+          hdr (PyramidBlas64.headers blas)
+          nd  (Array.length dir)
+          z   (Uint32.from-long 0l)
+          cnt 0]
+      (do
+        (for [bi 0 nd]
+          (when (< cnt cap)
+            (let [sl @(Array.unsafe-nth dir bi)]
+              (when (not (Uint32.= sl z))
+                (if (cblas-fold? sl)
+                  (set! cnt (+ cnt 64))
+                  (let [pid (cblas-payload-int sl)
+                        hb  (* pid 8)
+                        slo @(Array.unsafe-nth hdr (+ hb 2))
+                        shi @(Array.unsafe-nth hdr (+ hb 3))]
+                    (for [bit 0 64]
+                      (when (cblas-bit? slo shi bit)
+                        (set! cnt (+ cnt 1))))))))))
+        cnt)))
+
+  ;; Build a resampled `64^3` `PyramidBlas64` (for `2x..8x` tight-fit SDF upsampling OR `2x` rim box expansion!)
+  ;; preserving `FOLD_BIT` uniform interior bricks, smooth trilinear `sdf_q8` + `+1`-voxel halo, `temp_q7`, & `damage_q5`!
+  (defn resample-pyramid-into-new! [src-blas ring-pool par-vs bcx bcy bcz new-vs cleave-facets?]
+    (let [dst     (PyramidBlas64.new ring-pool 64 1)
+          z       (Uint32.from-long 0l)
+          info5   (Array.replicate 5 &z)
+          words64 (Array.replicate 64 &z)
+          sdir    (cslab-arr-ptr (PyramidBlas64.dir src-blas))
+          shdr    (cslab-arr-ptr (PyramidBlas64.headers src-blas))
+          pcells  (RingPool.raw-ptr ring-pool)
+          sdim    @(PyramidBlas64.dim src-blas)
+          sbdim   @(PyramidBlas64.bdim src-blas)
+          fac-i   (if cleave-facets? 1 0)]
+      (do
+        (for [bz 0 16]
+          (for [by 0 16]
+            (for [bx 0 16]
+              (let [mode (tmv-frac-eval-brick-c
+                           sdir shdr pcells sdim sbdim
+                           par-vs bcx bcy bcz new-vs fac-i
+                           bx by bz
+                           (cslab-arr-ptr &info5)
+                           (cslab-arr-ptr &words64))]
+                (when (> mode 0)
+                  (if (= mode 2)
+                    ;; Lossless `FOLD_BIT` interior brick (`0` `RingPool` slots!)
+                    (PyramidBlas64.set-folded-brick! &dst ring-pool bx by bz @(Array.unsafe-nth &info5 4))
+                    (let [pid (PyramidBlas64.ensure-unfolded-brick! &dst ring-pool bx by bz true)]
+                      (when (> pid 0)
+                        (let [hb (* pid 8)]
+                          (do
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 0) @(Array.unsafe-nth &info5 0))
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 1) @(Array.unsafe-nth &info5 1))
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 2) @(Array.unsafe-nth &info5 2))
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 3) @(Array.unsafe-nth &info5 3))
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 4) z)
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 5) z)
+                            (cfvm-write-pool-slot64-c pcells pid (cslab-arr-ptr &words64))))))))))))
+        dst)))
+
+  ;; Replace `(pid, iid, bid)`'s `PyramidBlas64` in-place with a tight-fit-upsampled or `2x`-expanded `new-blas`,
+  ;; keeping `TlasIndex`, `BlasRigidBody` (`vel`, `omega`, updated `com-pos` & inertia), `MLAS`, & `SolidVolume`/`AtmosVolume` synced!
+  (defn replace-dyn-body-blas-and-scale! [sc pid iid bid new-blas new-gpos new-vs new-hdiag]
+    (let [pock     (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+          ents     (TlasIndex.entries (TmblasPocket.tlas pock))
+          old-gpos @(TlasEntry.pos (Array.unsafe-nth ents iid))
+          old-vs   @(TlasEntry.voxel-size (Array.unsafe-nth ents iid))
+          rot      @(TlasEntry.rot (Array.unsafe-nth ents iid))
+          vs-rat   (/ new-vs (max (Double.pow 10.0 -290.0) old-vs))
+          di       (find-dyn-body-idx sc pid iid)
+          svols    (GeodeScene.solid-vols sc)
+          avols    (GeodeScene.atmos-vols sc)]
+      (do
+        (PyramidBlas64.clear! (Array.unsafe-nth (GeodeScene.blas-list sc) bid) (GeodeScene.ring-pool sc))
+        (Array.aset! (GeodeScene.blas-list sc) bid new-blas)
+        (Array.aset! (GeodeScene.blas-dirty sc) bid true)
+        (GeodeScene.set-pool-dirty! sc true)
+        (TlasIndex.update-pose! (TmblasPocket.tlas pock) iid new-gpos &rot new-vs)
+        ;; Scale per-voxel MLAS `voxel-mass / charge / lum` by `(new-vs / old-vs)^3` BEFORE `refresh-blas-moments!`
+        ;; so an `8x` tight-fit upsample (`512x` more voxels) preserves total gravitational mass instead of spiking `512x`!
+        (scale-pocket-inst-mlas! pock iid vs-rat false)
+        (rebind-joints-after-resample! sc pid iid bid &old-gpos new-gpos &rot new-vs)
+        (when (>= di 0)
+          (let [db    (Array.unsafe-nth (GeodeScene.shards sc) di)
+                body  (DynBody.body db)
+                ovel  @(BlasRigidBody.vel body)
+                oomg  @(BlasRigidBody.omega body)
+                rest  @(BlasRigidBody.restitution body)
+                fric  @(BlasRigidBody.friction body)
+                nrb   (make-material-body sc iid bid new-gpos &rot &ovel &oomg new-vs rest fric false)]
+            (do
+              (DynBody.set-body! db nrb)
+              (DynBody.set-half-diag! db new-hdiag)
+              (DynBody.set-awake! db true)
+              (DynBody.set-calm-ticks! db 0))))
+        ;; Reset any attached `1:1` `SolidVolume` window whose old voxel indices belonged to the pre-resample grid!
+        (for [si 0 (Array.length svols)]
+          (let [sv (Array.unsafe-nth svols si)]
+            (when (and (= @(SolidVolume.pocket-id sv) pid) (= @(SolidVolume.inst-id sv) iid))
+              (do
+                (PdeSolidGrid.set-awake! (SolidVolume.grid sv) false)
+                (SolidVolume.set-solids-dirty! sv true)))))
+        ;; Detach any co-moving `AtmosVolume` anchored to `(pid, iid)` if `gpos` shifted so its `32^3` gas cloud never teleports!
+        (when (> (Vector3.mag &(Vector3.sub new-gpos &old-gpos)) (* 0.25 (max old-vs new-vs)))
+          (for [ai 0 (Array.length avols)]
+            (let [av (Array.unsafe-nth avols ai)]
+              (when (and (= @(AtmosVolume.pocket-id av) pid)
+                         (and (= @(AtmosVolume.anchor-kind av) TMV_ATMOS_ANCHOR_BLAS)
+                              (= @(AtmosVolume.inst-id av) iid)))
+                (do
+                  (AtmosVolume.set-anchor-kind! av TMV_ATMOS_ANCHOR_FREE)
+                  (AtmosVolume.set-inst-id! av -1)
+                  (AtmosVolume.set-base-blas-id! av -1)
+                  (AtmosVolume.set-solids-dirty! av true))))))
+        (TmblasWorld.refresh-blas-moments!
+          (GeodeScene.world sc) bid (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
+        (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS iid new-gpos (* 40.0 new-vs)))))
+
+  ;; Check if non-host `DynBody` `(pid, iid, bid)` has been whittled below `< 46%` of its `64^3` box;
+  ;; if so, tight-fit recenter and upsample (`2x..8x` finer `voxel-size`!) in-place!
+  (defn try-tight-fit-upsample-dyn-body! [sc pid iid bid]
+    (if (not (non-host-dyn-body? sc pid iid))
+      false
+      (let [blas (Array.unsafe-nth (GeodeScene.blas-list sc) bid)]
+        (if (< (count-solid-voxels-capped blas 12) 8)
+          false
+          (let [sb (BlasFracture.slab-bounds blas true)]
+            (if @(BlasSlabBounds.empty &sb)
+              false
+              (let [pock    (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                    ent     @(Array.unsafe-nth (TlasIndex.entries (TmblasPocket.tlas pock)) iid)
+                    par-gp  @(TlasEntry.pos &ent)
+                    par-rot @(TlasEntry.rot &ent)
+                    par-vs  @(TlasEntry.voxel-size &ent)
+                    plan5   [par-vs 0.0 0.0 0.0 (* 32.0 par-vs)]
+                    ok      (tmv-frac-plan-c
+                              @(BlasSlabBounds.min-x &sb) @(BlasSlabBounds.max-x &sb)
+                              @(BlasSlabBounds.min-y &sb) @(BlasSlabBounds.max-y &sb)
+                              @(BlasSlabBounds.min-z &sb) @(BlasSlabBounds.max-z &sb)
+                              @(PyramidBlas64.dim blas) par-vs 1
+                              (cblas-dbl-arr-ptr &plan5))]
+                (if (= ok 0)
+                  false
+                  (let [new-vs @(Array.unsafe-nth &plan5 0)
+                        bcx    @(Array.unsafe-nth &plan5 1)
+                        bcy    @(Array.unsafe-nth &plan5 2)
+                        bcz    @(Array.unsafe-nth &plan5 3)
+                        nhdiag @(Array.unsafe-nth &plan5 4)
+                        bc-loc (Vector3.init bcx bcy bcz)
+                        new-gp (Vector3.add &par-gp &(Quaternion.rotate &par-rot &bc-loc))
+                        ublas  (resample-pyramid-into-new!
+                                 (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+                                 (GeodeScene.ring-pool sc)
+                                 par-vs bcx bcy bcz new-vs false)]
+                    (if (< (count-solid-voxels-capped &ublas 4) 2)
+                      (do
+                        (PyramidBlas64.clear! &ublas (GeodeScene.ring-pool sc))
+                        false)
+                      (do
+                        (replace-dyn-body-blas-and-scale! sc pid iid bid ublas &new-gp new-vs nhdiag)
+                        true)))))))))))
+
+  ;; Dynamic `2x` Rim Box Expansion on RMB Clay Stamping!
+  ;; When stamping near the `[0..63]^3` box boundary (`< 2.0` or `> 62.0`) of a non-host `DynBody`,
+  ;; doubles the body's `voxel-size` (`new_vs = 2.0 * old_vs`) via `2x2x2 -> 1` SDF-preserving resampling
+  ;; so the existing sculpture maps cleanly into `[16..48]^3` with `16` voxels of fresh headroom on all 6 faces,
+  ;; and updates `io-stamp4 = [cx, cy, cz, rad]` in-place to the new voxel coordinates!
+  (defn maybe-expand-dyn-box-for-stamp! [sc pid iid bid io-stamp4]
+    (if (not (non-host-dyn-body? sc pid iid))
+      false
+      (let [cx    @(Array.unsafe-nth io-stamp4 0)
+            cy    @(Array.unsafe-nth io-stamp4 1)
+            cz    @(Array.unsafe-nth io-stamp4 2)
+            rad   @(Array.unsafe-nth io-stamp4 3)
+            ext-r (+ rad 1.90)]
+        (if (not (or (< (- cx ext-r) 2.0)
+                     (or (> (+ cx ext-r) 62.0)
+                         (or (< (- cy ext-r) 2.0)
+                             (or (> (+ cy ext-r) 62.0)
+                                 (or (< (- cz ext-r) 2.0)
+                                     (> (+ cz ext-r) 62.0)))))))
+          false
+          (let [pock   (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                ent    @(Array.unsafe-nth (TlasIndex.entries (TmblasPocket.tlas pock)) iid)
+                old-gp @(TlasEntry.pos &ent)
+                old-vs @(TlasEntry.voxel-size &ent)]
+            (if (> old-vs 500000.0)
+              false
+              (let [new-vs (* old-vs 2.0)
+                    di     (find-dyn-body-idx sc pid iid)
+                    old-hd (if (>= di 0)
+                             @(DynBody.half-diag (Array.unsafe-nth (GeodeScene.shards sc) di))
+                             (* 16.0 old-vs))
+                    new-hd (max (* 16.0 new-vs) (* 1.35 old-hd))
+                    eblas  (resample-pyramid-into-new!
+                             (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+                             (GeodeScene.ring-pool sc)
+                             old-vs 0.0 0.0 0.0 new-vs false)]
+                (if (< (count-solid-voxels-capped &eblas 2) 1)
+                  (do
+                    (PyramidBlas64.clear! &eblas (GeodeScene.ring-pool sc))
+                    false)
+                  (do
+                    (replace-dyn-body-blas-and-scale! sc pid iid bid eblas &old-gp new-vs new-hd)
+                    (Array.aset! io-stamp4 0 (+ 32.0 (* 0.5 (- cx 32.0))))
+                    (Array.aset! io-stamp4 1 (+ 32.0 (* 0.5 (- cy 32.0))))
+                    (Array.aset! io-stamp4 2 (+ 32.0 (* 0.5 (- cz 32.0))))
+                    (Array.aset! io-stamp4 3 (max 1.35 (* 0.55 rad)))
+                    true)))))))))
+
+  ;; Live Topological Voxel Fracture + Tight-Fit `2x..8x` SDF Upsampling Pass after carving `(pid, iid, bid)`:
+  ;;   - `0` islands: vaporizes non-host `DynBody` & recycles its `RingPool` bricks!
+  ;;   - `1` island : when `allow-single-refine?` is true and a non-host `DynBody` is whittled `< 46%` of its box,
+  ;;                  tight-fits & upsamples (`2x..8x` finer `voxel-size`) in-place!
+  ;;   - `>= 2`     : keeps largest `island 0` on `(pid, iid)` (preserving `StaticBody` / host status, while also
+  ;;                  tight-fitting `island 0` if non-host `DynBody` `< 46%`!) and spawns severed islands `1..k`
+  ;;                  as independent 6-DOF `DynBody`s with tight-fit `2x..8x` SDF upsampling (`< 78%` span),
+  ;;                  exact `(v + omega x r)` kinematics, conservation recoil, and live `MLAS` moments!
+  (defn handle-post-carve-fracture-ex! [sc pid iid bid min-solid-voxels allow-single-refine?]
+    (let [n-isl (BlasFracture.count-pyramid-islands (Array.unsafe-nth (GeodeScene.blas-list sc) bid) true)
+          d-idx (find-dyn-body-idx sc pid iid)]
+      (if (= n-isl 0)
+        ;; Completely carved away -> deactivate if dynamic non-host body!
+        (do
+          (PyramidBlas64.clear! (Array.unsafe-nth (GeodeScene.blas-list sc) bid) (GeodeScene.ring-pool sc))
+          (Array.aset! (GeodeScene.blas-dirty sc) bid true)
+          (GeodeScene.set-pool-dirty! sc true)
+          (when (and (>= d-idx 0) (non-host-dyn-body? sc pid iid))
+            (let [pock  (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                  ents  (TlasIndex.entries (TmblasPocket.tlas pock))
+                  dlist (GeodeScene.shards sc)
+                  kept  (the (Array DynBody) [])]
+              (do
+                (cleanup-despawned-instance-refs! sc pid iid)
+                (when (and (>= iid 0) (< iid (Array.length ents)))
+                  (TlasIndex.remove! (TmblasPocket.tlas pock) iid))
+                (prune-inactive-inst-sources! pock)
+                (for [k 0 (Array.length dlist)]
+                  (when (/= k d-idx)
+                    (Array.push-back! &kept @(Array.unsafe-nth dlist k))))
+                (GeodeScene.set-shards! sc kept)))))
+        (if (= n-isl 1)
+          (when allow-single-refine?
+            (ignore (try-tight-fit-upsample-dyn-body! sc pid iid bid)))
+          (let [pock     (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                ent-par  @(Array.unsafe-nth (TlasIndex.entries (TmblasPocket.tlas pock)) iid)
+                par-gpos @(TlasEntry.pos &ent-par)
+                par-rot  @(TlasEntry.rot &ent-par)
+                par-vs   @(TlasEntry.voxel-size &ent-par)
+                par-dyn? (>= d-idx 0)
+                old-com  (if par-dyn?
+                           @(BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) d-idx)))
+                           (Vector3.copy &par-gpos))
+                old-vel  (if par-dyn?
+                           @(BlasRigidBody.vel (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) d-idx)))
+                           (Vector3.init 0.0 0.0 0.0))
+                old-omg  (if par-dyn?
+                           @(BlasRigidBody.omega (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) d-idx)))
+                           (Vector3.init 0.0 0.0 0.0))
+                kids     (BlasFracture.split-pyramid-islands!
+                           (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+                           (GeodeScene.ring-pool sc)
+                           true 4)
+                nk       (Array.length &kids)]
+            (when (> nk 0)
+              (let [par-hot? @(Array.unsafe-nth (GeodeScene.blas-therm sc) bid)]
+                (do
+                  (refresh-sdf-narrowband-halo!
+                    (Array.unsafe-nth (GeodeScene.blas-list sc) bid) (GeodeScene.ring-pool sc))
+                  (Array.aset! (GeodeScene.blas-dirty sc) bid true)
+                  (GeodeScene.set-pool-dirty! sc true)
+                  ;; Refresh parent (`island 0`) inertia first; defer `island 0` tight-fit upsample until AFTER child joint transfer!
+                  (when par-dyn?
+                    (refresh-material-body-inertia!
+                      sc (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) d-idx)) bid))
+                  (let [cur-pi   (find-dyn-body-idx sc pid iid)
+                        new-pcom (if (>= cur-pi 0)
+                                   @(BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) cur-pi)))
+                                   (Vector3.copy &par-gpos))]
+                    (do
+                      (for [k 0 nk]
+                        (let [cblas @(Array.unsafe-nth &kids k)]
+                          (if (< (count-solid-voxels-capped &cblas min-solid-voxels) min-solid-voxels)
+                            ;; Microscopic spall dust crumb -> free its `RingPool` bricks cleanly without BLAS slot clutter!
+                            (PyramidBlas64.clear! &cblas (GeodeScene.ring-pool sc))
+                            (do
+                              (evict-oldest-projectile-if-full! sc)
+                              (if (>= (Array.length (GeodeScene.shards sc)) TMV_MAX_DYN_BODIES)
+                                (PyramidBlas64.clear! &cblas (GeodeScene.ring-pool sc))
+                                (do
+                                  (refresh-sdf-narrowband-halo! &cblas (GeodeScene.ring-pool sc))
+                                  (let [sb     (BlasFracture.slab-bounds &cblas true)
+                                        plan5  [par-vs 0.0 0.0 0.0 (* 6.0 par-vs)]
+                                        do-rf? (and (not @(BlasSlabBounds.empty &sb))
+                                                    (and (>= (count-solid-voxels-capped &cblas 6) 4)
+                                                         (/= (tmv-frac-plan-c
+                                                               @(BlasSlabBounds.min-x &sb) @(BlasSlabBounds.max-x &sb)
+                                                               @(BlasSlabBounds.min-y &sb) @(BlasSlabBounds.max-y &sb)
+                                                               @(BlasSlabBounds.min-z &sb) @(BlasSlabBounds.max-z &sb)
+                                                               @(PyramidBlas64.dim &cblas) par-vs 0
+                                                               (cblas-dbl-arr-ptr &plan5))
+                                                             0)))
+                                        hdbuf  [(* 6.0 par-vs)]
+                                        cvs    par-vs
+                                        cgpos  (Vector3.copy &par-gpos)
+                                        fblas  (if do-rf?
+                                                 (let [nvs @(Array.unsafe-nth &plan5 0)
+                                                       bcx @(Array.unsafe-nth &plan5 1)
+                                                       bcy @(Array.unsafe-nth &plan5 2)
+                                                       bcz @(Array.unsafe-nth &plan5 3)
+                                                       nhd @(Array.unsafe-nth &plan5 4)
+                                                       ubl (resample-pyramid-into-new!
+                                                             &cblas (GeodeScene.ring-pool sc)
+                                                             par-vs bcx bcy bcz nvs true)]
+                                                   (if (>= (count-solid-voxels-capped &ubl 3) 2)
+                                                     (let [bcl (Vector3.init bcx bcy bcz)]
+                                                       (do
+                                                         (PyramidBlas64.clear! &cblas (GeodeScene.ring-pool sc))
+                                                         (set! cvs nvs)
+                                                         (Array.aset! &hdbuf 0 nhd)
+                                                         (set! cgpos (Vector3.add &par-gpos &(Quaternion.rotate &par-rot &bcl)))
+                                                         ubl))
+                                                     (let [dgl (recenter-fragment-bricks! &cblas par-vs &hdbuf)]
+                                                       (do
+                                                         (PyramidBlas64.clear! &ubl (GeodeScene.ring-pool sc))
+                                                         (set! cgpos (Vector3.add &par-gpos &(Quaternion.rotate &par-rot &dgl)))
+                                                         @&cblas))))
+                                                 (let [dgl (recenter-fragment-bricks! &cblas par-vs &hdbuf)]
+                                                   (do
+                                                     (set! cgpos (Vector3.add &par-gpos &(Quaternion.rotate &par-rot &dgl)))
+                                                     @&cblas)))
+                                        cbid   (alloc-dynamic-blas-slot! sc fblas)]
+                                    (when (>= cbid 0)
+                                      (let [vmass (* 0.02 (* cvs (* cvs cvs)))
+                                            seq   @(GeodeScene.launch-seq sc)]
+                                        (do
+                                          (Array.aset! (GeodeScene.blas-therm sc) cbid par-hot?)
+                                          (GeodeScene.set-launch-seq! sc (+ seq 1))
+                                          (let [ciid  (TmblasWorld.add-pyramid-instance!
+                                                        (GeodeScene.world sc) pid &cgpos &par-rot cvs cbid
+                                                        (Array.unsafe-nth (GeodeScene.blas-list sc) cbid)
+                                                        vmass 0.0 (* 0.02 cvs) true TLAS_LAYER_MATTER (+ 800 seq))
+                                                zero3 (Vector3.init 0.0 0.0 0.0)
+                                                crb   (make-material-body sc ciid cbid &cgpos &par-rot &zero3 &old-omg cvs 0.74 0.42 false)
+                                                ccom  @(BlasRigidBody.com-pos &crb)
+                                                r-arm (Vector3.sub &ccom &old-com)
+                                                v-kin (if par-dyn?
+                                                        (Vector3.add &old-vel &(Vector3.cross &old-omg &r-arm))
+                                                        (Vector3.copy &zero3))
+                                                sep-v (Vector3.sub &ccom &new-pcom)
+                                                sep-m (Vector3.mag &sep-v)
+                                                sdir  (if (> sep-m 0.000001)
+                                                        (Vector3.mul &sep-v (/ 1.0 sep-m))
+                                                        (Vector3.init 0.0 1.0 0.0))
+                                                n-spd (if par-dyn? (* 3.2 cvs) (* 1.35 (max cvs (* 0.25 par-vs))))
+                                                nudge (Vector3.mul &sdir n-spd)
+                                                cvel  (Vector3.add &v-kin &nudge)]
+                                            (do
+                                              (BlasRigidBody.set-vel! &crb cvel)
+                                              ;; Conservation recoil on dynamic parent (`StaticBody` parent stays anchored!)
+                                              (when (>= (find-dyn-body-idx sc pid iid) 0)
+                                                (let [pi    (find-dyn-body-idx sc pid iid)
+                                                      pbody (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) pi))
+                                                      mrat  (/ @(BlasRigidBody.mass &crb) (max 0.000001 @(BlasRigidBody.mass pbody)))]
+                                                  (BlasRigidBody.set-vel! pbody
+                                                    (Vector3.sub (BlasRigidBody.vel pbody) &(Vector3.mul &nudge mrat)))))
+                                              (Array.push-back! (GeodeScene.shards sc)
+                                                (DynBody.init pid true true 0 @(Array.unsafe-nth &hdbuf 0) 0.0 300.0 crb))
+                                              (let [cur-pgp @(TlasEntry.pos (Array.unsafe-nth (TlasIndex.entries (TmblasPocket.tlas pock)) iid))]
+                                                (transfer-orphan-joints-to-child!
+                                                  sc pid iid &cur-pgp &par-rot ciid cbid &cgpos cvs))
+                                              (GeodeScene.set-pool-dirty! sc true)
+                                              (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS iid &par-gpos (* 40.0 par-vs))
+                                              (GeodeScene.set-fracture-count! sc (+ @(GeodeScene.fracture-count sc) 1))))))))))))))
+                      (when par-dyn?
+                        (ignore (try-tight-fit-upsample-dyn-body! sc pid iid bid)))))))))))))
+
+  (defn handle-post-carve-fracture-min! [sc pid iid bid min-solid-voxels]
+    (handle-post-carve-fracture-ex! sc pid iid bid min-solid-voxels false))
+
+  (defn handle-post-carve-fracture! [sc pid iid bid]
+    (handle-post-carve-fracture-ex! sc pid iid bid 1 true))
+)

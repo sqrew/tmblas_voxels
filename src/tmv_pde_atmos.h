@@ -96,7 +96,7 @@ static inline float tmv_patm_eval_mass_rho(
     size_t sb = (size_t)pid * 8u * 64u + (size_t)bit;
     float rho = src_f[sb + 0u * 64u];
     float co2 = src_f[sb + 1u * 64u];
-    float cst = src_f[sb + 2u * 64u];
+    float cst = fabsf(src_f[sb + 2u * 64u]);
     float cpl = src_f[sb + 3u * 64u];
     float cn2 = fmaxf(0.0f, rho - (co2 + cst + cpl));
     return tmv_patm_spec_mass(0) * cn2
@@ -240,7 +240,7 @@ static inline int tmv_patm_bfs_cavity_c(
  *   2. Integrates exact cut-face `P = rho * R_GAS * temp` 6-DOF wrenches onto `dyn_owner` bodies
  *   3. Measures `[max_pres_kpa, max_temp_k, max_speed_mps, has_gas, active_fire]` into `out_stats5`! */
 static inline void tmv_patm_post_step_c(
-    const uint32_t* dir, const uint32_t* headers, float* buf_f,
+    const uint32_t* dir, uint32_t* headers, float* buf_f,
     const int* active_bricks, int n_active,
     const uint8_t* dyn_owner, double cell_size, int vacuum_rim,
     float* dyn_force192, float* dyn_torque192, double* out_stats5
@@ -262,9 +262,10 @@ static inline void tmv_patm_post_step_c(
         uint32_t sl = dir[bi];
         if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
         uint32_t pid = sl & CPDE_PAYLOAD30;
-        const uint32_t* hdr8 = &headers[(size_t)pid * 8u];
+        uint32_t* hdr8 = &headers[(size_t)pid * 8u];
         int bz = bi >> 6, by = (bi >> 3) & 7, bx = bi & 7;
         size_t sbase = (size_t)pid * 8u * 64u;
+        int brick_live = 0;
 
         for (int lz = 0; lz < 4; lz++) {
             int vz = bz * 4 + lz;
@@ -278,23 +279,40 @@ static inline void tmv_patm_post_step_c(
                     size_t sb = sbase + (size_t)bit;
                     if (vacuum_rim) {
                         if (vx == 0 || vx == 31 || vy == 0 || vy == 31 || vz == 0 || vz == 31) {
-                            buf_f[sb + 0u * 64u] *= 0.45f;
-                            buf_f[sb + 1u * 64u] *= 0.45f;
-                            buf_f[sb + 2u * 64u] *= 0.45f;
-                            buf_f[sb + 3u * 64u] *= 0.45f;
+                            float rim_k = (vacuum_rim == 2) ? 0.34f : 0.45f;
+                            buf_f[sb + 0u * 64u] *= rim_k;
+                            buf_f[sb + 1u * 64u] *= rim_k;
+                            buf_f[sb + 2u * 64u] *= rim_k;
+                            buf_f[sb + 3u * 64u] *= rim_k;
                         } else {
                             float rx = ((float)vx + 0.5f) - 16.0f;
                             float ry = ((float)vy + 0.5f) - 16.0f;
                             float rz = ((float)vz + 0.5f) - 16.0f;
                             float r2c = rx * rx + ry * ry + rz * rz;
-                            if (r2c > 169.0f) {
+                            float r_thr  = (vacuum_rim == 2) ? 11.8f : 13.0f;
+                            float r2_thr = r_thr * r_thr;
+                            if (r2c > r2_thr) {
                                 float rdot = rx * buf_f[sb + 5u * 64u] + ry * buf_f[sb + 6u * 64u] + rz * buf_f[sb + 7u * 64u];
                                 if (rdot > 0.0f) {
-                                    float sp = fmaxf(0.56f, 1.0f - 0.15f * (sqrtf(r2c) - 13.0f));
+                                    float sp = fmaxf((vacuum_rim == 2) ? 0.42f : 0.56f, 1.0f - 0.16f * (sqrtf(r2c) - r_thr));
                                     buf_f[sb + 0u * 64u] *= sp;
                                     buf_f[sb + 1u * 64u] *= sp;
                                     buf_f[sb + 2u * 64u] *= sp;
                                     buf_f[sb + 3u * 64u] *= sp;
+                                }
+                            }
+                        }
+                        if (vacuum_rim == 2) {
+                            /* Unsealed free-space clouds (`TMV_ATMOS_ANCHOR_FREE`) expand & dissipate smoothly into open vacuum */
+                            float p_open = buf_f[sb + 0u * 64u] * TMV_PATM_R_GAS * fmaxf(2.7f, buf_f[sb + 4u * 64u]);
+                            if (p_open < 24000.0f) {
+                                float vd = (p_open < 4000.0f) ? 0.968f : 0.986f;
+                                buf_f[sb + 0u * 64u] *= vd;
+                                buf_f[sb + 1u * 64u] *= vd;
+                                buf_f[sb + 2u * 64u] *= vd;
+                                buf_f[sb + 3u * 64u] *= vd;
+                                if (buf_f[sb + 4u * 64u] > 295.0f) {
+                                    buf_f[sb + 4u * 64u] = 295.0f + (buf_f[sb + 4u * 64u] - 295.0f) * 0.992f;
                                 }
                             }
                         }
@@ -312,7 +330,7 @@ static inline void tmv_patm_post_step_c(
                         for (int c = 0; c < 8; c++) buf_f[sb + (size_t)c * 64u] = 0.0f;
                         continue;
                     }
-                    if (rho <= 2.2e-2f) {
+                    if (rho <= 8.0e-3f) {
                         for (int c = 0; c < 8; c++) buf_f[sb + (size_t)c * 64u] = 0.0f;
                         continue;
                     }
@@ -323,7 +341,7 @@ static inline void tmv_patm_post_step_c(
                     float p_kpa = 0.001f * p_pa;
                     float spd   = sqrtf(ux * ux + uy * uy + uz * uz);
 
-                    if (p_pa > 5.0f) has_gas = 1;
+                    if (p_pa > 5.0f) { has_gas = 1; brick_live = 1; }
                     if (p_kpa > max_pkpa) max_pkpa = p_kpa;
                     if (tk > max_tk)      max_tk   = tk;
                     if (spd > max_spd)    max_spd  = spd;
@@ -352,6 +370,11 @@ static inline void tmv_patm_post_step_c(
                     }
                 }
             }
+        }
+        /* Immediately clear awake mask on evacuated vacuum bricks so dead 0-density bricks don't drag into the next frame! */
+        if (!brick_live) {
+            hdr8[4] = 0u;
+            hdr8[5] = 0u;
         }
     }
 
@@ -567,18 +590,31 @@ static inline int tmv_patm_inject_moving_wall_c(
     int dyn_owner_id,
     double vx_lin, double vy_lin, double vz_lin,
     double ox_ang, double oy_ang, double oz_ang,
-    double cx_com, double cy_com, double cz_com, double dt
+    double cx_com, double cy_com, double cz_com, double half_diag, double dt
 ) {
     if (dt <= 1.0e-6) return 0;
     float cs = (cell_size > 1.0e-30) ? (float)cell_size : 1.0f;
+    float inv_cs = 1.0f / cs;
+    float r_box  = ((half_diag > 0.0) ? (float)half_diag : (16.0f * cs)) * inv_cs + 2.0f;
+    float gcx    = (float)cx_com * inv_cs + 16.0f;
+    float gcy    = (float)cy_com * inv_cs + 16.0f;
+    float gcz    = (float)cz_com * inv_cs + 16.0f;
+    int x0 = (int)floorf(gcx - r_box), x1 = (int)ceilf(gcx + r_box);
+    int y0 = (int)floorf(gcy - r_box), y1 = (int)ceilf(gcy + r_box);
+    int z0 = (int)floorf(gcz - r_box), z1 = (int)ceilf(gcz + r_box);
+    if (x1 < 1 || x0 > 30 || y1 < 1 || y0 > 30 || z1 < 1 || z0 > 30) return 0;
+    if (x0 < 1) x0 = 1; if (x1 > 30) x1 = 30;
+    if (y0 < 1) y0 = 1; if (y1 > 30) y1 = 30;
+    if (z0 < 1) z0 = 1; if (z1 > 30) z1 = 30;
+
     static const int dx6[6] = {1, -1, 0, 0, 0, 0};
     static const int dy6[6] = {0, 0, 1, -1, 0, 0};
     static const int dz6[6] = {0, 0, 0, 0, 1, -1};
     int woke = 0;
 
-    for (int z = 1; z < 31; z++) {
-        for (int y = 1; y < 31; y++) {
-            for (int x = 1; x < 31; x++) {
+    for (int z = z0; z <= z1; z++) {
+        for (int y = y0; y <= y1; y++) {
+            for (int x = x0; x <= x1; x++) {
                 int id = tmv_patm_idx(x, y, z);
                 if (solid_kind[id] != 0u) continue;
                 int bi = ((z >> 2) * 8 + (y >> 2)) * 8 + (x >> 2);
@@ -679,7 +715,7 @@ static inline int tmv_patm_impart_swept_wake_c(
     /* Pass 1: Read-only scan measuring core gas/soot to evacuate & open bow/shear collar capacity (100% mole conservation!) */
     float rem_rho = 0.0f, rem_o2 = 0.0f, rem_st = 0.0f, rem_pl = 0.0f, rem_enth = 0.0f;
     float sum_w_col = 0.0f;
-    float max_core_pkpa = 0.0f, max_core_tk = 0.0f, max_core_soot = 0.0f;
+    float max_core_pkpa = 0.0f, max_core_tk = 0.0f, max_core_soot = 0.0f, max_core_vapor = 0.0f;
     int   touched_gas = 0;
 
     for (int z = z0; z <= z1; z++) {
@@ -709,8 +745,9 @@ static inline int tmv_patm_impart_swept_wake_c(
                 float dcx = (px - qx) * inv_cs;
                 float dcy = (py - qy) * inv_cs;
                 float dcz = (pz - qz) * inv_cs;
-                float d_c = sqrtf(dcx * dcx + dcy * dcy + dcz * dcz);
-                if (d_c >= r_outer) continue;
+                float dc2 = dcx * dcx + dcy * dcy + dcz * dcz;
+                if (dc2 >= r_outer * r_outer) continue;
+                float d_c = sqrtf(dc2);
 
                 size_t sb = (size_t)pid * 8u * 64u + (size_t)bit;
                 float rho = buf_f[sb + 0u * 64u];
@@ -722,7 +759,8 @@ static inline int tmv_patm_impart_swept_wake_c(
                     float cst  = buf_f[sb + 2u * 64u];
                     if (pkpa > max_core_pkpa) max_core_pkpa = pkpa;
                     if (rho > 0.015f && tk > max_core_tk) max_core_tk = tk;
-                    if (cst > max_core_soot) max_core_soot = cst;
+                    if (cst < 0.0f && (-cst) > max_core_soot) max_core_soot = -cst;
+                    if (cst > 0.0f && cst > max_core_vapor)   max_core_vapor = cst;
                 }
 
                 if (d_c < r_core) {
@@ -753,7 +791,10 @@ static inline int tmv_patm_impart_swept_wake_c(
     if (out_cloud3) {
         out_cloud3[0] = (double)max_core_pkpa;
         out_cloud3[1] = (double)max_core_tk;
-        out_cloud3[2] = (double)max_core_soot;
+        /* Positive `out_cloud3[2]` = pyrogenic carbon soot magnitude; Negative `out_cloud3[2]` = clean water steam/mist! */
+        out_cloud3[2] = (max_core_soot >= max_core_vapor)
+                      ? (double)max_core_soot
+                      : -(double)max_core_vapor;
     }
     if (touched_gas == 0) return 0;
 
@@ -790,8 +831,10 @@ static inline int tmv_patm_impart_swept_wake_c(
                 float dcx = (px - qx) * inv_cs;
                 float dcy = (py - qy) * inv_cs;
                 float dcz = (pz - qz) * inv_cs;
-                float d_c = sqrtf(dcx * dcx + dcy * dcy + dcz * dcz);
-                if (d_c >= r_outer + 0.65f) continue;
+                float r_p2 = r_outer + 0.65f;
+                float dc2 = dcx * dcx + dcy * dcy + dcz * dcz;
+                if (dc2 >= r_p2 * r_p2) continue;
+                float d_c = sqrtf(dc2);
 
                 size_t sb = (size_t)pid * 8u * 64u + (size_t)bit;
                 float s_par = ((px - (float)c1x) * vhx + (py - (float)c1y) * vhy + (pz - (float)c1z) * vhz) * inv_cs;
@@ -817,8 +860,8 @@ static inline int tmv_patm_impart_swept_wake_c(
                         float bias   = 1.0f + 0.85f * fmaxf(-0.45f, fminf(1.25f, s_par / r_core));
                         float frac   = (w_rad * bias) / sum_w_col;
                         float add_r  = rem_rho * frac;
-                        float bow_dt = (s_par >= 0.08f * r_core)
-                                     ? fminf(580.0f, 0.52f * v_grid_mag * v_grid_mag) * (1.0f - u_sh)
+                        float bow_dt = (s_par >= 0.15f * r_core)
+                                     ? fminf(210.0f, 0.22f * v_grid_mag * v_grid_mag) * (1.0f - u_sh)
                                      : 0.0f;
                         float t_src  = fminf(4900.0f, base_t_src + bow_dt);
                         float r_old  = buf_f[sb + 0u * 64u];
@@ -826,13 +869,13 @@ static inline int tmv_patm_impart_swept_wake_c(
                         float r_new  = fminf(4800.0f, r_old + add_r);
                         float t_mix  = (r_new > 1.0e-5f) ? ((r_old * t_old + add_r * t_src) / r_new) : t_src;
                         if (s_par < 0.08f * r_core && t_mix > 510.0f && v_grid_mag > 2.2f) {
-                            /* Prandtl-Meyer / base-wake adiabatic expansion quenches trailing shear sleeve toward ~480 K dark charcoal soot! */
-                            float exp_k = 0.36f + 0.64f * u_sh;
-                            t_mix = 480.0f + (t_mix - 480.0f) * exp_k;
+                            /* Prandtl-Meyer / base-wake adiabatic expansion cools hot trailing shear sleeve smoothly */
+                            float exp_k = 0.42f + 0.58f * u_sh;
+                            t_mix = 460.0f + (t_mix - 460.0f) * exp_k;
                         }
                         buf_f[sb + 0u * 64u] = r_new;
                         buf_f[sb + 1u * 64u] = fminf(r_new, buf_f[sb + 1u * 64u] + rem_o2 * frac);
-                        buf_f[sb + 2u * 64u] = fminf(r_new, buf_f[sb + 2u * 64u] + rem_st * frac);
+                        buf_f[sb + 2u * 64u] = fmaxf(-r_new, fminf(r_new, buf_f[sb + 2u * 64u] + rem_st * frac));
                         buf_f[sb + 3u * 64u] = fminf(r_new, buf_f[sb + 3u * 64u] + rem_pl * frac);
                         buf_f[sb + 4u * 64u] = t_mix;
                     }
@@ -878,17 +921,20 @@ static inline int tmv_patm_impart_swept_wake_c(
                     float etz   = vhx * epy - vhy * epx;
 
                     float env_u = 1.0f - fminf(1.0f, fmaxf(0.0f, (d_c - 0.62f * r_core) / fmaxf(0.5f, r_outer + 0.65f - 0.62f * r_core)));
-                    float r_sgn = (s_par >= 0.0f) ? 0.96f : 0.56f;
-                    float karm  = 0.64f * sinf(karm_seed + s_par * 0.95f);
+                    /* Bow & waist (`s_par >= -0.58 * r_core`) displace gas outward around body; leeward tail (`s_par < -0.58 * r_core`)
+                     * pulls slipstream suction INWARD (`-0.46`) with strong `0.96 * v_lin` forward entrainment! */
+                    float r_sgn = (s_par >= 0.0f) ? 0.96f : ((s_par >= -0.58f * r_core) ? 0.78f : -0.46f);
+                    float fwd_k = (s_par < -0.58f * r_core) ? 0.96f : 0.84f;
+                    float karm  = 0.62f * sinf(karm_seed + s_par * 0.95f);
 
                     float rx_m  = px - (float)c1x, ry_m = py - (float)c1y, rz_m = pz - (float)c1z;
                     float wx_r  = (float)oy_ang * rz_m - (float)oz_ang * ry_m;
                     float wy_r  = (float)oz_ang * rx_m - (float)ox_ang * rz_m;
                     float wz_r  = (float)ox_ang * ry_m - (float)oy_ang * rx_m;
 
-                    float tx = (0.82f * (float)vx_lin + v_spd * (r_sgn * epx + karm * etx) + wx_r) * inv_vsc;
-                    float ty = (0.82f * (float)vy_lin + v_spd * (r_sgn * epy + karm * ety) + wy_r) * inv_vsc;
-                    float tz = (0.82f * (float)vz_lin + v_spd * (r_sgn * epz + karm * etz) + wz_r) * inv_vsc;
+                    float tx = (fwd_k * (float)vx_lin + v_spd * (r_sgn * epx + karm * etx) + wx_r) * inv_vsc;
+                    float ty = (fwd_k * (float)vy_lin + v_spd * (r_sgn * epy + karm * ety) + wy_r) * inv_vsc;
+                    float tz = (fwd_k * (float)vz_lin + v_spd * (r_sgn * epz + karm * etz) + wz_r) * inv_vsc;
                     float tmag = sqrtf(tx * tx + ty * ty + tz * tz);
                     if (tmag > 335.0f) {
                         float sc_u = 335.0f / tmag;
@@ -905,11 +951,221 @@ static inline int tmv_patm_impart_swept_wake_c(
     return touched_gas;
 }
 
+/* Fast `O(bricks)` sparse gas presence probe for `[rx +/- hd, ry +/- hd, rz +/- hd]` (`P > 0.005 kPa`),
+ * rejecting out-of-bounds `[0..31]^3` boxes in `O(1)` before touching `dir` or `src_f`! */
+static inline int tmv_patm_box_has_gas_c(
+    const uint32_t* dir, const uint32_t* headers, const float* src_f,
+    double cs, double rx, double ry, double rz, double hd
+) {
+    if (!dir || !headers || !src_f) return 0;
+    const double invc = 1.0 / (cs > 1.0e-295 ? cs : 1.0e-295);
+    int x0 = (int)floor((rx - hd) * invc + 15.0);
+    int x1 = (int)ceil ((rx + hd) * invc + 17.0);
+    if (x1 < 0 || x0 > 31) return 0;
+    int y0 = (int)floor((ry - hd) * invc + 15.0);
+    int y1 = (int)ceil ((ry + hd) * invc + 17.0);
+    if (y1 < 0 || y0 > 31) return 0;
+    int z0 = (int)floor((rz - hd) * invc + 15.0);
+    int z1 = (int)ceil ((rz + hd) * invc + 17.0);
+    if (z1 < 0 || z0 > 31) return 0;
+    if (x0 < 0) x0 = 0; if (x1 > 31) x1 = 31;
+    if (y0 < 0) y0 = 0; if (y1 > 31) y1 = 31;
+    if (z0 < 0) z0 = 0; if (z1 > 31) z1 = 31;
+
+    const int bx0 = x0 >> 2, bx1 = x1 >> 2;
+    const int by0 = y0 >> 2, by1 = y1 >> 2;
+    const int bz0 = z0 >> 2, bz1 = z1 >> 2;
+    for (int bz = bz0; bz <= bz1; bz++) {
+        for (int by = by0; by <= by1; by++) {
+            for (int bx = bx0; bx <= bx1; bx++) {
+                int bi = (bz * 8 + by) * 8 + bx;
+                uint32_t sl = dir[bi];
+                if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
+                uint32_t pid = sl & CPDE_PAYLOAD30;
+                const uint32_t* h8 = &headers[(size_t)pid * 8u];
+                if ((h8[0] | h8[1]) == 0u) continue;
+                int lx0 = (bx == bx0) ? (x0 & 3) : 0, lx1 = (bx == bx1) ? (x1 & 3) : 3;
+                int ly0 = (by == by0) ? (y0 & 3) : 0, ly1 = (by == by1) ? (y1 & 3) : 3;
+                int lz0 = (bz == bz0) ? (z0 & 3) : 0, lz1 = (bz == bz1) ? (z1 & 3) : 3;
+                size_t sb = (size_t)pid * 8u * 64u;
+                for (int lz = lz0; lz <= lz1; lz++) {
+                    for (int ly = ly0; ly <= ly1; ly++) {
+                        for (int lx = lx0; lx <= lx1; lx++) {
+                            int bit = cpde_local_bit(lx, ly, lz);
+                            if (cpde_hdr_bit(h8, 2, bit)) continue;
+                            float rho = src_f[sb + 0u * 64u + (size_t)bit];
+                            if (rho <= 1.0e-5f) continue;
+                            float tk = fmaxf(2.7f, src_f[sb + 4u * 64u + (size_t)bit]);
+                            if (0.001f * rho * TMV_PATM_R_GAS * tk > 0.005f) return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* Continuous 3D capsule-swept flame-core + dark-charcoal-soot exit blowout streamer `[g0 -> g1]` in `-O3` C!
+ * Caller wakes `[x0..x1] x [y0..y1] x [z0..z1]` beforehand; writes `[max_pkpa, max_temp_k]` into `out_pk2`. */
+static inline int tmv_patm_shed_streamer_c(
+    const uint32_t* dir, uint32_t* headers, float* buf_f, const uint8_t* prev_solid,
+    double cs, int x0, int x1, int y0, int y1, int z0, int z1,
+    double g0x, double g0y, double g0z, double g1x, double g1y, double g1z,
+    double r_safe_d, double add_kpa_d, double t_safe_d,
+    double vrx, double vry, double vrz, double spin_seed_d,
+    double* out_pk2
+) {
+    if (out_pk2) { out_pk2[0] = 0.0; out_pk2[1] = 0.0; }
+    if (!dir || !headers || !buf_f || !prev_solid) return 0;
+    const float inv_vsc   = (float)(1.0 / (0.06 * (cs > 1.0e-295 ? cs : 1.0e-295)));
+    const float r_safe    = (float)r_safe_d;
+    const float add_pa    = (float)(fmin(155.0, add_kpa_d) * 1000.0);
+    /* Negative `t_safe_d` signals a clean white water-steam / Venturi mist wake; positive `t_safe_d` signals carbon soot! */
+    const bool  clean_vap = (t_safe_d < 0.0);
+    const float t_safe    = clean_vap ? fmaxf(285.0f, (float)(-t_safe_d)) : fmaxf(320.0f, (float)t_safe_d);
+    const float sx        = (float)(g1x - g0x), sy = (float)(g1y - g0y), sz = (float)(g1z - g0z);
+    const float seg2      = sx * sx + sy * sy + sz * sz;
+    const float v_spd     = sqrtf((float)(vrx * vrx + vry * vry + vrz * vrz));
+    const float vhx       = (v_spd > 1.0e-5f) ? ((float)vrx / v_spd) : 0.0f;
+    const float vhy       = (v_spd > 1.0e-5f) ? ((float)vry / v_spd) : 1.0f;
+    const float vhz       = (v_spd > 1.0e-5f) ? ((float)vrz / v_spd) : 0.0f;
+    const float spin_seed = (float)spin_seed_d;
+
+    int   touched  = 0;
+    float max_pkpa = 0.0f;
+    float max_tk   = 0.0f;
+
+    for (int vz = z0; vz <= z1; vz++) {
+        const float fz = (float)vz + 0.5f;
+        const float cos_fz = cosf(fz * 1.95f - spin_seed);
+        for (int vy = y0; vy <= y1; vy++) {
+            const float fy = (float)vy + 0.5f;
+            const float cos_fy = cosf(fy * 1.55f);
+            for (int vx = x0; vx <= x1; vx++) {
+                const int id = tmv_patm_idx(vx, vy, vz);
+                if (prev_solid[id] != 0u) continue;
+                const float fx = (float)vx + 0.5f;
+                float tau = 1.0f;
+                if (seg2 > 1.0e-6f) {
+                    tau = ((fx - (float)g0x) * sx + (fy - (float)g0y) * sy + (fz - (float)g0z) * sz) / seg2;
+                    if (tau < 0.0f) tau = 0.0f; else if (tau > 1.0f) tau = 1.0f;
+                }
+                const float dx   = fx - ((float)g0x + tau * sx);
+                const float dy   = fy - ((float)g0y + tau * sy);
+                const float dz   = fz - ((float)g0z + tau * sz);
+                const float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+                const float lobe = 1.0f + 0.24f * sinf(fx * 1.75f + spin_seed) * cos_fy + 0.18f * cos_fz;
+                const float r_lb = r_safe * lobe;
+                if (dist > r_lb) continue;
+
+                const int bi = ((vz >> 2) * 8 + (vy >> 2)) * 8 + (vx >> 2);
+                const uint32_t sl = dir[bi];
+                if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
+                const uint32_t pid = sl & CPDE_PAYLOAD30;
+                uint32_t* h8 = &headers[(size_t)pid * 8u];
+                const int bit = cpde_local_bit(vx & 3, vy & 3, vz & 3);
+                if (cpde_hdr_bit(h8, 2, bit)) continue;
+
+                float u = dist / fmaxf(0.30f, r_lb);
+                if (u < 0.0f) u = 0.0f; else if (u > 1.0f) u = 1.0f;
+                const float fall = 1.0f - 0.68f * u * u;
+                float t_loc = t_safe;
+                if (t_safe > 475.0f) {
+                    float core_w = 1.0f - 1.55f * fmaxf(0.0f, u - 0.36f);
+                    if (core_w < 0.0f) core_w = 0.0f; else if (core_w > 1.0f) core_w = 1.0f;
+                    t_loc = 465.0f + (t_safe - 465.0f) * core_w;
+                }
+                const float denom = TMV_PATM_R_GAS * fmaxf(285.0f, t_loc);
+                const float m_rho = 165000.0f / denom;
+
+                const size_t sb = (size_t)pid * 8u * 64u + (size_t)bit;
+                const float rold = buf_f[sb + 0u * 64u];
+                if (rold >= m_rho) continue;
+                const float dn     = (add_pa * fall) / denom;
+                const float rnew   = fminf(m_rho, rold + dn);
+                const float dn_eff = fmaxf(0.0f, rnew - rold);
+                if (dn_eff <= 0.0001f) continue;
+
+                const float told = buf_f[sb + 4u * 64u];
+                const float tmix = fminf(2650.0f, (rold > 0.001f) ? ((rold * fmaxf(280.0f, told) + dn_eff * t_loc) / rnew) : t_loc);
+
+                float swx = 0.0f, swy = 0.0f, swz = 0.0f;
+                float rdx = 0.0f, rdy = 0.0f, rdz = 0.0f;
+                if (dist > 0.15f) {
+                    const float inv_d = 1.0f / dist;
+                    const float ndx = dx * inv_d, ndy = dy * inv_d, ndz = dz * inv_d;
+                    const float s_sc = 0.36f * v_spd;
+                    swx = (vhy * ndz - vhz * ndy) * s_sc;
+                    swy = (vhz * ndx - vhx * ndz) * s_sc;
+                    swz = (vhx * ndy - vhy * ndx) * s_sc;
+                    const float r_sc = 0.28f * v_spd;
+                    rdx = ndx * r_sc; rdy = ndy * r_sc; rdz = ndz * r_sc;
+                }
+                const float utx = (0.68f * (float)vrx + swx + rdx) * inv_vsc;
+                const float uty = (0.68f * (float)vry + swy + rdy) * inv_vsc;
+                const float utz = (0.68f * (float)vrz + swz + rdz) * inv_vsc;
+
+                float nvx = 0.38f * buf_f[sb + 5u * 64u] + 0.62f * utx;
+                float nvy = 0.38f * buf_f[sb + 6u * 64u] + 0.62f * uty;
+                float nvz = 0.38f * buf_f[sb + 7u * 64u] + 0.62f * utz;
+                if (nvx < -335.0f) nvx = -335.0f; else if (nvx > 335.0f) nvx = 335.0f;
+                if (nvy < -335.0f) nvy = -335.0f; else if (nvy > 335.0f) nvy = 335.0f;
+                if (nvz < -335.0f) nvz = -335.0f; else if (nvz > 335.0f) nvz = 335.0f;
+
+                buf_f[sb + 0u * 64u] = rnew;
+                buf_f[sb + 1u * 64u] = fminf(rnew, buf_f[sb + 1u * 64u] + 0.16f * dn_eff);
+                if (clean_vap) {
+                    buf_f[sb + 2u * 64u] = fminf(rnew, buf_f[sb + 2u * 64u] + 1.15f * dn_eff);
+                } else {
+                    buf_f[sb + 2u * 64u] = fmaxf(-rnew, buf_f[sb + 2u * 64u] - 1.35f * dn_eff);
+                }
+                if (!clean_vap && t_loc > 880.0f) {
+                    buf_f[sb + 3u * 64u] = fminf(rnew, buf_f[sb + 3u * 64u] + 0.14f * dn_eff);
+                }
+                buf_f[sb + 4u * 64u] = tmix;
+                buf_f[sb + 5u * 64u] = nvx;
+                buf_f[sb + 6u * 64u] = nvy;
+                buf_f[sb + 7u * 64u] = nvz;
+
+                const uint32_t msk = 1u << (uint32_t)(bit & 31);
+                const int woff = bit >> 5;
+                h8[0 + woff] |= msk;
+                h8[4 + woff] |= msk;
+
+                const float pkpa = 0.001f * rnew * TMV_PATM_R_GAS * tmix;
+                if (pkpa > max_pkpa) max_pkpa = pkpa;
+                if (tmix > max_tk)   max_tk   = tmix;
+                touched++;
+            }
+        }
+    }
+    if (out_pk2) { out_pk2[0] = (double)max_pkpa; out_pk2[1] = (double)max_tk; }
+    return touched;
+}
+
 /* Pack `PdeGrid` sparse `AwakeBrick64` bricks + 3D Dielectric Lightning / Corona `arc_glow`
  * into `65,536 x uint32_t` (`256 KB` `array<vec2<u32>, 32768>`) for WebGPU `@binding(8)` (`0` extra bindings!):
  *   - `word0 = pack2x16float(P_kpa, T_kelvin)` where `P_kpa = 0.001 * rho * R_GAS * temp`
- *   - `word1 = pack2x16float(plasma_or_neg_o2frac, vent_mist_or_neg_arc_glow)`
- *     (`av.w >= 0` => Venturi condensation / boiled steam mist; `av.w < 0` => `-arc_intensity` 3D Tesla arc!) */
+ *   - `word1 = b_soot | (b_vapor << 8) | (b_arc << 16) | (b_spec << 24)` (`4 x 8-bit` orthogonal channels:
+ *     carbon soot, clean water steam / Venturi mist, 3D Tesla arc glow, and SS13 Plasma / O2 fraction — zero aliasing!)
+ *   - Pass 2 extrapolates open gas 1 cell into adjacent solid cut-cells so smooth primary `hit.t_cam` SDF depth
+ *     clips clouds with zero coarse `2.5 m` cubic stair-stepping! */
+static inline uint32_t tmv_patm_pack_word1_u8x4(
+    float soot_v, float vap_v, float arc_v, float c_pl, float o2_frac, bool has_rho
+) {
+    uint32_t bs = (uint32_t)fminf(255.0f, fmaxf(0.0f, roundf(soot_v * 100.0f)));
+    uint32_t bv = (uint32_t)fminf(255.0f, fmaxf(0.0f, roundf(vap_v  * 100.0f)));
+    uint32_t ba = (uint32_t)fminf(255.0f, fmaxf(0.0f, roundf(arc_v  * 85.0f)));
+    uint32_t bp = 0u;
+    if (c_pl > 0.03f) {
+        bp = 128u + (uint32_t)fminf(127.0f, fmaxf(1.0f, roundf(fminf(1.0f, c_pl * 0.25f) * 127.0f)));
+    } else if (has_rho) {
+        bp = (uint32_t)fminf(100.0f, fmaxf(0.0f, roundf(o2_frac * 100.0f)));
+    }
+    return bs | (bv << 8u) | (ba << 16u) | (bp << 24u);
+}
+
 static inline void tmv_patm_pack_gpu_vol_c(
     const uint32_t* dir, const uint32_t* headers, const float* src_f,
     const float* arc_glow32768, double peak_arc,
@@ -941,38 +1197,35 @@ static inline void tmv_patm_pack_gpu_vol_c(
                     float arc_v = has_arc ? arc_glow32768[id] : 0.0f;
                     if ((rho <= 1.0e-5f || p_pa <= 5.0f) && arc_v <= 0.012f) continue;
 
-                    float p_kpa = (rho > 1.0e-5f && p_pa > 5.0f) ? (0.001f * p_pa) : 0.0f;
-                    float c_o2  = src_f[sb + 1u * 64u];
-                    float c_st  = src_f[sb + 2u * 64u];
-                    float c_pl  = src_f[sb + 3u * 64u];
-                    float ch_spec = (c_pl > 0.03f) ? c_pl : ((rho > 1.0e-5f) ? -(c_o2 / (rho + 1.0e-9f)) : 0.0f);
+                    bool  has_rho = (rho > 1.0e-5f && p_pa > 5.0f);
+                    float p_kpa   = has_rho ? (0.001f * p_pa) : 0.0f;
+                    if (arc_v > 0.012f && t_kel < 295.0f) t_kel = 295.0f;
 
-                    float w_val = 0.0f;
-                    if (arc_v > 0.012f) {
-                        w_val = -fminf(3.0f, arc_v);
-                        if (t_kel < 295.0f) t_kel = 295.0f;
-                    } else {
+                    float c_o2 = src_f[sb + 1u * 64u];
+                    float c_st = src_f[sb + 2u * 64u];
+                    float c_pl = src_f[sb + 3u * 64u];
+                    float o2_f = has_rho ? fminf(1.0f, fmaxf(0.0f, c_o2 / (rho + 1.0e-9f))) : 0.0f;
+
+                    float soot_c = (c_st < -0.004f) ? (-c_st) : 0.0f;
+                    float vap_c  = (c_st >  0.004f) ?   c_st  : 0.0f;
+                    float soot_v = (soot_c > 0.0f) ? (0.042f * soot_c + 0.34f * sqrtf(soot_c)) : 0.0f;
+                    float vap_v  = (vap_c  > 0.0f) ? (0.032f * vap_c  + 0.28f * sqrtf(vap_c))  : 0.0f;
+
+                    if (has_rho && soot_c <= 0.01f * rho && t_kel < 318.0f) {
                         float ux  = src_f[sb + 5u * 64u];
                         float uy  = src_f[sb + 6u * 64u];
                         float uz  = src_f[sb + 7u * 64u];
                         float spd = sqrtf(ux * ux + uy * uy + uz * uz);
-                        float vent_mist = 0.028f * c_st;
-                        if (t_kel > 315.0f && c_st > 0.025f) {
-                            /* Pyrogenic explosion soot / smoke & hot steam cloud stays dense across 25x volume expansion! */
-                            float th_w = fminf(1.0f, 0.32f + (t_kel - 315.0f) * 0.011f);
-                            vent_mist += 0.27f * sqrtf(c_st) * th_w;
-                        }
-                        if (spd > 36.0f && p_kpa > 1.0f && t_kel < 345.0f && c_st < 0.08f * rho) {
+                        if (spd > 38.0f && p_kpa > 1.0f) {
                             float p2     = p_kpa * p_kpa;
                             float p_nucl = p2 / (900.0f + p2);
-                            float v_fac  = (spd - 36.0f) / (140.0f + 0.65f * (spd - 36.0f));
-                            vent_mist += 1.35f * v_fac * p_nucl;
+                            float v_fac  = (spd - 38.0f) / (140.0f + 0.65f * (spd - 38.0f));
+                            vap_v += 1.35f * v_fac * p_nucl;
                         }
-                        w_val = vent_mist;
                     }
 
                     out_words65536[2 * id + 0] = cpde_pack2x16(p_kpa, t_kel);
-                    out_words65536[2 * id + 1] = cpde_pack2x16(ch_spec, w_val);
+                    out_words65536[2 * id + 1] = tmv_patm_pack_word1_u8x4(soot_v, vap_v, arc_v, c_pl, o2_f, has_rho);
                 }
             }
         }
@@ -984,7 +1237,71 @@ static inline void tmv_patm_pack_gpu_vol_c(
             float arc_v = arc_glow32768[id];
             if (arc_v > 0.012f && out_words65536[2 * id + 0] == 0u && out_words65536[2 * id + 1] == 0u) {
                 out_words65536[2 * id + 0] = cpde_pack2x16(0.0f, 3200.0f);
-                out_words65536[2 * id + 1] = cpde_pack2x16(0.0f, -fminf(3.0f, arc_v));
+                out_words65536[2 * id + 1] = tmv_patm_pack_word1_u8x4(0.0f, 0.0f, arc_v, 0.0f, 0.0f, false);
+            }
+        }
+    }
+
+    /* Pass 2: Extrapolate open gas 1 cell into adjacent solid cut-cells (`cpde_is_voxel_solid_global == true`)
+     * so WGSL trilinear sampling never fades to `(0,0)` across coarse `2.5 m` solid stair-steps in front of smooth SDF rock! */
+    static const int dx6[6] = {-1, 1, 0, 0, 0, 0};
+    static const int dy6[6] = {0, 0, -1, 1, 0, 0};
+    static const int dz6[6] = {0, 0, 0, 0, -1, 1};
+    for (int bi = 0; bi < 512; bi++) {
+        uint32_t sl = dir[bi];
+        if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
+        uint32_t pid = sl & CPDE_PAYLOAD30;
+        const uint32_t* hdr8 = &headers[(size_t)pid * 8u];
+        int bz = bi >> 6, by = (bi >> 3) & 7, bx = bi & 7;
+        for (int lz = 0; lz < 4; lz++) {
+            int vz = bz * 4 + lz;
+            for (int ly = 0; ly < 4; ly++) {
+                int vy = by * 4 + ly;
+                for (int lx = 0; lx < 4; lx++) {
+                    int bit = cpde_local_bit(lx, ly, lz);
+                    if (cpde_hdr_bit(hdr8, 2, bit)) continue;
+                    int vx = bx * 4 + lx;
+                    int id = tmv_patm_idx(vx, vy, vz);
+                    if ((out_words65536[2 * id + 0] | out_words65536[2 * id + 1]) == 0u) continue;
+                    for (int k = 0; k < 6; k++) {
+                        int nx = vx + dx6[k], ny = vy + dy6[k], nz = vz + dz6[k];
+                        if (nx < 0 || nx > 31 || ny < 0 || ny > 31 || nz < 0 || nz > 31) continue;
+                        int nid = tmv_patm_idx(nx, ny, nz);
+                        if ((out_words65536[2 * nid + 0] | out_words65536[2 * nid + 1]) != 0u) continue;
+                        if (!cpde_is_voxel_solid_global(dir, headers, 8, 2, nx, ny, nz)) continue;
+
+                        float sum_p = 0.0f, sum_t = 0.0f;
+                        uint32_t sum_bs = 0u, sum_bv = 0u, sum_ba = 0u, max_bp = 0u;
+                        int cnt = 0;
+                        for (int d2 = 0; d2 < 6; d2++) {
+                            int mx = nx + dx6[d2], my = ny + dy6[d2], mz = nz + dz6[d2];
+                            if (mx < 0 || mx > 31 || my < 0 || my > 31 || mz < 0 || mz > 31) continue;
+                            if (cpde_is_voxel_solid_global(dir, headers, 8, 2, mx, my, mz)) continue;
+                            int mid = tmv_patm_idx(mx, my, mz);
+                            uint32_t mw0 = out_words65536[2 * mid + 0];
+                            uint32_t mw1 = out_words65536[2 * mid + 1];
+                            if ((mw0 | mw1) == 0u) continue;
+                            float mp = 0.001f * tmv_patm_eval_pres_pa(dir, headers, src_f, mx, my, mz);
+                            float mt = tmv_patm_read_ch(dir, headers, src_f, 4, mx, my, mz);
+                            sum_p  += mp;
+                            sum_t  += (mt > 10.0f) ? mt : 295.0f;
+                            sum_bs += (mw1 & 0xFFu);
+                            sum_bv += ((mw1 >> 8u) & 0xFFu);
+                            sum_ba += ((mw1 >> 16u) & 0xFFu);
+                            uint32_t mbp = (mw1 >> 24u) & 0xFFu;
+                            if (mbp > max_bp) max_bp = mbp;
+                            cnt++;
+                        }
+                        if (cnt > 0) {
+                            float inv_c = 1.0f / (float)cnt;
+                            uint32_t e_bs = (uint32_t)fminf(255.0f, roundf((float)sum_bs * inv_c * 0.94f));
+                            uint32_t e_bv = (uint32_t)fminf(255.0f, roundf((float)sum_bv * inv_c * 0.94f));
+                            uint32_t e_ba = (uint32_t)fminf(255.0f, roundf((float)sum_ba * inv_c * 0.94f));
+                            out_words65536[2 * nid + 0] = cpde_pack2x16(sum_p * inv_c, sum_t * inv_c);
+                            out_words65536[2 * nid + 1] = e_bs | (e_bv << 8u) | (e_ba << 16u) | (max_bp << 24u);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1639,7 +1956,8 @@ static inline void tmv_patm_couple_hot_blas_c(
     const uint32_t* pdir, uint32_t* phdr, float* pbuf,
     double dt_th,
     const double* aff12, /* [a0.xyz, dvx.xyz, dvy.xyz, dvz.xyz] */
-    double* io_stats4    /* in/out: [peak_temp, peak_pres, heated_cnt, woke_flag] */
+    double* io_stats4,   /* in/out: [peak_temp, peak_pres, heated_cnt, woke_flag] */
+    uint32_t* dirty_bmap16
 ) {
     if (!bdir || !bhdr || !bpool || !prev_solid || !pdir || !phdr || !pbuf || !aff12 || !io_stats4 || dt_th <= 1.0e-6) return;
     const float a0x = (float)aff12[0], a0y = (float)aff12[1], a0z = (float)aff12[2];
@@ -1656,16 +1974,34 @@ static inline void tmv_patm_couple_hot_blas_c(
     int   heated  = 0;
     int   woke    = 0;
 
+    /* Half-span of a `4x4x4` brick (`lx,ly,lz in [0..3]` around `1.5`) mapped into `[1..30]^3` AtmosVolume space! */
+    const float rad_ax = 1.5f * (fabsf(dxx) + fabsf(dyx) + fabsf(dzx)) + 0.05f;
+    const float rad_ay = 1.5f * (fabsf(dxy) + fabsf(dyy) + fabsf(dzy)) + 0.05f;
+    const float rad_az = 1.5f * (fabsf(dxz) + fabsf(dyz) + fabsf(dzz)) + 0.05f;
+
     for (int bi = 0; bi < n_bricks; bi++) {
         uint32_t sl = bdir[bi];
         if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
-        uint32_t bpid = sl & CPDE_PAYLOAD30;
-        const uint32_t* bh8 = &bhdr[(size_t)bpid * 8u];
-        const uint32_t* cells = &bpool[(size_t)bpid * 64u];
         int bz = bi / (bdim * bdim);
         int rem = bi - bz * (bdim * bdim);
         int by = rem / bdim;
         int bx = rem - by * bdim;
+
+        /* Skip bricks outside `[1..30]^3` in 6 FMAs BEFORE touching `bhdr` or `9.44 MB` `bpool`! */
+        const float vcx = (float)(bx * 4) + 1.5f;
+        const float vcy = (float)(by * 4) + 1.5f;
+        const float vcz = (float)(bz * 4) + 1.5f;
+        const float acx = a0x + vcx * dxx + vcy * dyx + vcz * dzx;
+        if (acx < 1.0f - rad_ax || acx > 31.0f + rad_ax) continue;
+        const float acy = a0y + vcx * dxy + vcy * dyy + vcz * dzy;
+        if (acy < 1.0f - rad_ay || acy > 31.0f + rad_ay) continue;
+        const float acz = a0z + vcx * dxz + vcy * dyz + vcz * dzz;
+        if (acz < 1.0f - rad_az || acz > 31.0f + rad_az) continue;
+
+        uint32_t bpid = sl & CPDE_PAYLOAD30;
+        const uint32_t* bh8 = &bhdr[(size_t)bpid * 8u];
+        if ((bh8[0] | bh8[1]) == 0u) continue;
+        const uint32_t* cells = &bpool[(size_t)bpid * 64u];
 
         for (int bit = 0; bit < 64; bit++) {
             uint32_t raw = cells[bit];
@@ -1702,7 +2038,12 @@ static inline void tmv_patm_couple_hot_blas_c(
 
                 size_t psb = (size_t)ppid * 8u * 64u + (size_t)pbit;
                 float rho  = pbuf[psb + 0u * 64u];
+                float cst  = pbuf[psb + 2u * 64u];
+                float cpl  = pbuf[psb + 3u * 64u];
                 float tgas = pbuf[psb + 4u * 64u];
+                /* Low-kappa scorched rock (`Basalt = 0.22`) still ignites unburned SS13 Plasma (`cpl > 0.02`),
+                 * but skips endlessly re-igniting spent pyrogenic explosion smoke (`cst < -0.02, cpl <= 0.02`)! */
+                if (th_k < 0.45f && cst < -0.02f && cpl <= 0.02f && tgas >= 360.0f) continue;
                 if (rho * TMV_PATM_R_GAS * tgas > 5.0f && wall_tk > tgas + 2.0f) {
                     float dT   = alpha * (wall_tk - tgas);
                     float tnew = fminf(5200.0f, tgas + dT);
@@ -1711,6 +2052,9 @@ static inline void tmv_patm_couple_hot_blas_c(
                     int woff = pbit >> 5;
                     ph8[0 + woff] |= msk;
                     ph8[4 + woff] |= msk;
+                    if (dirty_bmap16 && ppid > 0u && ppid < 512u) {
+                        dirty_bmap16[ppid >> 5u] |= (1u << (ppid & 31u));
+                    }
                     if (tnew > pk_temp) pk_temp = tnew;
                     float pkpa = 0.001f * rho * TMV_PATM_R_GAS * tnew;
                     if (pkpa > pk_pres) pk_pres = pkpa;
@@ -1733,21 +2077,33 @@ static inline void tmv_blas_mark_slot_dirty_fast(
     uint8_t* dirty_mask, int* out_dirty_pids, int* io_ndirty, int max_dirty
 ) {
     if (pid == 0u || (int)pid >= pool_cap) return;
+    size_t hb = (size_t)pid * 8u;
+    for (size_t w = 0; w < 8u; w++) gpu_headers[hb + w] = headers[hb + w];
     if (dirty_mask[pid] == 0u) {
-        dirty_mask[pid] = 1u;
-        size_t hb = (size_t)pid * 8u;
-        for (size_t w = 0; w < 8u; w++) gpu_headers[hb + w] = headers[hb + w];
         int idx = *io_ndirty;
         if (idx < max_dirty) {
+            dirty_mask[pid] = 1u;
             out_dirty_pids[idx] = (int)pid;
             *io_ndirty = idx + 1;
         }
     }
 }
 
+static inline uint32_t tmv_blas_raw_set_temp_dither(uint32_t raw_w, float temp_k, float dith01) {
+    uint32_t base = raw_w & 0x0F80FFFFu;
+    int tq = 0;
+    if (temp_k > 304.0f) {
+        float fq = (temp_k - 300.0f) * 0.05f;
+        tq = (int)floorf(fq + dith01);
+        if (tq < 0)   tq = 0;
+        if (tq > 127) tq = 127;
+    }
+    return base | ((uint32_t)tq << 16u);
+}
+
 static inline bool tmv_blas_exchange_thermal_face_fast(
     const uint32_t* dir, const uint32_t* headers, uint32_t* pool_cells,
-    int dim, int bdim, int pool_cap, const float* mat_lut, float step_scale,
+    int dim, int bdim, int pool_cap, const float* mat_lut, float step_scale, int th_seed,
     uint32_t* gpu_headers, uint8_t* dirty_mask,
     int* out_dirty_pids, int* io_ndirty, int max_dirty,
     int* out_fold_edits4, int* io_nfold, int max_fold,
@@ -1760,7 +2116,7 @@ static inline bool tmv_blas_exchange_thermal_face_fast(
 
     float ta = tmv_blas_raw_temp_k(wa);
     float tb = tmv_blas_raw_temp_k(wb);
-    if (ta <= 315.0f && tb <= 315.0f) return false;
+    if (ta <= 304.0f && tb <= 304.0f) return false;
 
     float ka = mat_lut ? fmaxf(0.02f, mat_lut[(wa & 255u) * 4u + 1u]) : 0.5f;
     float kb = mat_lut ? fmaxf(0.02f, mat_lut[(wb & 255u) * 4u + 1u]) : 0.5f;
@@ -1769,12 +2125,14 @@ static inline bool tmv_blas_exchange_thermal_face_fast(
     float dq    = (ta - tb) * alpha;
     float adq   = fabsf(dq);
 
-    if (adq <= 0.35f || (nb_folded && adq <= 6.0f)) {
-        return fmaxf(ta, tb) > 320.0f;
+    if (adq <= 0.20f || (nb_folded && adq <= 6.0f)) {
+        return fmaxf(ta, tb) > 304.0f;
     }
 
-    uint32_t new_wa = tmv_blas_raw_set_temp(wa, ta - dq);
-    uint32_t new_wb = tmv_blas_raw_set_temp(wb, tb + dq);
+    float da = tmv_patm_hash01(ax, ay, az, th_seed ^ 0x51A3);
+    float db = 1.0f - da; /* Complementary dither conserves total quantized enthalpy across the face! */
+    uint32_t new_wa = tmv_blas_raw_set_temp_dither(wa, ta - dq, da);
+    uint32_t new_wb = tmv_blas_raw_set_temp_dither(wb, tb + dq, db);
 
     if (nb_folded) {
         int fi = *io_nfold;
@@ -1805,7 +2163,6 @@ static inline bool tmv_blas_exchange_thermal_face_fast(
         pool_cells[(size_t)pid_b * 64u + (size_t)bit_b] = new_wb;
         tmv_blas_mark_slot_dirty_fast(pid_b, pool_cap, headers, gpu_headers, dirty_mask, out_dirty_pids, io_ndirty, max_dirty);
     }
-    (void)ax; (void)ay; (void)az;
     return true;
 }
 
@@ -1824,6 +2181,9 @@ static inline void tmv_step_solid_thermal_blas_c(
     out_counts3[1] = 0;
     out_counts3[2] = 0;
     if (!dir || !headers || !pool_cells || !gpu_headers || !dirty_mask || !out_dirty_pids || !out_fold_edits4) return;
+
+    static int s_thermal_tick = 1;
+    int th_seed = s_thermal_tick++;
 
     float step_sc = (float)step_scale_d;
     if (step_sc < 1.0f) step_sc = 1.0f;
@@ -1850,13 +2210,28 @@ static inline void tmv_step_solid_thermal_blas_c(
                             int bit = cpde_local_bit(lx, ly, lz);
                             if (!cpde_hdr_bit(h8, 0, bit)) continue;
                             uint32_t raw = pool_cells[(size_t)pid * 64u + (size_t)bit];
-                            if (!tmv_blas_raw_inside_sdf(raw)) continue;
-
                             int vx = bx * 4 + lx;
+
+                            /* Cool scorched `+sdf_q8` exterior narrowband halo voxels too so blast/laser crater rims cool to 295 K! */
+                            if (!tmv_blas_raw_inside_sdf(raw)) {
+                                if (((raw >> 16u) & 0x7Fu) > 0u) {
+                                    float th0 = tmv_blas_raw_temp_k(raw);
+                                    float thc = th0 - (th0 - 295.0f) * fminf(0.18f, 0.024f * step_sc);
+                                    float dh  = tmv_patm_hash01(vx, vy, vz, th_seed);
+                                    uint32_t nwh = tmv_blas_raw_set_temp_dither(raw, thc, dh);
+                                    if (((nwh >> 16u) & 0x7Fu) > 0u) still_hot = 1;
+                                    if (nwh != raw) {
+                                        pool_cells[(size_t)pid * 64u + (size_t)bit] = nwh;
+                                        tmv_blas_mark_slot_dirty_fast(pid, pool_cap, headers, gpu_headers, dirty_mask, out_dirty_pids, &n_dirty, max_dirty);
+                                    }
+                                }
+                                continue;
+                            }
+
                             float t0 = tmv_blas_raw_temp_k(raw);
 
-                            /* 1. Radiative surface cooling (`0.004` buried interior, `0.016` exposed vacuum face) */
-                            if (t0 > 315.0f) {
+                            /* 1. Hash-dithered radiative surface cooling (`0.004` buried interior, `0.016` exposed vacuum face) */
+                            if (t0 > 304.0f) {
                                 bool nx_in = (vx + 1 < dim) && tmv_blas_raw_inside_sdf(tmv_blas_get_u32_fast(dir, headers, pool_cells, dim, bdim, vx + 1, vy, vz));
                                 bool px_in = (vx > 0)       && tmv_blas_raw_inside_sdf(tmv_blas_get_u32_fast(dir, headers, pool_cells, dim, bdim, vx - 1, vy, vz));
                                 bool ny_in = (vy + 1 < dim) && tmv_blas_raw_inside_sdf(tmv_blas_get_u32_fast(dir, headers, pool_cells, dim, bdim, vx, vy + 1, vz));
@@ -1866,8 +2241,9 @@ static inline void tmv_step_solid_thermal_blas_c(
                                 bool bur   = nx_in && px_in && ny_in && py_in && nz_in && pz_in;
                                 float crate = fminf(0.15f, (bur ? 0.004f : 0.016f) * step_sc);
                                 float t_c   = t0 - (t0 - 295.0f) * crate;
-                                if (t_c > 315.0f) still_hot = 1;
-                                uint32_t nw = tmv_blas_raw_set_temp(raw, t_c);
+                                float dith  = tmv_patm_hash01(vx, vy, vz, th_seed);
+                                uint32_t nw = tmv_blas_raw_set_temp_dither(raw, t_c, dith);
+                                if (((nw >> 16u) & 0x7Fu) > 0u) still_hot = 1;
                                 if (nw != raw) {
                                     pool_cells[(size_t)pid * 64u + (size_t)bit] = nw;
                                     tmv_blas_mark_slot_dirty_fast(pid, pool_cap, headers, gpu_headers, dirty_mask, out_dirty_pids, &n_dirty, max_dirty);
@@ -1878,7 +2254,7 @@ static inline void tmv_step_solid_thermal_blas_c(
                             if (vx + 1 < dim) {
                                 bool nbf = (lx == 3) && ((dir[((bz * bdim) + by) * bdim + (bx + 1)] & CPDE_FOLD_BIT) != 0u);
                                 if (tmv_blas_exchange_thermal_face_fast(
-                                        dir, headers, pool_cells, dim, bdim, pool_cap, mat_lut, step_sc,
+                                        dir, headers, pool_cells, dim, bdim, pool_cap, mat_lut, step_sc, th_seed,
                                         gpu_headers, dirty_mask, out_dirty_pids, &n_dirty, max_dirty,
                                         out_fold_edits4, &n_fold, max_fold,
                                         vx, vy, vz, pid, bit, vx + 1, vy, vz, nbf)) {
@@ -1888,7 +2264,7 @@ static inline void tmv_step_solid_thermal_blas_c(
                             if (vy + 1 < dim) {
                                 bool nbf = (ly == 3) && ((dir[((bz * bdim) + (by + 1)) * bdim + bx] & CPDE_FOLD_BIT) != 0u);
                                 if (tmv_blas_exchange_thermal_face_fast(
-                                        dir, headers, pool_cells, dim, bdim, pool_cap, mat_lut, step_sc,
+                                        dir, headers, pool_cells, dim, bdim, pool_cap, mat_lut, step_sc, th_seed,
                                         gpu_headers, dirty_mask, out_dirty_pids, &n_dirty, max_dirty,
                                         out_fold_edits4, &n_fold, max_fold,
                                         vx, vy, vz, pid, bit, vx, vy + 1, vz, nbf)) {
@@ -1898,7 +2274,7 @@ static inline void tmv_step_solid_thermal_blas_c(
                             if (vz + 1 < dim) {
                                 bool nbf = (lz == 3) && ((dir[(((bz + 1) * bdim) + by) * bdim + bx] & CPDE_FOLD_BIT) != 0u);
                                 if (tmv_blas_exchange_thermal_face_fast(
-                                        dir, headers, pool_cells, dim, bdim, pool_cap, mat_lut, step_sc,
+                                        dir, headers, pool_cells, dim, bdim, pool_cap, mat_lut, step_sc, th_seed,
                                         gpu_headers, dirty_mask, out_dirty_pids, &n_dirty, max_dirty,
                                         out_fold_edits4, &n_fold, max_fold,
                                         vx, vy, vz, pid, bit, vx, vy, vz + 1, nbf)) {
@@ -1907,7 +2283,7 @@ static inline void tmv_step_solid_thermal_blas_c(
                             }
                             if (lx == 0 && bx > 0 && ((dir[((bz * bdim) + by) * bdim + (bx - 1)] & CPDE_FOLD_BIT) != 0u)) {
                                 if (tmv_blas_exchange_thermal_face_fast(
-                                        dir, headers, pool_cells, dim, bdim, pool_cap, mat_lut, step_sc,
+                                        dir, headers, pool_cells, dim, bdim, pool_cap, mat_lut, step_sc, th_seed,
                                         gpu_headers, dirty_mask, out_dirty_pids, &n_dirty, max_dirty,
                                         out_fold_edits4, &n_fold, max_fold,
                                         vx, vy, vz, pid, bit, vx - 1, vy, vz, true)) {
@@ -1916,7 +2292,7 @@ static inline void tmv_step_solid_thermal_blas_c(
                             }
                             if (ly == 0 && by > 0 && ((dir[((bz * bdim) + (by - 1)) * bdim + bx] & CPDE_FOLD_BIT) != 0u)) {
                                 if (tmv_blas_exchange_thermal_face_fast(
-                                        dir, headers, pool_cells, dim, bdim, pool_cap, mat_lut, step_sc,
+                                        dir, headers, pool_cells, dim, bdim, pool_cap, mat_lut, step_sc, th_seed,
                                         gpu_headers, dirty_mask, out_dirty_pids, &n_dirty, max_dirty,
                                         out_fold_edits4, &n_fold, max_fold,
                                         vx, vy, vz, pid, bit, vx, vy - 1, vz, true)) {
@@ -1925,7 +2301,7 @@ static inline void tmv_step_solid_thermal_blas_c(
                             }
                             if (lz == 0 && bz > 0 && ((dir[(((bz - 1) * bdim) + by) * bdim + bx] & CPDE_FOLD_BIT) != 0u)) {
                                 if (tmv_blas_exchange_thermal_face_fast(
-                                        dir, headers, pool_cells, dim, bdim, pool_cap, mat_lut, step_sc,
+                                        dir, headers, pool_cells, dim, bdim, pool_cap, mat_lut, step_sc, th_seed,
                                         gpu_headers, dirty_mask, out_dirty_pids, &n_dirty, max_dirty,
                                         out_fold_edits4, &n_fold, max_fold,
                                         vx, vy, vz, pid, bit, vx, vy, vz - 1, true)) {

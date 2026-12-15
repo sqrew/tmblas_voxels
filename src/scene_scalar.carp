@@ -98,12 +98,13 @@
               (TlasIndex.update-pose!
                 (TmblasPocket.tlas pock) idag
                 (GeodeScene.dag-pos sc) (GeodeScene.dag-rot sc) new-vs)
+              (scale-pocket-dag-mlas! pock idag eff-s)
               (scale-attached-atmos! sc pmac TMV_ATMOS_ANCHOR_DAG idag (GeodeScene.dag-pos sc) eff-s)
               (TmblasWorld.propagate-fields! w)
               true))))))
 
   ;; Scale ANY `(pid, iid)` instance (`FluidParcel`, 6-DOF `DynBody` + child pockets, or `StaticBody`) by `factor` in `O(1)`!
-  (defn scale-pocket-instance! [sc pid iid factor]
+  (defn scale-pocket-instance-ex! [sc pid iid factor skip-joint-iids]
     (let [w       (GeodeScene.world sc)
           pocks   (TmblasWorld.pockets w)
           s-clamp (Double.clamp 0.50 2.00 factor)]
@@ -122,7 +123,8 @@
                     ;; 1. Scale `FluidParcel` (`Water` / `Magma` ALE+LBM Glob)!
                     (let [fp     (Array.unsafe-nth (GeodeScene.fluids sc) fi)
                           old-vs (max 0.000001 @(FluidParcel.voxel-size fp))
-                          new-vs (Double.clamp 0.000001 5000.0 (* old-vs s-clamp))]
+                          new-vs (Double.clamp 0.000001 5000.0 (* old-vs s-clamp))
+                          eff-f  (/ new-vs old-vs)]
                       (if (< (Double.abs (- new-vs old-vs)) (* 0.000001 old-vs))
                         false
                         (let [q0 (Quaternion.identity)]
@@ -131,6 +133,7 @@
                             (FluidParcel.set-awake! fp true)
                             (FluidParcel.set-calm-ticks! fp 0)
                             (TlasIndex.update-pose! (TmblasPocket.tlas pock) iid (FluidParcel.pos fp) &q0 new-vs)
+                            (scale-pocket-inst-mlas! pock iid eff-f true)
                             (TmblasWorld.propagate-fields! w)
                             true))))
                     (let [di (find-dyn-body-idx sc pid iid)]
@@ -148,8 +151,7 @@
                                   d-oct     (/ (Double.log eff-s) (Double.log 2.0))]
                               (do
                                 (BlasRigidBody.set-voxel-size! dbody new-vs)
-                                (BlasDynamics.refresh-inertia-from-pyramid!
-                                  dbody (Array.unsafe-nth (GeodeScene.blas-list sc) dbid) true TMV_SHARD_DENS)
+                                (refresh-material-body-inertia! sc dbody dbid)
                                 (BlasRigidBody.set-com-pos! dbody saved-com)
                                 (DynBody.set-half-diag! db (* @(DynBody.half-diag db) eff-s))
                                 (DynBody.set-awake! db true)
@@ -160,12 +162,14 @@
                                   (do
                                     (TlasIndex.update-pose!
                                       (TmblasPocket.tlas pock) iid &new-gpos (BlasRigidBody.rot dbody) new-vs)
+                                    (scale-pocket-inst-mlas! pock iid eff-s true)
                                     (for [k 0 (Array.length &kids)]
                                       (let [cid @(Array.unsafe-nth &kids k)
                                             cp  (Array.unsafe-nth (TmblasWorld.pockets w) cid)]
                                         (when (and @(TmblasPocket.active cp) (= @(TmblasPocket.host-inst-id cp) iid))
                                           (cascade-pocket-scale! w cid &host-wpos d-oct))))
                                     (scale-attached-atmos! sc pid TMV_ATMOS_ANCHOR_BLAS iid &new-gpos eff-s)
+                                    (scale-attached-joints-ex! sc pid iid eff-s skip-joint-iids)
                                     (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS iid &new-gpos (* 2.0 @(DynBody.half-diag db)))))
                                 (TmblasWorld.propagate-fields! w)
                                 true))))
@@ -184,18 +188,97 @@
                                       sbid @(BlasRigidBody.blas-id sbody)]
                                   (do
                                     (BlasRigidBody.set-voxel-size! sbody new-vs)
-                                    (BlasDynamics.refresh-inertia-from-pyramid!
-                                      sbody (Array.unsafe-nth (GeodeScene.blas-list sc) sbid) true TMV_SHARD_DENS)
+                                    (refresh-material-body-inertia! sc sbody sbid)
                                     (let [c-off (Quaternion.rotate (BlasRigidBody.rot sbody) (BlasRigidBody.com-local sbody))]
                                       (BlasRigidBody.set-com-pos! sbody (Vector3.add &gpos &c-off)))
                                     (StaticBody.set-half-diag! sb (* @(StaticBody.half-diag sb) eff-s))
                                     (TlasIndex.update-pose!
                                       (TmblasPocket.tlas pock) iid &gpos (BlasRigidBody.rot sbody) new-vs)
+                                    (scale-pocket-inst-mlas! pock iid eff-s true)
                                     (scale-attached-atmos! sc pid TMV_ATMOS_ANCHOR_BLAS iid &gpos eff-s)
+                                    (scale-attached-joints-ex! sc pid iid eff-s skip-joint-iids)
                                     (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS iid &gpos (* 1.5 @(StaticBody.half-diag sb)))
                                     (wake-fluids-and-bodies-near! sc pid &gpos (* 1.5 @(StaticBody.half-diag sb)))
                                     (TmblasWorld.propagate-fields! w)
                                     true)))))))))))))))))
+
+  (defn scale-pocket-instance! [sc pid iid factor]
+    (let [empty-iids (the (Array Int) [])]
+      (scale-pocket-instance-ex! sc pid iid factor &empty-iids)))
+
+  ;; Co-scale an entire jointed 6-DOF `DynBody` contraption around root `iid`'s `com-pos` without dislocating joints!
+  ;; Falls back directly to `scale-pocket-instance!` for single bodies, `FluidParcel`s, `StaticBody`s, & Menger.
+  (defn scale-contraption-or-instance! [sc pid iid factor]
+    (let [root-di (find-dyn-body-idx sc pid iid)]
+      (if (< root-di 0)
+        (scale-pocket-instance! sc pid iid factor)
+        (let [part-iids (the (Array Int) [iid])
+              jlist     (GeodeScene.joints sc)
+              nj        (Array.length jlist)
+              q-head    0]
+          (do
+            (while (< q-head (Array.length &part-iids))
+              (let [cur @(Array.unsafe-nth &part-iids q-head)]
+                (do
+                  (set! q-head (+ q-head 1))
+                  (for [k 0 nj]
+                    (let [gj (Array.unsafe-nth jlist k)]
+                      (when (and (= @(GeodeJoint.pocket-id gj) pid)
+                                 @(BlasJoint.active (GeodeJoint.joint gj)))
+                        (let [ia  @(GeodeJoint.inst-a gj)
+                              ib  @(GeodeJoint.inst-b gj)
+                              nbr (if (= ia cur) ib (if (= ib cur) ia -1))]
+                          (when (and (>= nbr 0)
+                                     (and (< (bp-index-of-iid &part-iids nbr) 0)
+                                          (>= (find-dyn-body-idx sc pid nbr) 0)))
+                            (Array.push-back! &part-iids nbr)))))))))
+            (if (<= (Array.length &part-iids) 1)
+              (scale-pocket-instance! sc pid iid factor)
+              (let [rbody   (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) root-di))
+                    old-rvs (max 0.0000002 @(BlasRigidBody.voxel-size rbody))
+                    new-rvs (Double.clamp 0.0000002 50000.0 (* old-rvs (Double.clamp 0.50 2.00 factor)))
+                    eff-s   (/ new-rvs old-rvs)]
+                (if (< (Double.abs (- eff-s 1.0)) 0.000001)
+                  false
+                  (let [piv-com @(BlasRigidBody.com-pos rbody)
+                        done-is (the (Array Int) [])
+                        any-ok? false]
+                    (do
+                      (for [pi 0 (Array.length &part-iids)]
+                        (let [piid @(Array.unsafe-nth &part-iids pi)
+                              pdi  (find-dyn-body-idx sc pid piid)]
+                          (when (>= pdi 0)
+                            (let [pdb   (Array.unsafe-nth (GeodeScene.shards sc) pdi)
+                                  pbody (DynBody.body pdb)
+                                  ocom  @(BlasRigidBody.com-pos pbody)
+                                  ncom  (Vector3.add &piv-com
+                                          &(Vector3.mul &(Vector3.sub &ocom &piv-com) eff-s))]
+                              (do
+                                (BlasRigidBody.set-com-pos! pbody ncom)
+                                (when (/= piid iid)
+                                  (let [ngp (BlasDynamics.geometric-center pbody)]
+                                    (TmblasWorld.move-host-instance!
+                                      (GeodeScene.world sc) pid piid &ngp (BlasRigidBody.rot pbody))))
+                                (when (scale-pocket-instance-ex! sc pid piid eff-s &done-is)
+                                  (set! any-ok? true))
+                                (Array.push-back! &done-is piid))))))
+                      ;; Translate any pocket-world-pinned (`-1`) bearings radially around `piv-com` in lockstep!
+                      (for [k 0 nj]
+                        (let [gj (Array.unsafe-nth jlist k)
+                              j  (GeodeJoint.joint gj)]
+                          (when (and (= @(GeodeJoint.pocket-id gj) pid) @(BlasJoint.active j))
+                            (let [ia @(GeodeJoint.inst-a gj)
+                                  ib @(GeodeJoint.inst-b gj)]
+                              (do
+                                (when (and (< ia 0) (>= (bp-index-of-iid &part-iids ib) 0))
+                                  (BlasJoint.set-anchor-a! j
+                                    (Vector3.add &piv-com
+                                      &(Vector3.mul &(Vector3.sub (BlasJoint.anchor-a j) &piv-com) eff-s))))
+                                (when (and (< ib 0) (>= (bp-index-of-iid &part-iids ia) 0))
+                                  (BlasJoint.set-anchor-b! j
+                                    (Vector3.add &piv-com
+                                      &(Vector3.mul &(Vector3.sub (BlasJoint.anchor-b j) &piv-com) eff-s)))))))))
+                      any-ok?))))))))))
 
   ;; Cross-Octave Zero-VRAM `TLAS` Scalar Beam (`factor > 1.0` = Grow, `factor < 1.0` = Shrink)!
   ;; Picks the closest hit across `PyramidBlas64` solids, `FluidParcel` globs, `HashDag64` Menger Sponge,
@@ -213,12 +296,12 @@
       (if (> t-mng 0.0)
         (scale-menger! sc factor)
         (if @(TmblasMultiscaleHit.hit &mhit)
-          (scale-pocket-instance!
+          (scale-contraption-or-instance!
             sc @(TmblasMultiscaleHit.pocket-id &mhit) @(TmblasMultiscaleHit.inst-id &mhit) factor)
           (let [winfo [-1 -1 -1]
                 wloc  (Vector3.zero)
                 t-win (find-hollow-window-blas-on-ray sc ray-origin &nfwd cam-scale 2000000.0 &winfo &wloc)]
             (if (> t-win 0.0)
-              (scale-pocket-instance! sc @(Array.unsafe-nth &winfo 0) @(Array.unsafe-nth &winfo 1) factor)
+              (scale-contraption-or-instance! sc @(Array.unsafe-nth &winfo 0) @(Array.unsafe-nth &winfo 1) factor)
               false))))))
 )

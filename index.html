@@ -11,6 +11,17 @@
     html, body { width: 100%; height: 100%; overflow: hidden; background: #04070e; font-family: 'Inter', system-ui, -apple-system, sans-serif; color: #e2ecff; }
     #canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; cursor: crosshair; }
 
+    #reticle {
+      position: fixed; top: 50%; left: 50%; width: 16px; height: 16px;
+      transform: translate(-50%, -50%); pointer-events: none; z-index: 8; display: none;
+    }
+    #reticle::before, #reticle::after {
+      content: ''; position: absolute; background: rgba(124, 232, 255, 0.88);
+      box-shadow: 0 0 4px rgba(0, 0, 0, 0.9);
+    }
+    #reticle::before { top: 7px; left: 1px; width: 14px; height: 2px; border-radius: 1px; }
+    #reticle::after  { left: 7px; top: 1px; width: 2px; height: 14px; border-radius: 1px; }
+
     #hud {
       position: fixed; top: 14px; left: 14px; width: 336px;
       max-height: calc(100vh - 28px); overflow-y: auto;
@@ -72,6 +83,7 @@
 </head>
 <body>
   <canvas id="canvas" oncontextmenu="event.preventDefault()"></canvas>
+  <div id="reticle"></div>
 
   <div id="hud">
     <div class="title-row">
@@ -95,6 +107,7 @@
       <span>HashDAG Nodes: <b id="st-dag">1</b></span>
       <span>Shard Lock: <b id="st-lock">OFF</b></span>
       <span style="grid-column: span 2;">Vault M2L g: <b id="st-grav">(0.0, 0.0, 0.0)</b></span>
+      <span style="grid-column: span 2;">WebGPU PDE: <b id="st-gpupde" style="color: #67f5a6;">RK2/RK3 + Atmos (0 disp)</b></span>
     </div>
 
     <div class="sec-lbl">Multiscale Bookmarks (Keys 1–5 · Key 0 Toggles Menger!)</div>
@@ -131,6 +144,15 @@
       <button id="btn-sdf" class="active" style="grid-column: span 2;" onclick="toggleSdfUi()">N · Surface: Smooth Sub-Voxel SDF (sdf_q8)</button>
     </div>
 
+    <div class="sec-lbl">6-DOF Joints, Motors &amp; Scale-Invariant Blueprints</div>
+    <div class="btn-grid">
+      <button id="btn-jkind" onclick="sendCmd(22)">6 · Joint: Hinge+Motor</button>
+      <button id="btn-jrig" onclick="sendCmd(23)" style="border-color: rgba(103, 245, 166, 0.65);">7 · Rig 6-DOF Joint A→B</button>
+      <button onclick="sendCmd(24)" style="border-color: rgba(124, 232, 255, 0.65);">8 · Capture Blueprint</button>
+      <button onclick="sendCmd(26)">Shift+8 · Next Blueprint</button>
+      <button id="btn-bpstamp" onclick="sendCmd(25)" style="grid-column: span 2; border-color: rgba(255, 209, 102, 0.78);">9 · Stamp Contraption Blueprint at Zoom Scale!</button>
+    </div>
+
     <div class="ctrl-row">
       <span>Tool (<kbd>T</kbd>)</span>
       <select id="sel-tool" onchange="setParam(5, parseFloat(this.value))">
@@ -142,6 +164,8 @@
         <option value="5">5 · 3D Tesla Lightning / RMB Ground Pin</option>
         <option value="6">6 · Detonator: LMB Asplode / RMB Thermobaric!</option>
         <option value="7">7 · Scalar Beam: LMB Grow / RMB Shrink (0 VRAM!)</option>
+        <option value="8">8 · 6-DOF Joint Rigger: LMB Link A→B / RMB Sever</option>
+        <option value="9">9 · Blueprint Rig: LMB Stamp at Scale / RMB Capture</option>
       </select>
     </div>
 
@@ -175,14 +199,14 @@
     <div class="ctrl-row">
       <span>RMB Stamp</span>
       <select id="sel-mat" onchange="setParam(1, parseFloat(this.value))">
-        <option value="3" selected>Cyan Grotto Crystal</option>
-        <option value="2">Rift Aether Core (Glow)</option>
-        <option value="8">Gilded Amethyst Stone</option>
-        <option value="5">Emerald Vault Lattice</option>
-        <option value="6">Trans-Planck Violet (σ=0.32)</option>
-        <option value="7">Sculpted Gold Wire (σ=1.0)</option>
-        <option value="4">Obsidian Resistor (σ=0.14)</option>
-        <option value="1">Volcanic Basalt (Insulator)</option>
+        <option value="3" selected>Cyan Crystal (520 kg/m³ · Brittle)</option>
+        <option value="2">Rift Aether Core (1800 kg/m³ · Floats on Magma)</option>
+        <option value="8">Gilded Amethyst (900 kg/m³ · Menger Stone)</option>
+        <option value="5">Emerald Lattice (210 kg/m³ · Floats on Water!)</option>
+        <option value="6">Trans-Planck Violet (820 kg/m³ · σ=0.32)</option>
+        <option value="7">Sculpted Gold (4500 kg/m³ · Counterweight · σ=1.0)</option>
+        <option value="4">Obsidian Fuse (1450 kg/m³ · Tmelt=1340K · σ=0.14)</option>
+        <option value="1">Volcanic Basalt (450 kg/m³ · Insulator)</option>
       </select>
     </div>
 
@@ -201,25 +225,36 @@
     </div>
 
     <div class="help">
-      <b>Click canvas</b> mouse-look (<kbd>Esc</kbd> unlock) · <kbd>WASD</kbd>+<kbd>Space</kbd>/<kbd>C</kbd> fly · <b>Scroll</b>/<kbd>Q</kbd>/<kbd>E</kbd> zoom<br/>
-      <kbd>0</kbd>: Toggle Menger · <b>Hold <kbd>[</kbd>/<kbd>]</kbd></b>: Shrink/Grow Scalar Beam! · <kbd>J</kbd>: Seal Airlocks · <kbd>I</kbd>: Asplode (<kbd>Shift+I</kbd> Thermobaric!)<br/>
-      <b>LMB Carve</b>: Hull-breach Venturi jet! · <b>Hold <kbd>H</kbd></b>: Melt &amp; Ignite · <kbd>L</kbd>: Lightning · <kbd>V</kbd>: Isobars · <kbd>T</kbd>: Tool
+      <b>Click canvas</b> mouse-look (<kbd>Esc</kbd> unlock) · <kbd>WASD</kbd>+<kbd>Space</kbd>/<kbd>C</kbd> fly · <b>Scroll</b>/<kbd>Q</kbd>/<kbd>E</kbd> zoom · <kbd>P</kbd>: Pause<br/>
+      <kbd>0</kbd>: Menger · <b>Hold <kbd>[</kbd>/<kbd>]</kbd></b>: Scalar Beam · <kbd>J</kbd>/<kbd>Shift+J</kbd>: Seal Air/Plasma · <kbd>I</kbd>/<kbd>Shift+I</kbd>: Asplode/Thermobaric<br/>
+      <b>Hold <kbd>H</kbd></b>: Melt &amp; Ignite · <kbd>L</kbd>/<kbd>Shift+L</kbd>: Zap/Ground · <kbd>7</kbd>/<kbd>Shift+7</kbd>: Rig/Sever Joint · <kbd>V</kbd>: View · <kbd>T</kbd>: Tool
     </div>
   </div>
 
   <script>
     const canvas   = document.getElementById('canvas');
+    const reticle  = document.getElementById('reticle');
     const hud      = document.getElementById('hud');
     const selTool  = document.getElementById('sel-tool');
     const selShade = document.getElementById('sel-shade');
     const btnSdf   = document.getElementById('btn-sdf');
+    const JK_NAMES = ['Weld', 'Ball', 'Hinge+Motor', 'Slider+Piston'];
     let   sdfUiOn  = 1;
+
+    function blurActiveHud() {
+      const ae = document.activeElement;
+      if (ae && hud.contains(ae) && ae.blur && ae.type !== 'range') ae.blur();
+    }
+    hud.addEventListener('click', () => setTimeout(blurActiveHud, 0));
+    hud.addEventListener('change', () => setTimeout(blurActiveHud, 0));
 
     function setParam(id, val) {
       if (window.Module && Module._tmv_set_param) Module._tmv_set_param(id, val);
+      blurActiveHud();
     }
     function sendCmd(cmd) {
       if (window.Module && Module._tmv_trigger_cmd) Module._tmv_trigger_cmd(cmd);
+      blurActiveHud();
     }
     function toggleSdfUi() {
       sdfUiOn = sdfUiOn ? 0 : 1;
@@ -229,30 +264,39 @@
     hud.addEventListener('mouseenter', () => setParam(8, 1));
     hud.addEventListener('mouseleave', () => setParam(8, 0));
 
-    window.tmv_on_stats = function(fps, scaleStr, visPock, nInst, nBvh, nMlas, poolUsed, folded, dagNodes, bounces, fractures, fluidCnt, lbmBricks, toolMode, locked, sdfSmooth, gx, gy, gz, maxKpa, atmosBricks, shadeMode, log10Scale) {
+    window.tmv_on_stats = function(fps, scaleStr, visPock, nInst, nBvh, nMlas, poolUsed, folded, dagNodes, bounces, fractures, fluidCnt, lbmBricks, toolMode, locked, sdfSmooth, gx, gy, gz, maxKpa, atmosBricks, shadeMode, log10Scale, paused, jKind, jPend, jCnt, bpIdx, bpCnt, bpName, locTs, pdeReady, pdeDisp) {
       document.getElementById('st-fps').textContent   = fps.toFixed(0) + ' FPS';
       document.getElementById('st-scale').textContent = scaleStr;
       const timeEl = document.getElementById('st-time');
-      if (timeEl && typeof log10Scale === 'number') {
-        const ts = Math.pow(10.0, log10Scale);
-        if (ts >= 0.96 && ts <= 1.04) {
-          timeEl.textContent = `${ts.toFixed(2)}× · Real-Time (1m)`;
-          timeEl.style.color = '#67f5a6';
-        } else if (ts > 1.04) {
-          const eff = Math.min(16.0, ts);
-          timeEl.textContent = (ts > 16.05)
-            ? `16.0× MAX (${ts >= 100.0 ? ts.toExponential(1) : ts.toFixed(1)}× gauge) · Time-Lapse`
-            : `${eff.toFixed(2)}× · Time-Lapse`;
-          timeEl.style.color = '#ffd166';
-        } else if (ts >= 0.01) {
-          timeEl.textContent = `${ts.toFixed(3)}× · Slow-Mo`;
-          timeEl.style.color = '#7ce8ff';
-        } else if (ts >= 1.0e-4) {
-          timeEl.textContent = `${ts.toExponential(2)}× · Bullet-Time`;
-          timeEl.style.color = '#7ce8ff';
-        } else {
-          timeEl.textContent = `${ts.toExponential(2)}× · Pico-Time`;
-          timeEl.style.color = '#d68fff';
+      if (timeEl) {
+        if (paused) {
+          timeEl.textContent = '⏸ PAUSED (Press P to Resume)';
+          timeEl.style.color = '#ff7b54';
+        } else if (typeof log10Scale === 'number') {
+          const ts  = Math.pow(10.0, log10Scale);
+          const lts = (typeof locTs === 'number' && locTs > 0.0) ? locTs : ts;
+          const locNote = (Math.abs(lts - ts) > 0.05 * Math.max(ts, 1.0e-9) && lts >= 0.5 && lts <= 2.0)
+            ? ` · Local Pocket ${lts.toFixed(2)}×`
+            : '';
+          if (ts >= 0.96 && ts <= 1.04) {
+            timeEl.textContent = `${ts.toFixed(2)}× · Real-Time (1m)`;
+            timeEl.style.color = '#67f5a6';
+          } else if (ts > 1.04) {
+            const eff = Math.min(16.0, ts);
+            timeEl.textContent = (ts > 16.05)
+              ? `16.0× MAX (${ts >= 100.0 ? ts.toExponential(1) : ts.toFixed(1)}× gauge) · Time-Lapse`
+              : `${eff.toFixed(2)}× · Time-Lapse`;
+            timeEl.style.color = '#ffd166';
+          } else if (ts >= 0.01) {
+            timeEl.textContent = `${ts.toFixed(3)}× · Slow-Mo${locNote}`;
+            timeEl.style.color = '#7ce8ff';
+          } else if (ts >= 1.0e-4) {
+            timeEl.textContent = `${ts.toExponential(2)}× · Bullet-Time${locNote}`;
+            timeEl.style.color = '#7ce8ff';
+          } else {
+            timeEl.textContent = `${ts.toExponential(2)}× · Pico-Time${locNote}`;
+            timeEl.style.color = '#d68fff';
+          }
         }
       }
       document.getElementById('st-pock').textContent  = visPock;
@@ -282,12 +326,44 @@
       if (document.activeElement !== selTool) selTool.value = String(toolMode);
       if (typeof shadeMode === 'number' && document.activeElement !== selShade) selShade.value = String(shadeMode);
       document.getElementById('st-grav').textContent  = `(${gx.toFixed(1)}, ${gy.toFixed(1)}, ${gz.toFixed(1)})`;
+      const pdeEl = document.getElementById('st-gpupde');
+      if (pdeEl) {
+        if (pdeReady) {
+          const nd = (typeof pdeDisp === 'number') ? pdeDisp : 0;
+          pdeEl.textContent = nd > 0
+            ? `RK2/RK3 + Atmos (${nd} substeps/f)`
+            : 'RK2/RK3 + Atmos (0 disp · idle)';
+          pdeEl.style.color = nd > 0 ? '#67f5a6' : '#7ce8ff';
+        } else {
+          pdeEl.textContent = 'CPU Fallback';
+          pdeEl.style.color = '#ffd166';
+        }
+      }
+
+      const btnJk = document.getElementById('btn-jkind');
+      if (btnJk && typeof jKind === 'number') {
+        btnJk.textContent = `6 · Joint: ${JK_NAMES[jKind & 3] || 'Weld'}`;
+      }
+      const btnJr = document.getElementById('btn-jrig');
+      if (btnJr) {
+        const pend = !!jPend;
+        btnJr.classList.toggle('active', pend);
+        btnJr.textContent = pend
+          ? '7 · Aim Target B & Click!'
+          : `7 · Rig Joint A→B (${typeof jCnt === 'number' ? jCnt : 0})`;
+      }
+      const btnBp = document.getElementById('btn-bpstamp');
+      if (btnBp && typeof bpCnt === 'number') {
+        const bnm = bpName || 'Blueprint';
+        btnBp.textContent = `9 · Stamp #${(bpIdx || 0) + 1}/${Math.max(1, bpCnt)}: ${bnm}`;
+      }
     };
 
     let renderScale = 0.85;
     function setRenderScale(s) {
       renderScale = Math.max(0.4, Math.min(1.0, s));
       syncSize();
+      blurActiveHud();
     }
     function syncSize() {
       const dpr = Math.min(window.devicePixelRatio || 1, 2) * renderScale;
@@ -305,7 +381,13 @@
     });
 
     document.addEventListener('pointerlockchange', () => {
-      setParam(15, document.pointerLockElement === canvas ? 1 : 0);
+      const locked = (document.pointerLockElement === canvas);
+      setParam(15, locked ? 1 : 0);
+      if (reticle) reticle.style.display = locked ? 'block' : 'none';
+      if (!locked) {
+        btnMask = 0;
+        setParam(16, 0);
+      }
     });
 
     window.addEventListener('mousemove', (e) => {
@@ -326,12 +408,10 @@
         if (e.button === 0) btnMask |= 1;
         if (e.button === 2) btnMask |= 2;
         setParam(16, btnMask);
-      }
-    });
-    document.addEventListener('pointerlockchange', () => {
-      if (document.pointerLockElement !== canvas) {
-        btnMask = 0;
-        setParam(16, 0);
+      } else if (e.target === canvas && e.button === 2) {
+        /* Forward unlocked RMB clicks for cursor-aimed stamping, joint severing, & blueprint capture! */
+        btnMask |= 2;
+        setParam(16, btnMask);
       }
     });
     window.addEventListener('mouseup', (e) => {
@@ -345,6 +425,21 @@
       const dy = Math.max(-4.0, Math.min(4.0, -e.deltaY * 0.012));
       setParam(9, dy);
     }, { passive: false });
+
+    // Prevent browser / Vivaldi from hijacking crouch combos (`Ctrl+O` Open File, `Ctrl+F` / `/` / `.` Find-in-Page)
+    // while keeping Emscripten GLFW key delivery, reload (`Ctrl+R`/`F5`), and DevTools (`F12`/`Ctrl+Shift+I`) intact!
+    window.addEventListener('keydown', (e) => {
+      const tag = (e.target && e.target.tagName) ? e.target.tagName : '';
+      const locked = (document.pointerLockElement === canvas);
+      if (!locked && (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA')) return;
+      const k = (e.key || '').toLowerCase();
+      if (k === 'escape' || k === 'f5' || k === 'f11' || k === 'f12') return;
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && (k === 'r' || k === 'i' || k === 'j' || k === 'c')) return;
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (k === 'r' || k === 'w' || k === 't' || k === 'tab')) return;
+      if (locked || ((e.ctrlKey || e.metaKey) && 'osfdghjklpubm'.includes(k)) || k === '/' || k === "'" || k === ' ') {
+        e.preventDefault();
+      }
+    }, { capture: true });
 
     window.addEventListener('beforeunload', () => {
       if (window.Module && Module._tmv_shutdown_wgpu) Module._tmv_shutdown_wgpu();

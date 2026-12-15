@@ -46,7 +46,8 @@ em++ -O3 "$SCRIPT_DIR/src/main.o" \
   --use-port=emdawnwebgpu \
   -sUSE_GLFW=3 \
   -sASYNCIFY=1 \
-  -sSTACK_SIZE=2097152 \
+  -sASYNCIFY_STACK_SIZE=65536 \
+  -sSTACK_SIZE=4194304 \
   -sINITIAL_MEMORY=67108864 \
   -sALLOW_MEMORY_GROWTH=1 \
   -sEXPORTED_FUNCTIONS=_main,_tmv_set_param,_tmv_trigger_cmd,_tmv_resize_canvas,_tmv_shutdown_wgpu,_malloc,_free \
