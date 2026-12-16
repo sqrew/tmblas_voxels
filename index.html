@@ -22,6 +22,20 @@
     #reticle::before { top: 7px; left: 1px; width: 14px; height: 2px; border-radius: 1px; }
     #reticle::after  { left: 7px; top: 1px; width: 2px; height: 14px; border-radius: 1px; }
 
+    #jpend-marker {
+      position: fixed; left: 50%; top: 50%; width: 26px; height: 26px;
+      transform: translate(-50%, -50%); pointer-events: none; z-index: 9; display: none;
+      border: 2px solid #67f5a6; border-radius: 50%;
+      box-shadow: 0 0 12px rgba(103, 245, 166, 0.85), inset 0 0 6px rgba(103, 245, 166, 0.55);
+    }
+    #jpend-marker::after {
+      content: 'ANCHOR A · Click Target B!';
+      position: absolute; left: 32px; top: 2px; white-space: nowrap;
+      background: rgba(6, 14, 26, 0.88); border: 1px solid rgba(103, 245, 166, 0.72);
+      color: #67f5a6; font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 6px;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.65);
+    }
+
     #hud {
       position: fixed; top: 14px; left: 14px; width: 336px;
       max-height: calc(100vh - 28px); overflow-y: auto;
@@ -84,6 +98,7 @@
 <body>
   <canvas id="canvas" oncontextmenu="event.preventDefault()"></canvas>
   <div id="reticle"></div>
+  <div id="jpend-marker"></div>
 
   <div id="hud">
     <div class="title-row">
@@ -147,8 +162,8 @@
 
     <div class="sec-lbl">6-DOF Joints, Motors &amp; Scale-Invariant Blueprints</div>
     <div class="btn-grid">
-      <button id="btn-jkind" onclick="sendCmd(22)">6 · Joint: Hinge+Motor</button>
-      <button id="btn-jrig" onclick="sendCmd(23)" style="border-color: rgba(103, 245, 166, 0.65);">7 · Rig 6-DOF Joint A→B</button>
+      <button id="btn-jkind" onclick="sendCmd(22)">6 · Joint: Weld</button>
+      <button id="btn-jrig" onclick="activateJointRiggerUi()" style="border-color: rgba(103, 245, 166, 0.65);">7 · Rig 6-DOF Joint A→B</button>
       <button onclick="sendCmd(24)" style="border-color: rgba(124, 232, 255, 0.65);">8 · Capture Blueprint</button>
       <button onclick="sendCmd(26)">Shift+8 · Next Blueprint</button>
       <button id="btn-bpstamp" onclick="sendCmd(25)" style="grid-column: span 2; border-color: rgba(255, 209, 102, 0.78);">9 · Stamp Contraption Blueprint at Zoom Scale!</button>
@@ -263,11 +278,15 @@
       sdfUiOn = sdfUiOn ? 0 : 1;
       setParam(10, sdfUiOn);
     }
+    function activateJointRiggerUi() {
+      selTool.value = '8';
+      setParam(5, 8);
+    }
 
     hud.addEventListener('mouseenter', () => setParam(8, 1));
     hud.addEventListener('mouseleave', () => setParam(8, 0));
 
-    window.tmv_on_stats = function(fps, scaleStr, visPock, nInst, nBvh, nMlas, poolUsed, folded, dagNodes, bounces, fractures, fluidCnt, fluidBricks, toolMode, locked, sdfSmooth, gx, gy, gz, maxKpa, atmosBricks, shadeMode, log10Scale, paused, jKind, jPend, jCnt, bpIdx, bpCnt, bpName, locTs, pdeReady, pdeDisp) {
+    window.tmv_on_stats = function(fps, scaleStr, visPock, nInst, nBvh, nMlas, poolUsed, folded, dagNodes, bounces, fractures, fluidCnt, fluidBricks, toolMode, locked, sdfSmooth, gx, gy, gz, maxKpa, atmosBricks, shadeMode, log10Scale, paused, jKind, jPend, jCnt, bpIdx, bpCnt, bpName, locTs, pdeReady, pdeDisp, jPendVis, jPendNx, jPendNy) {
       document.getElementById('st-fps').textContent   = fps.toFixed(0) + ' FPS';
       document.getElementById('st-scale').textContent = scaleStr;
       const timeEl = document.getElementById('st-time');
@@ -355,10 +374,23 @@
       const btnJr = document.getElementById('btn-jrig');
       if (btnJr) {
         const pend = !!jPend;
-        btnJr.classList.toggle('active', pend);
+        btnJr.classList.toggle('active', pend || toolMode === 8);
         btnJr.textContent = pend
-          ? '7 · Aim Target B & Click!'
-          : `7 · Rig Joint A→B (${typeof jCnt === 'number' ? jCnt : 0})`;
+          ? '7 · Aim Target B & Click / Press 7!'
+          : `7 · Smoosh Joint A→B (${typeof jCnt === 'number' ? jCnt : 0})`;
+      }
+      const jpEl = document.getElementById('jpend-marker');
+      if (jpEl) {
+        if (jPend && jPendVis && typeof jPendNx === 'number' && typeof jPendNy === 'number' &&
+            jPendNx >= -1.25 && jPendNx <= 1.25 && jPendNy >= -1.25 && jPendNy <= 1.25) {
+          const sx = (0.5 + 0.5 * jPendNx) * window.innerWidth;
+          const sy = (0.5 - 0.5 * jPendNy) * window.innerHeight;
+          jpEl.style.left = `${sx.toFixed(1)}px`;
+          jpEl.style.top  = `${sy.toFixed(1)}px`;
+          jpEl.style.display = 'block';
+        } else {
+          jpEl.style.display = 'none';
+        }
       }
       const btnBp = document.getElementById('btn-bpstamp');
       if (btnBp && typeof bpCnt === 'number') {
@@ -382,8 +414,13 @@
     }
     window.addEventListener('resize', syncSize);
 
+    function isCursorClickTool() {
+      const tm = Number(selTool ? selTool.value : 0);
+      return tm === 8 || tm === 9;
+    }
+
     canvas.addEventListener('click', (e) => {
-      if (document.pointerLockElement !== canvas && e.button === 0) {
+      if (document.pointerLockElement !== canvas && e.button === 0 && !isCursorClickTool()) {
         canvas.requestPointerLock();
       }
     });
@@ -418,8 +455,9 @@
         if (e.button === 2) btnMask |= 2;
         if (e.button === 1) btnMask |= 4;
         setParam(16, btnMask);
-      } else if (e.target === canvas && (e.button === 2 || e.button === 1)) {
-        /* Forward unlocked RMB/MMB clicks for cursor-aimed stamping, tractor beam, joint severing, & blueprint capture! */
+      } else if (e.target === canvas && (e.button === 2 || e.button === 1 || (e.button === 0 && isCursorClickTool()))) {
+        /* Forward unlocked cursor-aimed clicks (`LMB` on Tool 8 Joint Rigger & Tool 9 Blueprint, plus `RMB`/`MMB` everywhere)! */
+        if (e.button === 0) btnMask |= 1;
         if (e.button === 2) btnMask |= 2;
         if (e.button === 1) btnMask |= 4;
         setParam(16, btnMask);

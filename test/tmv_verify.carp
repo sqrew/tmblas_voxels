@@ -2585,6 +2585,61 @@
                                                           (> vz-pnt 24.0)))))))))
                   "Scale-invariant 6-DOF Tractor Beam grabs DynBody, reels on scroll, scales mass 1.95x mid-air, whips tangentially, & Gravity-Gun punts!")))))
 
+          ;; 22C2. Interactive 2-Click Moving-Body Face-Mating Smoosh & 1-Tap Tractor-Beam Joint Smoosh!
+          (let [sm-sc   (GeodeScene.build)
+                nav-sm  (TmvNavState.default)
+                rb3-0   (DynBody.body (Array.unsafe-nth (GeodeScene.shards &sm-sc) 3))
+                com3-0  @(BlasRigidBody.com-pos rb3-0)
+                ro-c1   (InfinitePos.from-scaled-vec3 &(Vector3.add &com3-0 &(Vector3.init 0.0 0.0 -10.0)) &s-1m)
+                rd-c1   (Vector3.init 0.0 0.0 1.0)
+                ok-c1   (GeodeScene.rig-joint-ray! &sm-sc &ro-c1 &rd-c1 &s-1m false)
+                jp-wp0  (InfinitePos.zero)
+                jp-wn0  (Vector3.init 0.0 1.0 0.0)
+                ok-jp0  (GeodeScene.eval-pending-joint-world! &sm-sc &jp-wp0 &jp-wn0)]
+            (do
+              ;; Let Shard #3 orbit & tumble for 25 frames while Click 1 is latched!
+              (for [mf 0 25]
+                (GeodeScene.step-orbits! &sm-sc 0.016))
+              (let [jp-wp1  (InfinitePos.zero)
+                    jp-wn1  (Vector3.init 0.0 1.0 0.0)
+                    ok-jp1  (GeodeScene.eval-pending-joint-world! &sm-sc &jp-wp1 &jp-wn1)
+                    d-track (Vector3.mag &(InfinitePos.rebase-delta &jp-wp1 &jp-wp0 &s-1m))
+                    ;; Click 2 on the 64m Basalt Geode solid +X/-Z outer flank `(20, 0, -19)` (>30m away from Shard #3)!
+                    ro-c2   (InfinitePos.from-scaled-vec3 &(Vector3.init 20.0 0.0 -38.0) &s-1m)
+                    rd-c2   (Vector3.init 0.0 0.0 1.0)
+                    pk-w    (GeodeScene.pick-ray &sm-sc &ro-c2 &rd-c2 &s-1m TLAS_LAYER_MATTER)
+                    w-pt    @(TmvRayPick.pocket-pt &pk-w)
+                    ok-c2   (GeodeScene.rig-joint-ray! &sm-sc &ro-c2 &rd-c2 &s-1m false)
+                    gp3-s   (BlasDynamics.geometric-center (DynBody.body (Array.unsafe-nth (GeodeScene.shards &sm-sc) 3)))
+                    d-wall  (Vector3.mag &(Vector3.sub &gp3-s &w-pt))
+                    nj-c2   (Array.length (GeodeScene.joints &sm-sc))
+                    ;; Sever Shard #3 free, grab its solid stem center, and 1-tap smoosh it right back onto the Geode wall behind it!
+                    ro-g3   (InfinitePos.from-scaled-vec3 &(Vector3.add &gp3-s &(Vector3.init 0.0 0.0 -8.0)) &s-1m)
+                    cfwd3   (Vector3.normalize &(Vector3.sub &w-pt &(Vector3.add &gp3-s &(Vector3.init 0.0 0.0 -8.0))))
+                    rd-s3   (Vector3.init 0.0 0.0 1.0)
+                    cup3    (Vector3.init 0.0 1.0 0.0)
+                    ok-sev  (GeodeScene.rig-joint-ray! &sm-sc &ro-g3 &rd-s3 &s-1m true)
+                    ok-g3   (GeodeScene.tractor-grab-ray! &sm-sc &nav-sm &ro-g3 &rd-s3 &cup3 &rd-s3 &s-1m)
+                    ok-tsm  (GeodeScene.rig-or-tractor-smoosh-ray! &sm-sc &nav-sm &ro-g3 &cfwd3 &s-1m false)]
+                (do
+                  (for [sf 0 20]
+                    (GeodeScene.step-orbits! &sm-sc 0.016))
+                  (set! state (Test.assert-true &state
+                    (and ok-c1
+                         (and ok-jp0
+                              (and ok-jp1
+                                   (and (> d-track 2.0)
+                                        (and ok-c2
+                                             (and (= nj-c2 1)
+                                                  (and (< d-wall 7.5)
+                                                       (and ok-sev
+                                                            (and ok-g3
+                                                                 (and ok-tsm
+                                                                      (and (not (GeodeScene.tractor-active? &nav-sm))
+                                                                           (and (= (Array.length (GeodeScene.joints &sm-sc)) 1)
+                                                                                (= @(GeodeScene.broken-joint-count &sm-sc) 1)))))))))))))
+                    "Body-local Anchor A tracks orbiting body (>2m), 2-click smooshes onto distant Geode wall (<7.5m), severs, & 1-tap Tractor smoosh welds & releases cleanly!"))))))
+
           ;; 22D. Multi-Hop Telescoping `PyramidBlas64` Pocket Plugs (`16x -> 256x` on `64 m` Geode, 6-DOF Spin Sync, & Lossless LRU Eviction!)
           (let [pl-sc  (GeodeScene.build)
                 pm     @(GeodeScene.pock-macro &pl-sc)
@@ -2641,7 +2696,78 @@
                                                 (and (> t1-m (+ t0-m 0.005))
                                                      (and (< slip-err 0.0000001)
                                                           (< (Double.abs (- t2-m t0-m)) 0.001)))))))
-                            "Telescoping BLAS plugs cascade 2 hops (1m -> 3.9mm = 256x finer), co-rotate with <1e-7m slip on spinning Shard #0, & evict losslessly!"))))))))))
+                            "Telescoping BLAS plugs cascade 2 hops (1m -> 3.9mm = 256x finer), co-rotate with <1e-7m slip on spinning Shard #0, & evict losslessly!"))
+
+                          ;; 22D2. Full Physical Telescoping: Auto-Telescoping Micro-Detonation & Melt Beam,
+                          ;;       6-DOF Pebble + Micro-Water Collision vs Punched Plugs, & `16^3 -> 1` Coarsening Eviction!
+                          (GeodeScene.set-time-dilation-on! &pl-sc false)
+                          (let [s-10cm  (InfiniteScale.from-meters 0.10)
+                                up-y    (Vector3.init 0.0 1.0 0.0)
+                                ro-fl   (InfinitePos.from-scaled-vec3 &(Vector3.init 20.0 0.0 -36.0) &s-1m)
+                                hit-fl0 (TmblasWorld.raycast-pyramids
+                                          (GeodeScene.world &pl-sc) (GeodeScene.blas-list &pl-sc) (GeodeScene.ring-pool &pl-sc)
+                                          &ro-fl &rd-pl &s-1m 60.0 -14.0 20.0 TLAS_LAYER_MATTER)
+                                tfl0    @(TmblasMultiscaleHit.t-ray-scale &hit-fl0)
+                                ok-mdet (GeodeScene.detonate-at-ray! &pl-sc &ro-fl &rd-pl &s-10cm 3.0 false)
+                                hit-md  (TmblasWorld.raycast-pyramids
+                                          (GeodeScene.world &pl-sc) (GeodeScene.blas-list &pl-sc) (GeodeScene.ring-pool &pl-sc)
+                                          &ro-fl &rd-pl &s-1m 60.0 -14.0 20.0 TLAS_LAYER_MATTER)
+                                md-plg? (TmblasPlugs.is-plug? (GeodeScene.plugs &pl-sc) pm @(TmblasMultiscaleHit.inst-id &hit-md))
+                                t-md    @(TmblasMultiscaleHit.t-ray-scale &hit-md)
+                                z-wall  (+ -36.0 t-md)
+                                ro-hb   (InfinitePos.from-scaled-vec3 &(Vector3.init -20.0 0.0 -36.0) &s-1m)
+                                hb1     (GeodeScene.heat-beam-ray! &pl-sc &ro-hb &rd-pl &s-10cm 3.4)
+                                hb2     (GeodeScene.heat-beam-ray! &pl-sc &ro-hb &rd-pl &s-10cm 3.4)
+                                ok-mhb  (and hb1 (and hb2 (GeodeScene.heat-beam-ray! &pl-sc &ro-hb &rd-pl &s-10cm 3.4)))
+                                n-fl-hb (Array.length (GeodeScene.fluids &pl-sc))
+                                hb-fvs  (if (> n-fl-hb 0)
+                                          @(FluidParcel.voxel-size (Array.unsafe-nth (GeodeScene.fluids &pl-sc) (- n-fl-hb 1)))
+                                          1.0)
+                                bc0     @(GeodeScene.bounce-count &pl-sc)
+                                cam-peb (InfinitePos.from-scaled-vec3 &(Vector3.init 20.0 0.0 (- z-wall 1.05)) &s-1m)
+                                ok-peb  (GeodeScene.launch-boulder! &pl-sc &cam-peb &rd-pl &up-y &s-10cm)
+                                peb-di  (- (Array.length (GeodeScene.shards &pl-sc)) 1)
+                                cam-wat (InfinitePos.from-scaled-vec3 &(Vector3.init 20.0 0.16 (- z-wall 0.92)) &s-1m)
+                                ok-wat  (GeodeScene.launch-fluid-glob! &pl-sc &cam-wat &rd-pl &s-10cm PDE_PARCEL_WATER)
+                                wat-fi  (- (Array.length (GeodeScene.fluids &pl-sc)) 1)
+                                max-wh  0]
+                            (do
+                              (for [st 0 22]
+                                (do
+                                  (GeodeScene.step-orbits! &pl-sc 0.016)
+                                  (let [wfp  (Array.unsafe-nth (GeodeScene.fluids &pl-sc) wat-fi)
+                                        oinf [0 0 -1 0]
+                                        wfhd (* 22.0 @(FluidParcel.voxel-size wfp))
+                                        wh   (GeodeScene.project-all-pocket-obstacles! &pl-sc wfp wfhd &oinf)]
+                                    (when (> wh max-wh) (set! max-wh wh)))))
+                              (let [peb-z  @(Vector3.z (BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards &pl-sc) peb-di))))
+                                    bc1    @(GeodeScene.bounce-count &pl-sc)
+                                    wat-fp (Array.unsafe-nth (GeodeScene.fluids &pl-sc) wat-fi)
+                                    wat-z  @(Vector3.z (FluidParcel.pos wat-fp))]
+                                (do
+                                  ;; Stamp a large Sculpted Gold (`mat 7`) mound into the `ro-fl` plug, evict all plugs, & verify parent coarsening!
+                                  (ignore (GeodeScene.carve-telescoping-ray! &pl-sc &ro-fl &rd-pl &s-10cm false 7 8.0))
+                                  (ignore (GeodeScene.carve-telescoping-ray! &pl-sc &ro-fl &rd-pl &s-10cm false 7 8.0))
+                                  (while (> (Array.length (GeodeScene.plugs &pl-sc)) 0)
+                                    (ignore (GeodeScene.evict-lru-plug! &pl-sc)))
+                                  (let [hit-ev (TmblasWorld.raycast-pyramids
+                                                 (GeodeScene.world &pl-sc) (GeodeScene.blas-list &pl-sc) (GeodeScene.ring-pool &pl-sc)
+                                                 &ro-fl &rd-pl &s-1m 60.0 -14.0 20.0 TLAS_LAYER_MATTER)
+                                        ev-mat (Int.bit-and (cinterop-u2i @(TmblasMultiscaleHit.payload &hit-ev)) 255)]
+                                    (set! state (Test.assert-true &state
+                                      (and ok-mdet
+                                           (and ok-mhb
+                                                (and md-plg?
+                                                     (and (< (Double.abs (- t-md tfl0)) 1.15)
+                                                          (and (< hb-fvs 0.03)
+                                                               (and ok-peb
+                                                                    (and (> bc1 bc0)
+                                                                         (and (< peb-z (+ z-wall 0.25))
+                                                                              (and ok-wat
+                                                                                   (and (< wat-z (+ z-wall 0.25))
+                                                                                        (and (> max-wh 0)
+                                                                                             (= ev-mat 7))))))))))))
+                                      "Telescoping plugs auto-spawn on zoomed melt/detonate, bounce 6-DOF pebbles & pool micro-water (0 hole phasing!), & coarsen mat-7 edits on eviction!")))))))))))))))
 
           ;; 22E. Continuous 60-FPS Swept 3D Planar Laser Slicer (`2,150 K` Incandescent Slag Rim + Deferred Trigger-Release Cleavage!)
           (let [ls-sc  (GeodeScene.build)

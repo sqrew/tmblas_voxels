@@ -782,7 +782,19 @@ fn tmv_march_instance(
 }
 
 // Front-to-Back `O(log_8 N)` `80-Byte` `CWBVH8` Priority-Stack World Raymarcher (`ray_flags`: `1u = shadow_only`, `2u = skip_steam`)
-fn tmv_trace_multiscale(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t: f32, max_iters: u32, cone_tan: f32, skip_inst: i32, ray_flags: u32) -> BlasHit {
+// Supports plume-aware Cone-LOD: foreground instances (`t_ent < plume_t`) trace at full crisp `cone_tan`,
+// while background instances behind a dense plume (`t_ent >= plume_t`) widen `cone_tan * plume_cone_mul`!
+fn tmv_trace_multiscale(
+    ro_cam:         vec3<f32>,
+    rd_cam:         vec3<f32>,
+    max_t:          f32,
+    max_iters:      u32,
+    cone_tan:       f32,
+    skip_inst:      i32,
+    ray_flags:      u32,
+    plume_t:        f32,
+    plume_cone_mul: f32
+) -> BlasHit {
     let n_inst  = u32(u.params0.x);
     let num_bvh = u32(u.params2.x);
     var best    = BlasHit(false, max_t, vec3<f32>(0.0, 1.0, 0.0), vec3<i32>(0), 0u, 0u, 1.0, 295.0, 0.0, false, false, 0u, 1.0, 1.0, 0u, 0u);
@@ -814,7 +826,10 @@ fn tmv_trace_multiscale(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t: f32, max_it
                 def_dag_ext = hit_box.y;
                 continue;
             }
-            let sub = tmv_march_instance(leaf_id, inst, ro_cam, rd_cam, t_ent, t_ext, max_iters, cone_tan, ray_flags);
+            let behind_plume = (plume_cone_mul > 1.15) && (t_ent >= plume_t);
+            let eff_cone     = select(cone_tan, cone_tan * plume_cone_mul, behind_plume);
+            let eff_iters    = select(max_iters, max(48u, max_iters / 2u), behind_plume && plume_cone_mul > 2.4);
+            let sub = tmv_march_instance(leaf_id, inst, ro_cam, rd_cam, t_ent, t_ext, eff_iters, eff_cone, ray_flags);
             tot_steps = tot_steps + sub.steps;
             if (sub.hit && sub.t_cam < best.t_cam) {
                 if ((ray_flags & 1u) != 0u) { return sub; }
@@ -827,11 +842,26 @@ fn tmv_trace_multiscale(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t: f32, max_it
         let dinst = tlas_insts[dlid];
         let dext  = min(def_dag_ext, best.t_cam);
         if (dext > 0.001) {
-            let dsub = tmv_march_instance(dlid, dinst, ro_cam, rd_cam, 0.0, dext, max_iters, cone_tan, ray_flags);
-            tot_steps = tot_steps + dsub.steps;
-            if (dsub.hit && dsub.t_cam < best.t_cam) {
-                if ((ray_flags & 1u) != 0u) { return dsub; }
-                best = dsub;
+            let split_dag = (plume_cone_mul > 1.25) && (plume_t > 0.05) && (plume_t + 0.05 < dext);
+            let n_dseg    = select(1u, 2u, split_dag);
+            for (var dseg: u32 = 0u; dseg < n_dseg; dseg = dseg + 1u) {
+                let seg_t0   = select(0.0, plume_t, dseg == 1u);
+                let seg_len  = select(select(dext, plume_t, split_dag), dext - plume_t, dseg == 1u);
+                let seg_ro   = ro_cam + rd_cam * seg_t0;
+                let seg_cone = select(cone_tan, cone_tan * plume_cone_mul * 1.35, dseg == 1u);
+                let seg_iter = select(select(max_iters, min(max_iters, 64u), split_dag),
+                                      select(max_iters, max(48u, max_iters / 2u), plume_cone_mul > 2.4),
+                                      dseg == 1u);
+                var dsub = tmv_march_instance(dlid, dinst, seg_ro, rd_cam, 0.0, seg_len, seg_iter, seg_cone, ray_flags);
+                tot_steps = tot_steps + dsub.steps;
+                if (dsub.hit) {
+                    dsub.t_cam = dsub.t_cam + seg_t0;
+                    if (dsub.t_cam < best.t_cam) {
+                        if ((ray_flags & 1u) != 0u) { return dsub; }
+                        best = dsub;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -1117,7 +1147,7 @@ fn tmv_shade_surface(hit: BlasHit, ro: vec3<f32>, rd: vec3<f32>, cone_tan: f32, 
     var shadow = 1.0;
     if (allow_shadow && u.params0.w > 0.5 && dot(nrm, sun_l) > 0.02) {
         let sh_orig = p_hit + nrm * (vs * 0.72) + sun_l * (vs * 0.22);
-        let sh_hit  = tmv_trace_multiscale(sh_orig, sun_l, 2.0e5, 64u, cone_tan * 2.2, -1, 1u);
+        let sh_hit  = tmv_trace_multiscale(sh_orig, sun_l, 2.0e5, 64u, cone_tan * 2.2, -1, 1u, 2.0e6, 1.0);
         if (sh_hit.hit) { shadow = 0.28; }
     }
 
@@ -1401,13 +1431,16 @@ fn tmv_eval_atmos_step(
     return vec4<f32>(0.0);
 }
 
-// Front-to-back Beer-Lambert composite across all 8 co-moving 6-DOF `AtmosVolume`s along `[0, max_t_cam]`!
-fn tmv_integrate_atmos_vol(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t_cam: f32, mode: i32, frag_xy: vec2<f32>) -> vec4<f32> {
-    var hit_slots: array<u32, 8>;
-    var hit_tent:  array<f32, 8>;
-    var hit_text:  array<f32, 8>;
+// Sorted front-to-back intersection of all 8 co-moving 6-DOF `AtmosVolume` OBBs along `[0, max_t_cam]`
+fn tmv_collect_atmos_hits(
+    ro_cam:    vec3<f32>,
+    rd_cam:    vec3<f32>,
+    max_t_cam: f32,
+    hit_slots: ptr<function, array<u32, 8>>,
+    hit_tent:  ptr<function, array<f32, 8>>,
+    hit_text:  ptr<function, array<f32, 8>>
+) -> u32 {
     var nhit: u32 = 0u;
-
     for (var s: u32 = 0u; s < 8u; s = s + 1u) {
         let abox  = u.atmos_boxes[s];
         let hspan = abox.w;
@@ -1424,19 +1457,125 @@ fn tmv_integrate_atmos_vol(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t_cam: f32,
         let t_ext  = min(max_t_cam, min(tmax3.x, min(tmax3.y, tmax3.z)));
         if (t_ent + 1.0e-5 < t_ext) {
             var ins = nhit;
-            while (ins > 0u && t_ent < hit_tent[ins - 1u]) {
-                hit_slots[ins] = hit_slots[ins - 1u];
-                hit_tent[ins]  = hit_tent[ins - 1u];
-                hit_text[ins]  = hit_text[ins - 1u];
+            while (ins > 0u && t_ent < (*hit_tent)[ins - 1u]) {
+                (*hit_slots)[ins] = (*hit_slots)[ins - 1u];
+                (*hit_tent)[ins]  = (*hit_tent)[ins - 1u];
+                (*hit_text)[ins]  = (*hit_text)[ins - 1u];
                 ins = ins - 1u;
             }
-            hit_slots[ins] = s;
-            hit_tent[ins]  = t_ent;
-            hit_text[ins]  = t_ext;
+            (*hit_slots)[ins] = s;
+            (*hit_tent)[ins]  = t_ent;
+            (*hit_text)[ins]  = t_ext;
             nhit = nhit + 1u;
         }
     }
+    return nhit;
+}
 
+// Fast 1-tap `AtmosVolume` Plume Opacity Scout (`0` trilinear 8-taps, `0` gyroid FBM, `0` duplicate SPIR-V IR!):
+// Returns `vec3<f32>(t_opaque, est_trans, t_plume_lod)`:
+//   x = conservative `t_opaque` depth cap where plume transmittance is guaranteed `< 0.035` (`2.0e6` if non-opaque)
+//   y = conservative transmittance upper bound `[0.0 .. 1.0]` (`1.0` in clear air)
+//   z = ray distance `t_plume_lod` where hazy plume blurring begins (`2.0e6` in clear air; foreground `< z` stays 100% crisp!)
+fn tmv_scout_atmos_plume(ro_cam: vec3<f32>, rd_cam: vec3<f32>, mode: i32) -> vec3<f32> {
+    if (mode == 4) {
+        return vec3<f32>(2.0e6, 1.0, 2.0e6);
+    }
+    var hit_slots: array<u32, 8>;
+    var hit_tent:  array<f32, 8>;
+    var hit_text:  array<f32, 8>;
+    let nhit = tmv_collect_atmos_hits(ro_cam, rd_cam, 2.0e6, &hit_slots, &hit_tent, &hit_text);
+    if (nhit == 0u) {
+        return vec3<f32>(2.0e6, 1.0, 2.0e6);
+    }
+
+    var est_trans = 1.0;
+    var t_opaque  = 2.0e6;
+    var t_lod     = 2.0e6;
+    var i0: u32   = 0u;
+
+    while (i0 < nhit && est_trans >= 0.028) {
+        let seg_t0 = hit_tent[i0];
+        var seg_t1 = hit_text[i0];
+        var min_cw = max(u.atmos_boxes[hit_slots[i0]].w * 0.0625, 1.0e-5);
+        var i1     = i0 + 1u;
+        while (i1 < nhit && hit_tent[i1] < seg_t1) {
+            seg_t1 = max(seg_t1, hit_text[i1]);
+            min_cw = min(min_cw, max(u.atmos_boxes[hit_slots[i1]].w * 0.0625, 1.0e-5));
+            i1     = i1 + 1u;
+        }
+        let seg_len = max(1.0e-5, seg_t1 - seg_t0);
+        let n_steps = clamp(u32(ceil(seg_len / max(min_cw * 1.45, seg_len / 12.0))), 3u, 12u);
+        let dt_cam  = seg_len / f32(n_steps);
+
+        for (var st: u32 = 0u; st < n_steps; st = st + 1u) {
+            let tc = seg_t0 + (f32(st) + 0.5) * dt_cam;
+            var sum_tau = 0.0;
+            for (var k: u32 = i0; k < i1; k = k + 1u) {
+                if (tc < hit_tent[k] || tc > hit_text[k]) { continue; }
+                let slot  = hit_slots[k];
+                let abox  = u.atmos_boxes[slot];
+                let hspan = abox.w;
+                let ploc  = ctlas_quat_rot(u.atmos_irots[slot], (ro_cam + rd_cam * tc) - abox.xyz);
+                let u_rel = ploc / max(hspan, 1.0e-5);
+                let au    = abs(u_rel);
+                let box_m = max(au.x, max(au.y, au.z));
+                if (box_m >= 0.86) { continue; }
+                let qv    = clamp(vec3<i32>(floor((u_rel * 0.5 + vec3<f32>(0.5)) * 32.0)), vec3<i32>(0), vec3<i32>(31));
+                let av    = tmv_read_atmos_cell(slot * 32768u, qv.x, qv.y, qv.z);
+                if (av.pkpa <= 0.25 && av.soot <= 0.02 && av.vapor <= 0.02) { continue; }
+
+                // Conservative lower-bound envelope (accounts for max `+0.13` gyroid billow displacement)
+                let au2   = au * au;
+                let r_obl = pow(dot(au2, au2), 0.25);
+                let obb_w = (1.0 - smoothstep(0.64, 0.96, r_obl + 0.14))
+                          * (1.0 - smoothstep(0.86, 0.985, box_m))
+                          * smoothstep(0.15, 2.0, av.pkpa + (av.soot + av.vapor) * 14.0);
+                if (obb_w <= 0.01) { continue; }
+
+                let hot_s  = smoothstep(340.0, 620.0, av.tkel);
+                let k_soot = (0.14 + 0.24 * hot_s) * clamp(av.soot, 0.0, 2.55);
+                // Check both gyroid extremes (`dome = 0` fire-crease vs `dome = 1` soot-dome) and take `min`!
+                let puf0   = smoothstep(0.20, 0.72, clamp(av.soot * 0.26, 0.0, 0.36));
+                let soot0  = k_soot * 0.58 * puf0;
+                let soot1  = k_soot * 2.68;
+
+                let rho_n  = clamp((av.pkpa * 120.0) / (max(av.tkel, 180.0) * 32.0), 0.0, 1.5);
+                let r_fire = clamp(0.26 + rho_n * 1.10, 0.0, 1.65) * smoothstep(0.35, 12.0, av.pkpa);
+                let cb     = smoothstep(1650.0, 2900.0, av.tkel) * 0.38;
+                let tf0    = clamp((av.tkel * 1.24 - 560.0) / 2100.0, 0.0, 1.28);
+                let tf1    = clamp((av.tkel * (0.26 + 0.98 * cb) - 560.0) / 2100.0, 0.0, 1.28);
+                let fire0  = 0.216 * tf0 * r_fire * 1.20;
+                let fire1  = 0.216 * tf1 * r_fire * (0.28 + 0.92 * cb);
+
+                let vap_m  = 0.052 * clamp(av.vapor, 0.0, 2.55);
+                let sig_m  = (min(soot0 + fire0, soot1 + fire1) + vap_m) * obb_w * 0.78;
+                let cw_s   = max(hspan * 0.0625, 1.0e-5);
+                sum_tau   += min(sig_m * (dt_cam / cw_s), 0.55);
+            }
+            if (sum_tau > 1.0e-4) {
+                let a_s    = 1.0 - exp(-min(sum_tau, 0.55));
+                est_trans *= (1.0 - a_s);
+                if (t_lod >= 1.0e6 && est_trans < 0.68) {
+                    t_lod = tc;
+                }
+                if (est_trans < 0.028) {
+                    t_opaque = min(seg_t1, tc + dt_cam * 1.35);
+                    break;
+                }
+            }
+        }
+        i0 = i1;
+    }
+    return vec3<f32>(t_opaque, est_trans, t_lod);
+}
+
+// Front-to-back Beer-Lambert composite across all 8 co-moving 6-DOF `AtmosVolume`s along `[0, max_t_cam]`!
+fn tmv_integrate_atmos_vol(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t_cam: f32, mode: i32, frag_xy: vec2<f32>) -> vec4<f32> {
+    var hit_slots: array<u32, 8>;
+    var hit_tent:  array<f32, 8>;
+    var hit_text:  array<f32, 8>;
+    let nhit = tmv_collect_atmos_hits(ro_cam, rd_cam, max_t_cam, &hit_slots, &hit_tent, &hit_text);
     if (nhit == 0u) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
@@ -1470,12 +1609,15 @@ fn tmv_integrate_atmos_vol(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t_cam: f32,
             n_steps = clamp(u32(ceil(seg_len / dt_cam)), 1u, max_st);
         }
 
+        // Front shell (`tot_trans >= 0.36`) steps at full crisp `dt_cam`; deep murky interior widens stride up to `2.2x`!
+        var tc = seg_t0 + (0.15 + 0.70 * jit) * dt_cam;
         for (var st: u32 = 0u; st < n_steps; st = st + 1u) {
-            let tc = seg_t0 + (f32(st) + 0.15 + 0.70 * jit) * dt_cam;
             if (tc > seg_t1) { break; }
-            let ds = min(dt_cam, seg_t1 - seg_t0);
-            var sum_emi = vec3<f32>(0.0);
-            var sum_tau = 0.0;
+            let stride_mul = select(1.0, select(1.55, 2.20, tot_trans < 0.16), tot_trans < 0.36 && mode != 4);
+            let cur_dt     = dt_cam * stride_mul;
+            let ds         = min(cur_dt, seg_t1 - max(seg_t0, tc - 0.5 * cur_dt));
+            var sum_emi    = vec3<f32>(0.0);
+            var sum_tau    = 0.0;
             for (var k: u32 = i0; k < i1; k = k + 1u) {
                 if (tc >= hit_tent[k] && tc <= hit_text[k]) {
                     let ev = tmv_eval_atmos_step(hit_slots[k], tc, ds, ro_cam, rd_cam, mode);
@@ -1491,6 +1633,7 @@ fn tmv_integrate_atmos_vol(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t_cam: f32,
                 tot_trans *= (1.0 - a_s);
                 if (tot_trans < 0.04) { break; }
             }
+            tc = tc + cur_dt;
         }
         i0 = i1;
     }
@@ -1504,50 +1647,63 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let cone_tan = max(0.00025, u.params2.y);
     let rd       = normalize(u.cam_fwd.xyz + in.ndc.x * aspect * tan_fov * u.cam_rgt.xyz + in.ndc.y * tan_fov * u.cam_up.xyz);
     let ro       = vec3<f32>(0.0, 0.0, 0.0);
+    let mode     = i32(round(u.params0.z));
 
-    let hit  = tmv_trace_multiscale(ro, rd, 2.0e6, 200u, cone_tan, -1, 0u);
-    let mode = i32(round(u.params0.z));
+    // Pre-scout `AtmosVolume` plumes (`0` overhead in clear air!) to depth-cap primary/secondary rays at `t_opaque`
+    // and widen Cone-LOD behind dense fireballs without softening crisp foreground SDF silhouettes!
+    let plume       = tmv_scout_atmos_plume(ro, rd, mode);
+    let t_opaque    = plume.x;
+    let plume_trans = plume.y;
+    let t_plume_lod = plume.z;
+    let bg_cone_mul = 1.0 + 3.8 * smoothstep(0.66, 0.05, plume_trans);
+
+    let hit = tmv_trace_multiscale(ro, rd, t_opaque, 200u, cone_tan, -1, 0u, t_plume_lod, bg_cone_mul);
 
     var final_c   = vec3<f32>(0.0);
-    var atmos_max = 2.0e6;
+    var atmos_max = t_opaque;
 
     if (!hit.hit) {
-        final_c = tmv_sky_and_core_halo(rd, 2.0e6);
+        final_c = select(tmv_sky_bg(rd), tmv_sky_and_core_halo(rd, t_opaque), plume_trans >= 0.04);
     } else {
-        atmos_max    = hit.t_cam;
-        let is_water = ((mode == 0 || mode == 4) && hit.phase == 1u && hit.mat_id == 9u);
-        let is_steam = ((mode == 0 || mode == 4) && hit.phase == 2u);
+        atmos_max       = hit.t_cam;
+        let behind_haze = (hit.t_cam > t_plume_lod);
+        let is_water    = ((mode == 0 || mode == 4) && hit.phase == 1u && hit.mat_id == 9u);
+        let is_steam    = ((mode == 0 || mode == 4) && hit.phase == 2u);
 
         // Unified secondary raymarch + single `tmv_shade_surface` call site (halves SPIR-V IR & Polaris VGPR pressure!)
         var shade_hit  = hit;
         var shade_ro   = ro;
         var shade_rd   = rd;
-        var shade_cone = cone_tan;
-        var allow_sh   = true;
+        var shade_cone = select(cone_tan, cone_tan * bg_cone_mul, behind_haze);
+        var allow_sh   = !(behind_haze && plume_trans < 0.24);
         var t_bg0      = 0.0;
 
         if (is_water || is_steam) {
-            var sec_steps: u32 = 120u;
-            var sec_skip:  i32 = -1;
-            var sec_flags: u32 = 2u;
-            if (is_water) {
-                let vs_w   = max(1.0e-6, hit.eff_vs);
-                t_bg0      = hit.t_cam + vs_w * 0.05;
-                shade_ro   = ro + rd * t_bg0;
-                shade_rd   = normalize(rd - hit.world_nrm * 0.10);
-                shade_cone = cone_tan * 1.35;
-                sec_steps  = 128u;
-                sec_skip   = i32(hit.inst_idx);
-                sec_flags  = 0u;
+            if (behind_haze && plume_trans < 0.18) {
+                shade_hit.hit = false;
             } else {
-                let vs_st  = max(1.0e-6, hit.eff_vs);
-                t_bg0      = max(0.0, hit.t_cam - vs_st * 0.04);
-                shade_ro   = ro + rd * t_bg0;
-                shade_rd   = rd;
-                shade_cone = cone_tan * 1.3;
+                var sec_steps: u32 = 120u;
+                var sec_skip:  i32 = -1;
+                var sec_flags: u32 = 2u;
+                if (is_water) {
+                    let vs_w   = max(1.0e-6, hit.eff_vs);
+                    t_bg0      = hit.t_cam + vs_w * 0.05;
+                    shade_ro   = ro + rd * t_bg0;
+                    shade_rd   = normalize(rd - hit.world_nrm * 0.10);
+                    shade_cone = shade_cone * 1.35;
+                    sec_steps  = 128u;
+                    sec_skip   = i32(hit.inst_idx);
+                    sec_flags  = 0u;
+                } else {
+                    let vs_st  = max(1.0e-6, hit.eff_vs);
+                    t_bg0      = max(0.0, hit.t_cam - vs_st * 0.04);
+                    shade_ro   = ro + rd * t_bg0;
+                    shade_rd   = rd;
+                    shade_cone = shade_cone * 1.3;
+                }
+                let sec_max_t = select(2.0e6, max(0.05, t_opaque * 1.15 - t_bg0), t_opaque < 1.0e6);
+                shade_hit = tmv_trace_multiscale(shade_ro, shade_rd, sec_max_t, sec_steps, shade_cone, sec_skip, sec_flags, max(0.0, t_plume_lod - t_bg0), bg_cone_mul);
             }
-            shade_hit = tmv_trace_multiscale(shade_ro, shade_rd, 2.0e6, sec_steps, shade_cone, sec_skip, sec_flags);
-            allow_sh  = true;
         }
 
         var surf_col  = tmv_shade_surface(shade_hit, shade_ro, shade_rd, shade_cone, allow_sh);
@@ -1557,7 +1713,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (is_water) {
             // Single-Pass Refractive / Beer-Lambert Translucent Liquid Water (`phase == 1 && mat_id == 9`)!
             let w_inst  = tlas_insts[hit.inst_idx];
-            let t_bg_w  = select(2.0e6, t_bg0 + shade_hit.t_cam, shade_hit.hit);
+            let t_bg_w  = select(t_opaque, min(t_opaque, t_bg0 + shade_hit.t_cam), shade_hit.hit);
             atmos_max   = t_bg_w;
             eff_t_fog   = select(hit.t_cam, t_bg_w, shade_hit.hit);
             let tau     = clamp(tmv_measure_fluid_slab(w_inst, ro, shade_rd, hit.t_cam, t_bg_w), 0.30, 18.0);
@@ -1575,7 +1731,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else if (is_steam) {
             // Beer-Lambert 3D Gyroid Cauliflower Volfog Steam Plume (`phase == 2`, `mat_id == 11`)!
             let s_inst  = tlas_insts[hit.inst_idx];
-            let t_bg_c  = select(2.0e6, t_bg0 + shade_hit.t_cam, shade_hit.hit);
+            let t_bg_c  = select(t_opaque, min(t_opaque, t_bg0 + shade_hit.t_cam), shade_hit.hit);
             atmos_max   = t_bg_c;
             eff_t_fog   = select(hit.t_cam, t_bg_c, shade_hit.hit);
             var st_nrm  = hit.world_nrm;

@@ -118,46 +118,63 @@
         (when (heat-fluid-parcel-on-ray! sc ray-origin ray-dir cam-scale t-max 3.4 640.0 0.0 0.0 0.0)
           (set! f-ok? true))
 
-        ;; 2. Heat & melt the Solid `PyramidBlas64` behind/under the beam (occluded by closer Menger pillars)!
+        ;; 2. Heat & melt the Solid `PyramidBlas64` behind/under the beam (auto-telescoping into `16x..16.7Mx` `TelescopingPlug`s when zoomed in)!
         (if (or mng? (not @(TmvRayPick.hit &pk)))
           (or f-ok? mng?)
-          (let [pid     @(TmvRayPick.pocket-id &pk)
-                iid     @(TmvRayPick.inst-id &pk)
-                raw-bid @(TmvRayPick.blas-id &pk)
-                hvox    (TmvRayPick.vox &pk)
-                bid     (ensure-unique-blas! sc pid iid raw-bid)
-                pock    (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
-                s-rat   (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock))
-                svs     (max (Double.pow 10.0 -290.0)
-                             @(TlasEntry.voxel-size (Array.unsafe-nth (TlasIndex.entries (TmblasPocket.tlas pock)) iid)))
-                zrat    (/ s-rat svs)
-                z-mul   (if (< zrat 0.5)
-                          (Double.clamp 0.40 1.0 (* 2.0 zrat))
-                          (if (> zrat 9.0)
-                            (Double.clamp 1.0 2.2 (/ zrat 9.0))
-                            1.0))
-                blas    (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
-                pool    (GeodeScene.ring-pool sc)
-                dm      @(PyramidBlas64.dim blas)
-                bd      @(PyramidBlas64.bdim blas)
-                rad     (Double.clamp 1.6 10.0 (* brush-rad-vox z-mul))
-                ext-r   (+ rad 1.25)
-                cx      (+ (Double.from-int @(Vector3.x hvox)) 0.5)
-                cy      (+ (Double.from-int @(Vector3.y hvox)) 0.5)
-                cz      (+ (Double.from-int @(Vector3.z hvox)) 0.5)
-                r2      (* rad rad)
-                x0      (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cx ext-r))))
-                x1      (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cx ext-r))))
-                y0      (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cy ext-r))))
-                y1      (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cy ext-r))))
-                z0      (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cz ext-r))))
-                z1      (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cz ext-r))))
-                z-u32   (Uint32.from-long 0l)
-                melted  0
-                sum-vx  0.0
-                sum-vy  0.0
-                sum-vz  0.0]
+          (let [pid       @(TmvRayPick.pocket-id &pk)
+                hit-iid   @(TmvRayPick.inst-id &pk)
+                hvox      (TmvRayPick.vox &pk)
+                pock0     (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                s-rat     (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock0))
+                hit-vs    (max (Double.pow 10.0 -290.0)
+                               @(TlasEntry.voxel-size (Array.unsafe-nth (TlasIndex.entries (TmblasPocket.tlas pock0)) hit-iid)))
+                rad-pock  (* (* 0.45 (Double.clamp 0.8 8.0 brush-rad-vox)) s-rat)
+                loc-hit   @(TmvRayPick.pocket-pt &pk)
+                tele?     (< rad-pock (* 0.85 hit-vs))
+                iid       (if tele?
+                            (descend-or-spawn-telescoping-plug! sc pid hit-iid &loc-hit rad-pock ray-origin ray-dir cam-scale)
+                            hit-iid)
+                is-plug?  (TmblasPlugs.is-plug? (GeodeScene.plugs sc) pid iid)
+                root-iid  (TmblasPlugs.resolve-root-inst (GeodeScene.plugs sc) pid iid)
+                pock      (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                tent      @(Array.unsafe-nth (TlasIndex.entries (TmblasPocket.tlas pock)) iid)
+                raw-bid   @(TlasEntry.blas-id &tent)
+                bid       (ensure-unique-blas! sc pid iid raw-bid)
+                svs       (max (Double.pow 10.0 -290.0) @(TlasEntry.voxel-size &tent))
+                zrat      (/ s-rat svs)
+                z-mul     (if (< zrat 0.5)
+                            (Double.clamp 0.40 1.0 (* 2.0 zrat))
+                            (if (> zrat 9.0)
+                              (Double.clamp 1.0 2.2 (/ zrat 9.0))
+                              1.0))
+                blas      (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+                pool      (GeodeScene.ring-pool sc)
+                dm        @(PyramidBlas64.dim blas)
+                bd        @(PyramidBlas64.bdim blas)
+                rad       (if tele?
+                            (Double.clamp 1.6 10.5 (/ rad-pock svs))
+                            (Double.clamp 1.6 10.0 (* brush-rad-vox z-mul)))
+                ext-r     (+ rad 1.25)
+                tirot     (Quaternion.conjugate (TlasEntry.rot &tent))
+                rel-h     (Quaternion.rotate &tirot &(Vector3.sub &loc-hit (TlasEntry.pos &tent)))
+                cx        (if tele? (+ (/ @(Vector3.x &rel-h) svs) 32.0) (+ (Double.from-int @(Vector3.x hvox)) 0.5))
+                cy        (if tele? (+ (/ @(Vector3.y &rel-h) svs) 32.0) (+ (Double.from-int @(Vector3.y hvox)) 0.5))
+                cz        (if tele? (+ (/ @(Vector3.z &rel-h) svs) 32.0) (+ (Double.from-int @(Vector3.z hvox)) 0.5))
+                r2        (* rad rad)
+                x0        (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cx ext-r))))
+                x1        (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cx ext-r))))
+                y0        (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cy ext-r))))
+                y1        (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cy ext-r))))
+                z0        (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cz ext-r))))
+                z1        (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cz ext-r))))
+                z-u32     (Uint32.from-long 0l)
+                melted    0
+                sum-vx    0.0
+                sum-vy    0.0
+                sum-vz    0.0]
             (do
+              (when is-plug?
+                (TmblasPlugs.mark-edited! (GeodeScene.plugs sc) pid iid))
               (Array.aset! (GeodeScene.blas-therm sc) bid true)
               (for [vz z0 (+ z1 1)]
                 (for [vy y0 (+ y1 1)]
@@ -204,9 +221,11 @@
                       p-nrm  (TmvRayPick.pocket-nrm &pk)
                       m-base (TlasIndex.local-voxel->world tlas iid &mv-loc)
                       m-wpos (Vector3.add &m-base &(Vector3.mul p-nrm (* 0.70 s-vs)))
-                      d-idx  (find-dyn-body-idx sc pid iid)
+                      d-idx  (find-dyn-body-idx sc pid root-iid)
                       m-vel  (if (>= d-idx 0)
-                               @(BlasRigidBody.vel (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) d-idx)))
+                               (let [rbody (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) d-idx))
+                                     rarm  (Vector3.sub &m-wpos (BlasRigidBody.com-pos rbody))]
+                                 (Vector3.add (BlasRigidBody.vel rbody) &(Vector3.cross (BlasRigidBody.omega rbody) &rarm)))
                                (Vector3.init 0.0 0.0 0.0))
                       fed?   false]
                   (do
@@ -222,7 +241,7 @@
                             (let [gx   (Double.clamp 5.0 26.0 (+ (/ (- @(Vector3.x &m-wpos) @(Vector3.x (FluidParcel.pos fp2))) fvs2) 16.0))
                                   gy   (Double.clamp 5.0 26.0 (+ (/ (- @(Vector3.y &m-wpos) @(Vector3.y (FluidParcel.pos fp2))) fvs2) 16.0))
                                   gz   (Double.clamp 5.0 26.0 (+ (/ (- @(Vector3.z &m-wpos) @(Vector3.z (FluidParcel.pos fp2))) fvs2) 16.0))
-                                  vrat (/ s-vs (max 0.0000001 fvs2))
+                                  vrat (/ s-vs (max (Double.pow 10.0 -290.0) fvs2))
                                   ncel (* (Double.from-int melted) (* vrat (* vrat vrat)))
                                   rad2 (Double.clamp 0.65 3.4 (* 0.58 (Double.pow ncel 0.3333)))
                                   z3   (Vector3.init 0.0 0.0 0.0)
@@ -251,25 +270,27 @@
                           (PdeParcelGrid.stamp-sphere! &ng 16.0 16.0 16.0 rad2 PDE_PARCEL_MAGMA 1760.0 &z3)
                           (ignore (spawn-fluid-parcel-from-grid! sc pid &m-wpos &m-vel f-vs ng)))))
 
-                    ;; Melting completely through a solid stem physically snaps it in 6-DOF!
-                    (let [frc0 @(GeodeScene.fracture-count sc)]
-                      (do
-                        (handle-post-carve-fracture! sc pid iid bid)
-                        (when (/= @(GeodeScene.fracture-count sc) frc0)
-                          (GeodeScene.set-pool-dirty! sc true))))
-                    (TmblasWorld.refresh-blas-moments!
-                      (GeodeScene.world sc) bid (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
-                    (let [di2 (find-dyn-body-idx sc pid iid)]
-                      (when (>= di2 0)
-                        (refresh-material-body-inertia!
-                          sc (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di2)) bid)))
-                    (TmblasWorld.propagate-fields! (GeodeScene.world sc)))))
+                    ;; Melting completely through a solid stem or plug micro-arch physically snaps it in 6-DOF!
+                    (if is-plug?
+                      (ignore (sever-plug-islands! sc pid iid))
+                      (let [frc0 @(GeodeScene.fracture-count sc)]
+                        (do
+                          (handle-post-carve-fracture! sc pid iid bid)
+                          (when (/= @(GeodeScene.fracture-count sc) frc0)
+                            (GeodeScene.set-pool-dirty! sc true))
+                          (when (> (PyramidBlas64.count-solid-capped (Array.unsafe-nth (GeodeScene.blas-list sc) bid) 1) 0)
+                            (do
+                              (TmblasWorld.refresh-blas-moments!
+                                (GeodeScene.world sc) bid (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
+                              (let [di2 (find-dyn-body-idx sc pid iid)]
+                                (when (>= di2 0)
+                                  (refresh-material-body-inertia!
+                                    sc (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di2)) bid)))))
+                          (TmblasWorld.propagate-fields! (GeodeScene.world sc))))))))
 
-              (let [loc-h (TmvRayPick.pocket-pt &pk)]
-                (do
-                  (wake-fluids-and-bodies-near! sc pid loc-h (* rad 2.5))
-                  (when (> melted 0)
-                    (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS @(TmvRayPick.root-iid &pk) loc-h (* rad 3.0)))))
+              (wake-fluids-and-bodies-near! sc pid &loc-hit (* (* rad svs) 2.5))
+              (when (> melted 0)
+                (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS root-iid &loc-hit (* (* rad svs) 3.0)))
               (Array.aset! (GeodeScene.blas-dirty sc) bid true)
               (if @(GeodeScene.pool-dirty sc)
                 (sync-merged-headers! sc)
@@ -1065,29 +1086,35 @@
                 (ignore exp?)
                 (ignore (SdfBaker.sculpt-sphere-sdf! blas pool cx cy cz rad carve? stamp-mat &box6))
 
-                ;; Check for topological cleavage (`BlasFracture`) + tight-fit `2x..8x` SDF upsampling when carving!
-                (let [frc0 @(GeodeScene.fracture-count sc)]
+                (if (TmblasPlugs.is-plug? (GeodeScene.plugs sc) pid iid)
                   (do
+                    (TmblasPlugs.mark-edited! (GeodeScene.plugs sc) pid iid)
                     (when carve?
-                      (handle-post-carve-fracture! sc pid iid bid))
-                    (when (/= @(GeodeScene.fracture-count sc) frc0)
-                      (GeodeScene.set-pool-dirty! sc true))))
-
-                ;; Refresh live `MLAS` multipoles & 6-DOF inertia on `(pid, iid)` if non-empty!
-                (when (> (PyramidBlas64.count-solid-capped (Array.unsafe-nth (GeodeScene.blas-list sc) bid) 1) 0)
+                      (ignore (sever-plug-islands! sc pid iid))))
                   (do
-                    (TmblasWorld.refresh-blas-moments!
-                      (GeodeScene.world sc) bid (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
-                    (let [di (find-dyn-body-idx sc pid iid)]
-                      (when (>= di 0)
-                        (refresh-material-body-inertia!
-                          sc (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di)) bid)))))
-                (TmblasWorld.propagate-fields! (GeodeScene.world sc))
+                    ;; Check for topological cleavage (`BlasFracture`) + tight-fit `2x..8x` SDF upsampling when carving!
+                    (let [frc0 @(GeodeScene.fracture-count sc)]
+                      (do
+                        (when carve?
+                          (handle-post-carve-fracture! sc pid iid bid))
+                        (when (/= @(GeodeScene.fracture-count sc) frc0)
+                          (GeodeScene.set-pool-dirty! sc true))))
+
+                    ;; Refresh live `MLAS` multipoles & 6-DOF inertia on `(pid, iid)` if non-empty!
+                    (when (> (PyramidBlas64.count-solid-capped (Array.unsafe-nth (GeodeScene.blas-list sc) bid) 1) 0)
+                      (do
+                        (TmblasWorld.refresh-blas-moments!
+                          (GeodeScene.world sc) bid (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
+                        (let [di (find-dyn-body-idx sc pid iid)]
+                          (when (>= di 0)
+                            (refresh-material-body-inertia!
+                              sc (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di)) bid)))))
+                    (TmblasWorld.propagate-fields! (GeodeScene.world sc))))
 
                 (let [loc-h (TmvRayPick.pocket-pt pk)]
                   (do
-                    (wake-fluids-and-bodies-near! sc pid loc-h (* rad 2.5))
-                    (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS @(TmvRayPick.root-iid pk) loc-h (* rad 3.0))))
+                    (wake-fluids-and-bodies-near! sc pid loc-h (* (* rad svs) 2.5))
+                    (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS @(TmvRayPick.root-iid pk) loc-h (* (* rad svs) 3.0))))
                 (Array.aset! (GeodeScene.blas-dirty sc) bid true)
                 (if @(GeodeScene.pool-dirty sc)
                   (sync-merged-headers! sc)
@@ -1107,127 +1134,141 @@
       (sculpt-ray-from-pick! sc &pk cam-scale carve? stamp-mat brush-rad-vox)))
 
   ;; Material-selective blast cratering (`carp-pde` `mat-lut` `tensile_scale`: Crystal 0.45 shatters 1.42x wide,
-  ;; Basalt 0.85 craters + glows 2,200 K incandescent, Gold 1.80 girders resist at 0.52x!) + 6-DOF topological fracture!
+  ;; Basalt 0.85 craters + glows 2,200 K incandescent, Gold 1.80 girders resist at 0.52x!) + 6-DOF / Plug spall fracture!
   (defn blast-crater-on-pyramid-inst! [sc pid iid raw-bid sgpos srot svs loc-pt rad-world scorch-temp-k min-fracture-voxels]
     (let [tiny    (Double.pow 10.0 -300.0)
           inv-s   (/ 1.0 (max tiny svs))
-          isrot   (Quaternion.conjugate srot)
-          sloc    (Quaternion.rotate &isrot &(Vector3.sub loc-pt sgpos))
-          raw-bls (Array.unsafe-nth (GeodeScene.blas-list sc) raw-bid)
-          dm0     @(PyramidBlas64.dim raw-bls)
-          dm-f0   (* 0.5 (Double.from-int dm0))
-          cx      (+ (* @(Vector3.x &sloc) inv-s) dm-f0)
-          cy      (+ (* @(Vector3.y &sloc) inv-s) dm-f0)
-          cz      (+ (* @(Vector3.z &sloc) inv-s) dm-f0)
-          rad-v   (Double.clamp 1.8 11.5 (* rad-world inv-s))
-          ext-r   (+ (* rad-v 1.44) 2.15)
-          dm-d    (Double.from-int dm0)]
-      (if (or (< (+ cx ext-r) 0.0) (or (> (- cx ext-r) dm-d)
-              (or (< (+ cy ext-r) 0.0) (or (> (- cy ext-r) dm-d)
-                  (or (< (+ cz ext-r) 0.0) (> (- cz ext-r) dm-d))))))
+          raw-rv  (* rad-world inv-s)]
+      ;; Skip coarse parent bodies when `rad-world < 0.80 * svs` (handed off to a `16x..4,096x` finer `TelescopingPlug`!)
+      (if (< raw-rv 0.80)
         false
-        (let [bid       (ensure-unique-blas! sc pid iid raw-bid)
-              blas      (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
-              pool      (GeodeScene.ring-pool sc)
-              lut       (PdeGrid.mat-lut (GeodeScene.pde-grid sc))
-              dm        @(PyramidBlas64.dim blas)
-              bd        @(PyramidBlas64.bdim blas)
-              z-u32     (Uint32.from-long 0l)
-              x0        (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cx ext-r))))
-              x1        (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cx ext-r))))
-              y0        (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cy ext-r))))
-              y1        (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cy ext-r))))
-              z0        (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cz ext-r))))
-              z1        (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cz ext-r))))
-              hit?      false
-              scorched? false]
-          (do
-            (for [vz z0 (+ z1 1)]
-              (for [vy y0 (+ y1 1)]
-                (for [vx x0 (+ x1 1)]
-                  (let [curw (PyramidBlas64.get-u32 blas pool vx vy vz)]
-                    (when (not (Uint32.= curw z-u32))
-                      (let [dx      (- (+ (Double.from-int vx) 0.5) cx)
-                            dy      (- (+ (Double.from-int vy) 0.5) cy)
-                            dz      (- (+ (Double.from-int vz) 0.5) cz)
-                            dist    (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz))))
-                            c-mat   (Int.bit-and (cinterop-u2i curw) 255)
-                            tensile (max 0.25 (cinterop-f2d @(Array.unsafe-nth lut (+ (* c-mat 4) 2))))
-                            eff-r   (* rad-v (Double.clamp 0.52 1.42 (/ 0.92 tensile)))
-                            dsph    (- dist eff-r)]
-                        (when (<= dsph 2.05)
-                          (let [d-old   (cblas-get-voxel-sdf curw)
-                                neg-s   (- 0.0 dsph)
-                                h-c     (Double.clamp 0.0 1.0 (+ 0.5 (* 0.5 (/ (- neg-s d-old) 0.32))))
-                                d-carve (+ (+ (* d-old (- 1.0 h-c)) (* neg-s h-c))
-                                           (* 0.32 (* h-c (- 1.0 h-c))))
-                                d-new   (if (<= dsph 1.25) (max d-old d-carve) d-old)]
-                            (if (> d-new 1.20)
-                              (when (> (PyramidBlas64.clear-u32! blas pool vx vy vz) 0)
-                                (set! hit? true))
-                              (let [old-tk (cblas-get-voxel-temp-k curw)
-                                    old-dq (cblas-get-voxel-damage-q5 curw)
-                                    rim-u  (Double.clamp 0.0 1.0 (/ (max 0.0 dsph) 2.05))
-                                    t-rim  (+ 300.0 (* (- scorch-temp-k 300.0) (- 1.0 (* rim-u rim-u))))
-                                    t-cap  (if (<= d-new 0.0)
-                                             (max 900.0 (- (material-tmelt-k sc c-mat) 30.0))
-                                             3600.0)
-                                    new-tk (min t-cap (max old-tk t-rim))]
-                                (when (or (> d-new (+ d-old 0.002)) (> new-tk (+ old-tk 12.0)))
-                                  (do
-                                    (set! hit? true)
-                                    (when (> new-tk 360.0) (set! scorched? true))
-                                    (PyramidBlas64.set-u32!
-                                      blas pool vx vy vz
-                                      (cblas-set-voxel-damage-q5
-                                        (cblas-pack-solid-sdf-word c-mat (max -1.25 d-new) new-tk)
-                                        old-dq)
-                                      (<= d-new 0.0) false)))))))))))))
-            (when hit?
+        (let [isrot   (Quaternion.conjugate srot)
+              sloc    (Quaternion.rotate &isrot &(Vector3.sub loc-pt sgpos))
+              raw-bls (Array.unsafe-nth (GeodeScene.blas-list sc) raw-bid)
+              dm0     @(PyramidBlas64.dim raw-bls)
+              dm-f0   (* 0.5 (Double.from-int dm0))
+              cx      (+ (* @(Vector3.x &sloc) inv-s) dm-f0)
+              cy      (+ (* @(Vector3.y &sloc) inv-s) dm-f0)
+              cz      (+ (* @(Vector3.z &sloc) inv-s) dm-f0)
+              rad-v   (Double.clamp 1.8 11.5 raw-rv)
+              ext-r   (+ (* rad-v 1.44) 2.15)
+              dm-d    (Double.from-int dm0)]
+          (if (or (< (+ cx ext-r) 0.0) (or (> (- cx ext-r) dm-d)
+                  (or (< (+ cy ext-r) 0.0) (or (> (- cy ext-r) dm-d)
+                      (or (< (+ cz ext-r) 0.0) (> (- cz ext-r) dm-d))))))
+            false
+            (let [is-plug?  (TmblasPlugs.is-plug? (GeodeScene.plugs sc) pid iid)
+                  root-iid  (TmblasPlugs.resolve-root-inst (GeodeScene.plugs sc) pid iid)
+                  bid       (ensure-unique-blas! sc pid iid raw-bid)
+                  blas      (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+                  pool      (GeodeScene.ring-pool sc)
+                  lut       (PdeGrid.mat-lut (GeodeScene.pde-grid sc))
+                  dm        @(PyramidBlas64.dim blas)
+                  bd        @(PyramidBlas64.bdim blas)
+                  z-u32     (Uint32.from-long 0l)
+                  x0        (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cx ext-r))))
+                  x1        (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cx ext-r))))
+                  y0        (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cy ext-r))))
+                  y1        (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cy ext-r))))
+                  z0        (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cz ext-r))))
+                  z1        (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cz ext-r))))
+                  hit?      false
+                  scorched? false]
               (do
-                (when scorched?
-                  (Array.aset! (GeodeScene.blas-therm sc) bid true))
-                (ignore (PyramidBlas64.fold-or-free-box!
-                          (Array.unsafe-nth (GeodeScene.blas-list sc) bid) pool
-                          (/ x0 4) (+ (/ x1 4) 1) (/ y0 4) (+ (/ y1 4) 1) (/ z0 4) (+ (/ z1 4) 1)))
-                (when (> min-fracture-voxels 0)
-                  (let [frc0 @(GeodeScene.fracture-count sc)]
-                    (do
-                      (handle-post-carve-fracture-ex! sc pid iid bid min-fracture-voxels (= min-fracture-voxels 1))
-                      (when (/= @(GeodeScene.fracture-count sc) frc0)
-                        (GeodeScene.set-pool-dirty! sc true)))))
-                (when (> @(BlasMassProps.voxel-count
-                           &(BlasInertia.from-pyramid (Array.unsafe-nth (GeodeScene.blas-list sc) bid) true 1.0 1.0)) 0l)
+                (for [vz z0 (+ z1 1)]
+                  (for [vy y0 (+ y1 1)]
+                    (for [vx x0 (+ x1 1)]
+                      (let [curw (PyramidBlas64.get-u32 blas pool vx vy vz)]
+                        (when (not (Uint32.= curw z-u32))
+                          (let [dx      (- (+ (Double.from-int vx) 0.5) cx)
+                                dy      (- (+ (Double.from-int vy) 0.5) cy)
+                                dz      (- (+ (Double.from-int vz) 0.5) cz)
+                                dist    (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz))))
+                                c-mat   (Int.bit-and (cinterop-u2i curw) 255)
+                                tensile (max 0.25 (cinterop-f2d @(Array.unsafe-nth lut (+ (* c-mat 4) 2))))
+                                eff-r   (* rad-v (Double.clamp 0.52 1.42 (/ 0.92 tensile)))
+                                dsph    (- dist eff-r)]
+                            (when (<= dsph 2.05)
+                              (let [d-old   (cblas-get-voxel-sdf curw)
+                                    neg-s   (- 0.0 dsph)
+                                    h-c     (Double.clamp 0.0 1.0 (+ 0.5 (* 0.5 (/ (- neg-s d-old) 0.32))))
+                                    d-carve (+ (+ (* d-old (- 1.0 h-c)) (* neg-s h-c))
+                                               (* 0.32 (* h-c (- 1.0 h-c))))
+                                    d-new   (if (<= dsph 1.25) (max d-old d-carve) d-old)]
+                                (if (> d-new 1.20)
+                                  (when (> (PyramidBlas64.clear-u32! blas pool vx vy vz) 0)
+                                    (set! hit? true))
+                                  (let [old-tk (cblas-get-voxel-temp-k curw)
+                                        old-dq (cblas-get-voxel-damage-q5 curw)
+                                        rim-u  (Double.clamp 0.0 1.0 (/ (max 0.0 dsph) 2.05))
+                                        t-rim  (+ 300.0 (* (- scorch-temp-k 300.0) (- 1.0 (* rim-u rim-u))))
+                                        t-cap  (if (<= d-new 0.0)
+                                                 (max 900.0 (- (material-tmelt-k sc c-mat) 30.0))
+                                                 3600.0)
+                                        new-tk (min t-cap (max old-tk t-rim))]
+                                    (when (or (> d-new (+ d-old 0.002)) (> new-tk (+ old-tk 12.0)))
+                                      (do
+                                        (set! hit? true)
+                                        (when (> new-tk 360.0) (set! scorched? true))
+                                        (PyramidBlas64.set-u32!
+                                          blas pool vx vy vz
+                                          (cblas-set-voxel-damage-q5
+                                            (cblas-pack-solid-sdf-word c-mat (max -1.25 d-new) new-tk)
+                                            old-dq)
+                                          (<= d-new 0.0) false)))))))))))))
+                (when hit?
                   (do
-                    (TmblasWorld.refresh-blas-moments!
-                      (GeodeScene.world sc) bid (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
-                    (let [di2 (find-dyn-body-idx sc pid iid)]
-                      (when (>= di2 0)
-                        (refresh-material-body-inertia!
-                          sc (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di2)) bid)))
-                    ;; Mark attached SolidVolume / AtmosVolume solids dirty & inject radial elastodynamic crater-rim shockwave!
-                    (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS iid loc-pt (* 2.6 rad-world))
-                    (let [sh-dv (Vector3.init 10.5 0.0 0.0)]
-                      (ignore (stress-impulse-at-voxel!
-                                sc pid iid bid
-                                (Double.clamp 1.5 62.5 cx)
-                                (Double.clamp 1.5 62.5 cy)
-                                (Double.clamp 1.5 62.5 cz)
-                                (Double.clamp 2.5 8.5 (* 1.35 rad-v))
-                                &sh-dv true)))))
-                (Array.aset! (GeodeScene.blas-dirty sc) bid true)
-                (if @(GeodeScene.pool-dirty sc)
-                  (sync-merged-headers! sc)
-                  (do
-                    (if (/= bid raw-bid)
-                      (queue-all-blas-dirty-slots! sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
-                      (queue-blas-box-dirty-slots!
-                        sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
-                        (/ x0 4) (min bd (+ (/ x1 4) 1))
-                        (/ y0 4) (min bd (+ (/ y1 4) 1))
-                        (/ z0 4) (min bd (+ (/ z1 4) 1))))
-                    (refresh-folded-total! sc)))))
-            hit?)))))
+                    (when is-plug?
+                      (TmblasPlugs.mark-edited! (GeodeScene.plugs sc) pid iid))
+                    (when scorched?
+                      (Array.aset! (GeodeScene.blas-therm sc) bid true))
+                    (ignore (PyramidBlas64.fold-or-free-box!
+                              (Array.unsafe-nth (GeodeScene.blas-list sc) bid) pool
+                              (/ x0 4) (+ (/ x1 4) 1) (/ y0 4) (+ (/ y1 4) 1) (/ z0 4) (+ (/ z1 4) 1)))
+                    (if is-plug?
+                      (do
+                        (when (> min-fracture-voxels 0)
+                          (ignore (sever-plug-islands! sc pid iid)))
+                        (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS root-iid loc-pt (* 2.6 rad-world)))
+                      (do
+                        (when (> min-fracture-voxels 0)
+                          (let [frc0 @(GeodeScene.fracture-count sc)]
+                            (do
+                              (handle-post-carve-fracture-ex! sc pid iid bid min-fracture-voxels (= min-fracture-voxels 1))
+                              (when (/= @(GeodeScene.fracture-count sc) frc0)
+                                (GeodeScene.set-pool-dirty! sc true)))))
+                        (when (> @(BlasMassProps.voxel-count
+                                   &(BlasInertia.from-pyramid (Array.unsafe-nth (GeodeScene.blas-list sc) bid) true 1.0 1.0)) 0l)
+                          (do
+                            (TmblasWorld.refresh-blas-moments!
+                              (GeodeScene.world sc) bid (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
+                            (let [di2 (find-dyn-body-idx sc pid iid)]
+                              (when (>= di2 0)
+                                (refresh-material-body-inertia!
+                                  sc (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di2)) bid)))
+                            ;; Mark attached SolidVolume / AtmosVolume solids dirty & inject radial elastodynamic crater-rim shockwave!
+                            (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS iid loc-pt (* 2.6 rad-world))
+                            (let [sh-dv (Vector3.init 10.5 0.0 0.0)]
+                              (ignore (stress-impulse-at-voxel!
+                                        sc pid iid bid
+                                        (Double.clamp 1.5 62.5 cx)
+                                        (Double.clamp 1.5 62.5 cy)
+                                        (Double.clamp 1.5 62.5 cz)
+                                        (Double.clamp 2.5 8.5 (* 1.35 rad-v))
+                                        &sh-dv true)))))))
+                    (Array.aset! (GeodeScene.blas-dirty sc) bid true)
+                    (if @(GeodeScene.pool-dirty sc)
+                      (sync-merged-headers! sc)
+                      (do
+                        (if (/= bid raw-bid)
+                          (queue-all-blas-dirty-slots! sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
+                          (queue-blas-box-dirty-slots!
+                            sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+                            (/ x0 4) (min bd (+ (/ x1 4) 1))
+                            (/ y0 4) (min bd (+ (/ y1 4) 1))
+                            (/ z0 4) (min bd (+ (/ z1 4) 1))))
+                        (refresh-folded-total! sc)))))
+                hit?)))))))
 
   ;; Point-Targeted Multi-Continuum Asplosion (`Key I`, `Shift+I` = Max-Cap Thermobaric Plasma Bomb, or Tool Mode 6)!
   ;;   1. Material-selective `tensile_scale` cratering + `2,150..2,650 K` incandescent rim + 6-DOF topological fracture!
@@ -1276,6 +1317,17 @@
               v-scl    (launcher-vel-scale sc (max 0.0000001 s-rat))
               carved?  false]
           (do
+            ;; 0. When zoomed in (`0.80 * rad-w < 0.85 * hit-vs`) on a solid `PyramidBlas64`, auto-telescope `1..6` hops
+            ;;    into a scale-matched `TelescopingPlug` so micro-detonations pop crisp micro-craters & 6-DOF micro-spall chips!
+            (when (and hit? (and (not mng?) (and (not win?) (< hit-fi 0))))
+              (let [orig-iid @(TmvRayPick.inst-id &pk)
+                    ents0    (TlasIndex.entries (TmblasPocket.tlas (Array.unsafe-nth (TmblasWorld.pockets w) pid)))]
+                (when (and (>= orig-iid 0) (< orig-iid (Array.length ents0)))
+                  (let [h-vs @(TlasEntry.voxel-size (Array.unsafe-nth ents0 orig-iid))]
+                    (when (< (* 0.80 rad-w) (* 0.85 h-vs))
+                      (ignore (descend-or-spawn-telescoping-plug!
+                                sc pid orig-iid &loc-pt (* 0.80 rad-w) ray-origin &nfwd cam-scale)))))))
+
             ;; 1. Crater, scorch & sever overhanging arches (`>= 12` voxels) on `StaticBody` walls (`0` flat-wall dust clutter!)
             (let [slist (GeodeScene.static-bodies sc)]
               (for [si 0 (Array.length slist)]
@@ -1312,6 +1364,31 @@
                         (when (blast-crater-on-pyramid-inst!
                                 sc pid diid dbid &dgpos &drot dvs &loc-pt rad-w scorch-k 1)
                           (set! carved? true))))))))
+
+            ;; 2B. Crater, scorch & collar-spall overlapping `16x`-per-hop `TelescopingPlug`s!
+            (let [plug-iids (the (Array Int) [])]
+              (do
+                (for [pi 0 (Array.length (GeodeScene.plugs sc))]
+                  (let [plg (Array.unsafe-nth (GeodeScene.plugs sc) pi)]
+                    (when (= @(TelescopingPlug.pocket-id plg) pid)
+                      (Array.push-back! &plug-iids @(TelescopingPlug.plug-iid plg)))))
+                (for [pk-i 0 (Array.length &plug-iids)]
+                  (let [piid @(Array.unsafe-nth &plug-iids pk-i)
+                        pidx (TmblasPlugs.find-idx (GeodeScene.plugs sc) pid piid)]
+                    (when (>= pidx 0)
+                      (let [pbid  @(TelescopingPlug.plug-bid (Array.unsafe-nth (GeodeScene.plugs sc) pidx))
+                            pvs   @(TelescopingPlug.plug-vs  (Array.unsafe-nth (GeodeScene.plugs sc) pidx))
+                            entsp (TlasIndex.entries (TmblasPocket.tlas (Array.unsafe-nth (TmblasWorld.pockets w) pid)))]
+                        (when (and (>= piid 0) (and (< piid (Array.length entsp))
+                                   (and @(TlasEntry.active (Array.unsafe-nth entsp piid))
+                                        (not (TmblasPlugs.has-children? (GeodeScene.plugs sc) pid piid)))))
+                          (let [pent  @(Array.unsafe-nth entsp piid)
+                                pgpos @(TlasEntry.pos &pent)
+                                prot  @(TlasEntry.rot &pent)]
+                            (when (< (Vector3.mag &(Vector3.sub &loc-pt &pgpos)) (+ (* 56.0 pvs) (* 1.55 rad-w)))
+                              (when (blast-crater-on-pyramid-inst!
+                                      sc pid piid pbid &pgpos &prot pvs &loc-pt rad-w scorch-k 1)
+                                (set! carved? true)))))))))))
 
             ;; 3. CoW crater on `HashDag64` Menger Megastructure (`tensile = 3.50` -> `0.72 * rad-w`)!
             (when (and @(GeodeScene.dag-active sc)
@@ -1497,4 +1574,251 @@
                                               (if thermobaric? 3300.0 2850.0)
                                               120.0 thermobaric?))))))))))))))
             true)))))
+
+  ;; ===========================================================================
+  ;; Telescoping Micro-Brush (`carve-telescoping-ray!`, Tool Mode `11` / `Tool 0 RMB`)
+  ;; & Continuous 60-FPS Swept 3D Planar Laser Slicer (`laser-sweep-ray!`)
+  ;; ===========================================================================
+
+  (defn carve-telescoping-ray! [sc ray-origin ray-dir cam-scale carve? stamp-mat brush-rad-vox]
+    (let [pk (pick-ray sc ray-origin ray-dir cam-scale TMV_LAYER_MATTER_AND_FLUID)]
+      (if (not @(TmvRayPick.hit &pk))
+        false
+        (if @(TmvRayPick.is-menger &pk)
+          (sculpt-menger-pick! sc &pk cam-scale carve? stamp-mat brush-rad-vox)
+          (let [pid     @(TmvRayPick.pocket-id &pk)
+                hit-iid @(TmvRayPick.inst-id &pk)]
+            (if (>= (find-fluid-parcel-idx sc pid hit-iid) 0)
+              (sculpt-ray-from-pick! sc &pk cam-scale carve? stamp-mat brush-rad-vox)
+              (let [pock     (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                    s-rat    (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock))
+                    hit-vs   @(TlasEntry.voxel-size (Array.unsafe-nth (TlasIndex.entries (TmblasPocket.tlas pock)) hit-iid))
+                    rad-pock (* (* 0.42 (Double.clamp 0.8 8.0 brush-rad-vox)) s-rat)
+                    loc-hit  @(TmvRayPick.pocket-pt &pk)]
+                (if (>= rad-pock (* 0.85 hit-vs))
+                  (sculpt-ray-from-pick! sc &pk cam-scale carve? stamp-mat brush-rad-vox)
+                  (let [tiid   (descend-or-spawn-telescoping-plug! sc pid hit-iid &loc-hit rad-pock ray-origin ray-dir cam-scale)
+                        pock2  (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                        tlas2  (TmblasPocket.tlas pock2)
+                        tent   @(Array.unsafe-nth (TlasIndex.entries tlas2) tiid)
+                        tvs    (max (Double.pow 10.0 -290.0) @(TlasEntry.voxel-size &tent))
+                        raw-b  @(TlasEntry.blas-id &tent)
+                        bid    (ensure-unique-blas! sc pid tiid raw-b)
+                        tpos   @(TlasEntry.pos &tent)
+                        trot   @(TlasEntry.rot &tent)
+                        tirot  (Quaternion.conjugate &trot)
+                        l-nrm  (Quaternion.rotate &tirot (TmvRayPick.pocket-nrm &pk))
+                        rel-h  (Quaternion.rotate &tirot &(Vector3.sub &loc-hit &tpos))
+                        rad-v  (Double.clamp 1.15 11.5 (/ rad-pock tvs))
+                        push-v (if carve? 0.0 (* rad-v 0.50))
+                        cx     (+ (+ (/ @(Vector3.x &rel-h) tvs) 32.0) (* @(Vector3.x &l-nrm) push-v))
+                        cy     (+ (+ (/ @(Vector3.y &rel-h) tvs) 32.0) (* @(Vector3.y &l-nrm) push-v))
+                        cz     (+ (+ (/ @(Vector3.z &rel-h) tvs) 32.0) (* @(Vector3.z &l-nrm) push-v))
+                        blas   (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+                        pool   (GeodeScene.ring-pool sc)
+                        bd     @(PyramidBlas64.bdim blas)
+                        box6   [0 0 0 0 0 0]]
+                    (do
+                      (ignore (SdfBaker.sculpt-sphere-sdf! blas pool cx cy cz rad-v carve? stamp-mat &box6))
+                      (Array.aset! (GeodeScene.blas-dirty sc) bid true)
+                      (let [bx0 (/ @(Array.unsafe-nth &box6 0) 4)
+                            bx1 (min bd (+ (/ @(Array.unsafe-nth &box6 1) 4) 1))
+                            by0 (/ @(Array.unsafe-nth &box6 2) 4)
+                            by1 (min bd (+ (/ @(Array.unsafe-nth &box6 3) 4) 1))
+                            bz0 (/ @(Array.unsafe-nth &box6 4) 4)
+                            bz1 (min bd (+ (/ @(Array.unsafe-nth &box6 5) 4) 1))]
+                        (if (TmblasPlugs.is-plug? (GeodeScene.plugs sc) pid tiid)
+                          (do
+                            (TmblasPlugs.mark-edited! (GeodeScene.plugs sc) pid tiid)
+                            (when carve?
+                              (ignore (sever-plug-islands! sc pid tiid)))
+                            (if @(GeodeScene.pool-dirty sc)
+                              (sync-merged-headers! sc)
+                              (do
+                                (queue-blas-box-dirty-slots!
+                                  sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+                                  bx0 bx1 by0 by1 bz0 bz1)
+                                (refresh-folded-total! sc))))
+                          (let [frc0 @(GeodeScene.fracture-count sc)]
+                            (do
+                              (when carve?
+                                (handle-post-carve-fracture! sc pid tiid bid))
+                              (when (/= @(GeodeScene.fracture-count sc) frc0)
+                                (GeodeScene.set-pool-dirty! sc true))
+                              (if @(GeodeScene.pool-dirty sc)
+                                (sync-merged-headers! sc)
+                                (do
+                                  (queue-blas-box-dirty-slots!
+                                    sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+                                    bx0 bx1 by0 by1 bz0 bz1)
+                                  (refresh-folded-total! sc)))))))
+                      (let [root-iid (TmblasPlugs.resolve-root-inst (GeodeScene.plugs sc) pid tiid)]
+                        (do
+                          (wake-fluids-and-bodies-near! sc pid &loc-hit (* rad-pock 3.0))
+                          (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS root-iid &loc-hit (* rad-pock 3.5))))
+                      true))))))))))
+
+  (defn sever-laser-target! [sc nav]
+    (let [dpid @(TmvNavState.laser-dirty-pid nav)
+          diid @(TmvNavState.laser-dirty-inst nav)]
+      (do
+        (TmvNavState.set-laser-dirty-pid! nav -1)
+        (TmvNavState.set-laser-dirty-inst! nav -1)
+        (TmvNavState.set-laser-sever-cd! nav 0.0)
+        (if (or (< dpid 0) (or (>= dpid (Array.length (TmblasWorld.pockets (GeodeScene.world sc)))) (< diid 0)))
+          false
+          (let [pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) dpid)
+                ents (TlasIndex.entries (TmblasPocket.tlas pock))]
+            (if (or (>= diid (Array.length ents)) (not @(TlasEntry.active (Array.unsafe-nth ents diid))))
+              false
+              (let [bid @(TlasEntry.blas-id (Array.unsafe-nth ents diid))]
+                (if (TmblasPlugs.is-plug? (GeodeScene.plugs sc) dpid diid)
+                  (sever-plug-islands! sc dpid diid)
+                  (let [frc0 @(GeodeScene.fracture-count sc)]
+                    (do
+                      (handle-post-carve-fracture! sc dpid diid bid)
+                      (when (/= @(GeodeScene.fracture-count sc) frc0)
+                        (do
+                          (GeodeScene.set-pool-dirty! sc true)
+                          (sync-merged-headers! sc)))
+                      (let [ents2 (TlasIndex.entries (TmblasPocket.tlas (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) dpid)))]
+                        (when (and (< diid (Array.length ents2)) @(TlasEntry.active (Array.unsafe-nth ents2 diid)))
+                          (let [bid2 @(TlasEntry.blas-id (Array.unsafe-nth ents2 diid))]
+                            (when (> (PyramidBlas64.count-solid-capped (Array.unsafe-nth (GeodeScene.blas-list sc) bid2) 1) 0)
+                              (do
+                                (TmblasWorld.refresh-blas-moments!
+                                  (GeodeScene.world sc) bid2 (Array.unsafe-nth (GeodeScene.blas-list sc) bid2))
+                                (let [di (find-dyn-body-idx sc dpid diid)]
+                                  (when (>= di 0)
+                                    (refresh-material-body-inertia!
+                                      sc (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di)) bid2))))))))
+                      (TmblasWorld.propagate-fields! (GeodeScene.world sc))
+                      (/= @(GeodeScene.fracture-count sc) frc0)))))))))))
+
+  (defn end-laser-sweep! [sc nav]
+    (do
+      (TmvNavState.set-laser-pid! nav -1)
+      (TmvNavState.set-laser-inst! nav -1)
+      (when (>= @(TmvNavState.laser-dirty-pid nav) 0)
+        (ignore (sever-laser-target! sc nav)))))
+
+  (defn tick-laser-cooldown! [sc nav dt laser-held?]
+    (if (not laser-held?)
+      (when (or (>= @(TmvNavState.laser-pid nav) 0) (>= @(TmvNavState.laser-dirty-pid nav) 0))
+        (end-laser-sweep! sc nav))
+      (when (>= @(TmvNavState.laser-dirty-pid nav) 0)
+        (let [cd1 (- @(TmvNavState.laser-sever-cd nav) dt)]
+          (if (<= cd1 0.0)
+            (ignore (sever-laser-target! sc nav))
+            (TmvNavState.set-laser-sever-cd! nav cd1))))))
+
+  (defn laser-sweep-ray! [sc nav ray-origin ray-dir cam-scale deep-sever? kerf-scale]
+    (let [nrm-rd (Vector3.normalize ray-dir)
+          pk     (pick-ray sc ray-origin &nrm-rd cam-scale TLAS_LAYER_MATTER)
+          mng?   @(TmvRayPick.is-menger &pk)
+          t-max  (if mng?
+                   @(TmvRayPick.t-cam &pk)
+                   (if @(TmvRayPick.hit &pk) (+ @(TmvRayPick.t-cam &pk) 2.0) 2000000.0))
+          f-ok?  false]
+      (do
+        (when (spark-atmos-along-ray! sc ray-origin &nrm-rd cam-scale)
+          (set! f-ok? true))
+        (when (heat-fluid-parcel-on-ray! sc ray-origin &nrm-rd cam-scale t-max 2.6 860.0 0.0 0.0 0.0)
+          (set! f-ok? true))
+        (if mng?
+          (do
+            (when (>= @(TmvNavState.laser-dirty-pid nav) 0)
+              (ignore (sever-laser-target! sc nav)))
+            (TmvNavState.set-laser-pid! nav @(GeodeScene.pock-macro sc))
+            (TmvNavState.set-laser-inst! nav -2)
+            (or (sculpt-menger-pick! sc &pk cam-scale true 1 1.35) f-ok?))
+          (if (not @(TmvRayPick.hit &pk))
+            (do
+              (TmvNavState.set-laser-pid! nav -1)
+              (TmvNavState.set-laser-inst! nav -1)
+              f-ok?)
+            (let [pid       @(TmvRayPick.pocket-id &pk)
+                  hit-iid   @(TmvRayPick.inst-id &pk)
+                  pock0     (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                  s-rat     (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock0))
+                  loc-hit   @(TmvRayPick.pocket-pt &pk)
+                  loc-dir   (Vector3.normalize &(Quaternion.rotate (TmblasPocket.inv-rot pock0) &nrm-rd))
+                  k-scl     (Double.clamp 0.35 3.5 kerf-scale)
+                  kerf-pock (* (* 0.24 k-scl) s-rat)
+                  tiid      (if deep-sever?
+                              @(TmvRayPick.root-iid &pk)
+                              (descend-or-spawn-telescoping-plug! sc pid hit-iid &loc-hit kerf-pock ray-origin ray-dir cam-scale))
+                  pock      (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                  tlas      (TmblasPocket.tlas pock)
+                  tent      @(Array.unsafe-nth (TlasIndex.entries tlas) tiid)
+                  tvs       (max (Double.pow 10.0 -290.0) @(TlasEntry.voxel-size &tent))
+                  raw-bid   @(TlasEntry.blas-id &tent)
+                  bid       (ensure-unique-blas! sc pid tiid raw-bid)
+                  tpos      @(TlasEntry.pos &tent)
+                  trot      @(TlasEntry.rot &tent)
+                  tirot     (Quaternion.conjugate &trot)
+                  rv        (Double.clamp 0.72 3.10 (/ kerf-pock tvs))
+                  pen-pock  (if deep-sever?
+                              (max (* 56.0 tvs) (* 28.0 s-rat))
+                              (max (* 10.5 tvs) (* 6.8 s-rat)))
+                  lead-pock (max (* 0.90 kerf-pock) (* 0.85 tvs))
+                  p-near    (Vector3.sub &loc-hit &(Vector3.mul &loc-dir lead-pock))
+                  p-far     (Vector3.add &loc-hit &(Vector3.mul &loc-dir pen-pock))
+                  rel-b0    (Quaternion.rotate &tirot &(Vector3.sub &p-near &tpos))
+                  rel-b1    (Quaternion.rotate &tirot &(Vector3.sub &p-far  &tpos))
+                  inv-tvs   (/ 1.0 tvs)
+                  vb0       (Vector3.init (+ (* @(Vector3.x &rel-b0) inv-tvs) 32.0)
+                                          (+ (* @(Vector3.y &rel-b0) inv-tvs) 32.0)
+                                          (+ (* @(Vector3.z &rel-b0) inv-tvs) 32.0))
+                  vb1       (Vector3.init (+ (* @(Vector3.x &rel-b1) inv-tvs) 32.0)
+                                          (+ (* @(Vector3.y &rel-b1) inv-tvs) 32.0)
+                                          (+ (* @(Vector3.z &rel-b1) inv-tvs) 32.0))
+                  same-tgt? (and (= @(TmvNavState.laser-pid nav) pid)
+                                 (and (= @(TmvNavState.laser-inst nav) tiid)
+                                      (< (Vector3.mag &(Vector3.sub &vb0 (TmvNavState.laser-loc-a nav))) 44.0)))
+                  va0       (if same-tgt? @(TmvNavState.laser-loc-a nav) (Vector3.copy &vb0))
+                  va1       (if same-tgt? @(TmvNavState.laser-loc-b nav) (Vector3.copy &vb1))]
+              (do
+                (when (and (>= @(TmvNavState.laser-dirty-pid nav) 0)
+                           (or (/= @(TmvNavState.laser-dirty-pid nav) pid)
+                               (/= @(TmvNavState.laser-dirty-inst nav) tiid)))
+                  (ignore (sever-laser-target! sc nav)))
+
+                (let [dslots  (the (Array Int) [])
+                      mod-tot (SdfBaker.carve-swept-quad-sdf!
+                                (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+                                (GeodeScene.ring-pool sc)
+                                &va0 &va1 &vb0 &vb1 rv 2150.0
+                                (GeodeScene.tmelt-lut sc)
+                                &dslots)]
+                  (do
+                    (for [di 0 (Array.length &dslots)]
+                      (queue-dirty-pool-slot!
+                        sc
+                        (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+                        @(Array.unsafe-nth &dslots di)))
+
+                    (TmvNavState.set-laser-pid! nav pid)
+                    (TmvNavState.set-laser-inst! nav tiid)
+                    (TmvNavState.set-laser-loc-a! nav vb0)
+                    (TmvNavState.set-laser-loc-b! nav vb1)
+
+                    (when (> mod-tot 0)
+                      (let [root-iid (TmblasPlugs.resolve-root-inst (GeodeScene.plugs sc) pid tiid)]
+                        (do
+                          (when (TmblasPlugs.is-plug? (GeodeScene.plugs sc) pid tiid)
+                            (TmblasPlugs.mark-edited! (GeodeScene.plugs sc) pid tiid))
+                          (Array.aset! (GeodeScene.blas-therm sc) bid true)
+                          (Array.aset! (GeodeScene.blas-dirty sc) bid true)
+                          (refresh-folded-total! sc)
+                          (wake-fluids-and-bodies-near! sc pid &loc-hit (* kerf-pock 6.0))
+                          (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS root-iid &loc-hit (* pen-pock 1.5))
+                          (when (or (< @(TmvNavState.laser-dirty-pid nav) 0)
+                                    (or (/= @(TmvNavState.laser-dirty-pid nav) pid)
+                                        (/= @(TmvNavState.laser-dirty-inst nav) tiid)))
+                            (do
+                              (TmvNavState.set-laser-dirty-pid! nav pid)
+                              (TmvNavState.set-laser-dirty-inst! nav tiid)
+                              (TmvNavState.set-laser-sever-cd! nav 0.12))))))
+                    (or (> mod-tot 0) f-ok?))))))))))
 )

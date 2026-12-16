@@ -41,7 +41,7 @@
 (register tmv-set-active-fluid-bricks  (Fn [(Ptr TmvGPU) (Ptr Uint32) Int] ())                        "tmv_set_active_fluid_bricks")
 (register tmv-set-atmos-xform          (Fn [(Ptr Float) Double Int] ())                               "tmv_set_atmos_xform")
 (register tmv-upload-atmos-vol         (Fn [(Ptr TmvGPU) Int (Ptr Uint32)] ())                        "tmv_upload_atmos_vol")
-(register tmv-set-hud-extra            (Fn [Int Int Int Int Int (Ptr CChar) Double] ())               "tmv_set_hud_extra")
+(register tmv-set-hud-extra            (Fn [Int Int Int Int Int (Ptr CChar) Double Int Double Double] ()) "tmv_set_hud_extra")
 (register tmv-render-frame      (Fn [(Ptr TmvGPU) (Ptr WGPURenderSurface)
                                      (Ptr Float) Int
                                      (Ptr Float) Int
@@ -552,8 +552,8 @@
                                                 (ignore (GeodeScene.cycle-joint-kind! (TmvApp.scene app)))
                                                 (if (= cmd 23)
                                                   (let [adir (aim-ray-dir app)]
-                                                    (ignore (GeodeScene.rig-joint-ray!
-                                                              (TmvApp.scene app) (TmvApp.cam-pos app)
+                                                    (ignore (GeodeScene.rig-or-tractor-smoosh-ray!
+                                                              (TmvApp.scene app) (TmvApp.nav app) (TmvApp.cam-pos app)
                                                               &adir (TmvApp.cam-scale app) false)))
                                                   (if (= cmd 24)
                                                     (let [adir (aim-ray-dir app)]
@@ -643,8 +643,8 @@
               (when (/= (Int.bit-and edge 8388608) 0)  (ignore (GeodeScene.cycle-joint-kind! (TmvApp.scene app))))
               (when (/= (Int.bit-and edge 16777216) 0)
                 (let [adir (aim-ray-dir app)]
-                  (ignore (GeodeScene.rig-joint-ray!
-                            (TmvApp.scene app) (TmvApp.cam-pos app) &adir (TmvApp.cam-scale app) sh))))
+                  (ignore (GeodeScene.rig-or-tractor-smoosh-ray!
+                            (TmvApp.scene app) (TmvApp.nav app) (TmvApp.cam-pos app) &adir (TmvApp.cam-scale app) sh))))
               (when (/= (Int.bit-and edge 33554432) 0)
                 (if sh
                   (ignore (GeodeScene.cycle-active-blueprint! (TmvApp.scene app) 1))
@@ -989,8 +989,8 @@
                                         (TmvApp.set-brush-cd! app 0.16))
                                       (if (= tmode 8)
                                         (when (and edge?
-                                                   (GeodeScene.rig-joint-ray!
-                                                     (TmvApp.scene app)
+                                                   (GeodeScene.rig-or-tractor-smoosh-ray!
+                                                     (TmvApp.scene app) (TmvApp.nav app)
                                                      (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (not lmb?)))
                                           (TmvApp.set-brush-cd! app 0.08))
                                         (if (= tmode 9)
@@ -1054,13 +1054,28 @@
                                        (String.cstr (BlasBlueprint.name (Array.unsafe-nth bps bpi)))
                                        (cstr "None"))
                             cur-pid  (GeodeScene.best-pocket-for-pos-and-scale w (TmvApp.cam-pos app) (TmvApp.cam-scale app))
-                            loc-ts   (GeodeScene.pocket-time-scale sc cur-pid)]
+                            loc-ts   (GeodeScene.pocket-time-scale sc cur-pid)
+                            jp-wpos  (InfinitePos.zero)
+                            jp-wnrm  (Vector3.init 0.0 1.0 0.0)
+                            jp-ok?   (GeodeScene.eval-pending-joint-world! sc &jp-wpos &jp-wnrm)
+                            jp-rel   (if jp-ok?
+                                       (InfinitePos.rebase-delta &jp-wpos (TmvApp.cam-pos app) (TmvApp.cam-scale app))
+                                       (Vector3.zero))
+                            jp-z     (if jp-ok? (Vector3.dot &jp-rel (TmvApp.cam-fwd app)) -1.0)
+                            jp-vis   (if (> jp-z 0.05) 1 0)
+                            jp-nx    (if (> jp-z 0.05)
+                                       (/ (Vector3.dot &jp-rel &rgt) (* jp-z (* asp 0.577350269)))
+                                       0.0)
+                            jp-ny    (if (> jp-z 0.05)
+                                       (/ (Vector3.dot &jp-rel (TmvApp.cam-up app)) (* jp-z 0.577350269))
+                                       0.0)]
                         (do
                           (tmv-set-hud-extra
                             @(GeodeScene.joint-kind-sel sc)
                             (if (>= @(GeodeScene.joint-pend-pid sc) 0) 1 0)
                             (Array.length (GeodeScene.joints sc))
-                            bpi nbps bp-nm loc-ts)
+                            bpi nbps bp-nm loc-ts
+                            jp-vis jp-nx jp-ny)
                           (tmv-render-frame
                             gpu surf
                             (cinterop-f32-arr-ptr (TmvApp.tlas-floats app)) n-inst

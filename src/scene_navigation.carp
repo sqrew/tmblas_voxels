@@ -785,4 +785,91 @@
               (TmvNavState.set-prev-rd! nav nrd)
               (wake-fluids-and-bodies-near! sc gpid (BlasRigidBody.com-pos body) (* 2.2 @(DynBody.half-diag db)))
               true))))))
+
+  ;; One-Tap Tractor-Beam Smoosh + 2-Click Fallback (`Key 7` / Tool Mode 8):
+  ;;   - When carrying a 6-DOF `DynBody` in the Tractor Beam (`;` / `MMB` / `Tool 10`) with no pending Click 1,
+  ;;     looks right through the held body to whatever target body/wall/Menger is behind it along `ray-dir`,
+  ;;     finds the held body's outermost solid surface voxel facing the target, smooshes + bolts them together
+  ;;     in ONE press, and releases the Tractor Beam so it never yanks against the new joint!
+  ;;   - Otherwise delegates directly to 2-click `rig-joint-ray!` (and releases Tractor if the held body was just jointed).
+  (defn rig-or-tractor-smoosh-ray! [sc nav ray-origin ray-dir cam-scale sever?]
+    (if (and (not sever?) (and (< @(GeodeScene.joint-pend-pid sc) 0) (tractor-active? nav)))
+      (let [gpid @(TmvNavState.grab-pid nav)
+            giid @(TmvNavState.grab-inst nav)
+            di   (find-dyn-body-idx sc gpid giid)]
+        (if (< di 0)
+          (do
+            (tractor-release! nav)
+            (rig-joint-ray! sc ray-origin ray-dir cam-scale sever?))
+          (let [pk (pick-ray-ex sc ray-origin ray-dir cam-scale 260.0 -14.0 20.0 TLAS_LAYER_MATTER true gpid giid)]
+            (if (or (not @(TmvRayPick.hit &pk)) (/= @(TmvRayPick.pocket-id &pk) gpid))
+              (rig-joint-ray! sc ray-origin ray-dir cam-scale sever?)
+              (let [riid-b (if @(TmvRayPick.is-menger &pk) -2 @(TmvRayPick.root-iid &pk))
+                    lpt-b  @(TmvRayPick.pocket-pt &pk)
+                    lnrm-b @(TmvRayPick.pocket-nrm &pk)
+                    dbody  (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di))
+                    bla    (Array.unsafe-nth (GeodeScene.blas-list sc) @(BlasRigidBody.blas-id dbody))
+                    pool   (GeodeScene.ring-pool sc)
+                    dm     @(PyramidBlas64.dim bla)
+                    half-d (* 0.5 (Double.from-int dm))
+                    vs-a   @(BlasRigidBody.voxel-size dbody)
+                    ga     (BlasDynamics.geometric-center dbody)
+                    iqa    (Quaternion.conjugate (BlasRigidBody.rot dbody))
+                    to-b   (Vector3.sub &lpt-b &ga)
+                    u-loc  (if (> (Vector3.mag &to-b) 0.0001)
+                             (Vector3.normalize &(Quaternion.rotate &iqa &to-b))
+                             (Vector3.normalize &(Quaternion.rotate &iqa &(Vector3.mul &lnrm-b -1.0))))
+                    sb     (BlasFracture.slab-bounds bla true)
+                    cx     (if @(BlasSlabBounds.empty &sb)
+                             half-d
+                             (* 0.5 (Double.from-int (+ @(BlasSlabBounds.min-x &sb) (+ @(BlasSlabBounds.max-x &sb) 1)))))
+                    cy     (if @(BlasSlabBounds.empty &sb)
+                             half-d
+                             (* 0.5 (Double.from-int (+ @(BlasSlabBounds.min-y &sb) (+ @(BlasSlabBounds.max-y &sb) 1)))))
+                    cz     (if @(BlasSlabBounds.empty &sb)
+                             half-d
+                             (* 0.5 (Double.from-int (+ @(BlasSlabBounds.min-z &sb) (+ @(BlasSlabBounds.max-z &sb) 1)))))
+                    hx     -1
+                    hy     -1
+                    hz     -1]
+                (do
+                  (for [s 0 97]
+                    (when (< hx 0)
+                      (let [t  (- 48.0 (* 0.5 (Double.from-int s)))
+                            px (+ cx (* t @(Vector3.x &u-loc)))
+                            py (+ cy (* t @(Vector3.y &u-loc)))
+                            pz (+ cz (* t @(Vector3.z &u-loc)))
+                            vx (Double.to-int (Double.floor px))
+                            vy (Double.to-int (Double.floor py))
+                            vz (Double.to-int (Double.floor pz))]
+                        (when (and (>= vx 0) (and (< vx dm)
+                                   (and (>= vy 0) (and (< vy dm)
+                                        (and (>= vz 0) (< vz dm))))))
+                          (when (BlasVoxel.inside-sdf? (PyramidBlas64.get-u32 bla pool vx vy vz))
+                            (do
+                              (set! hx vx)
+                              (set! hy vy)
+                              (set! hz vz)))))))
+                  (let [va0  (if (>= hx 0)
+                               (Vector3.init hx hy hz)
+                               (BlasJoints.snap-to-nearest-solid-voxel3 bla pool
+                                 &(Vector3.init (Int.clamp 0 (- dm 1) (Double.to-int cx))
+                                                (Int.clamp 0 (- dm 1) (Double.to-int cy))
+                                                (Int.clamp 0 (- dm 1) (Double.to-int cz)))))
+                        ancA (Vector3.add
+                               &(Vector3.init (* (- (+ (Double.from-int @(Vector3.x &va0)) 0.5) half-d) vs-a)
+                                              (* (- (+ (Double.from-int @(Vector3.y &va0)) 0.5) half-d) vs-a)
+                                              (* (- (+ (Double.from-int @(Vector3.z &va0)) 0.5) half-d) vs-a))
+                               &(Vector3.mul &u-loc (* 0.5 vs-a)))
+                        jid  (smoosh-and-rig-endpoints! sc gpid giid &ancA &u-loc &va0 riid-b &lpt-b &lnrm-b)]
+                    (if (>= jid 0)
+                      (do
+                        (tractor-release! nav)
+                        true)
+                      (rig-joint-ray! sc ray-origin ray-dir cam-scale sever?)))))))))
+      (let [ok? (rig-joint-ray! sc ray-origin ray-dir cam-scale sever?)]
+        (do
+          (when (and ok? (and (tractor-active? nav) (< @(GeodeScene.joint-pend-pid sc) 0)))
+            (tractor-release! nav))
+          ok?))))
 )

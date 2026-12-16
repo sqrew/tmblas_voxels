@@ -97,6 +97,35 @@ static inline float tmv_parcel_clampf(float v, float lo, float hi) {
     return (v > hi) ? hi : v;
 }
 
+static inline void tmv_parcel_pad_zero_box(float* arr, int x0, int x1, int y0, int y1, int z0, int z1) {
+    size_t row_bytes = (size_t)(x1 - x0 + 1) * sizeof(float);
+    for (int z = z0; z <= z1; z++) {
+        for (int y = y0; y <= y1; y++) {
+            memset(&arr[tmv_parcel_idx(x0, y, z)], 0, row_bytes);
+        }
+    }
+}
+
+static inline void tmv_parcel_pad_fill_box(float* arr, float val, int x0, int x1, int y0, int y1, int z0, int z1) {
+    int n = x1 - x0 + 1;
+    for (int z = z0; z <= z1; z++) {
+        for (int y = y0; y <= y1; y++) {
+            float* rp = &arr[tmv_parcel_idx(x0, y, z)];
+            for (int k = 0; k < n; k++) rp[k] = val;
+        }
+    }
+}
+
+static inline void tmv_parcel_pad_copy_box(float* dst, const float* src, int x0, int x1, int y0, int y1, int z0, int z1) {
+    size_t row_bytes = (size_t)(x1 - x0 + 1) * sizeof(float);
+    for (int z = z0; z <= z1; z++) {
+        for (int y = y0; y <= y1; y++) {
+            int r0 = tmv_parcel_idx(x0, y, z);
+            memcpy(&dst[r0], &src[r0], row_bytes);
+        }
+    }
+}
+
 static inline void tmv_parcel_meta_reset(TmvParcelMeta* m) {
     if (!m) return;
     memset(m, 0, sizeof(TmvParcelMeta));
@@ -584,16 +613,22 @@ static inline int tmv_parcel_stage_pre_pde(
         return 0;
     }
 
-    memset(g_tmv_parcel_pad.w,     0, sizeof(g_tmv_parcel_pad.w));
-    memset(g_tmv_parcel_pad.m,     0, sizeof(g_tmv_parcel_pad.m));
-    memset(g_tmv_parcel_pad.s,     0, sizeof(g_tmv_parcel_pad.s));
-    memset(g_tmv_parcel_pad.vx,    0, sizeof(g_tmv_parcel_pad.vx));
-    memset(g_tmv_parcel_pad.vy,    0, sizeof(g_tmv_parcel_pad.vy));
-    memset(g_tmv_parcel_pad.vz,    0, sizeof(g_tmv_parcel_pad.vz));
-    memset(g_tmv_parcel_pad.ac,    0, sizeof(g_tmv_parcel_pad.ac));
-    memset(g_tmv_parcel_pad.pre_w, 0, sizeof(g_tmv_parcel_pad.pre_w));
-    memset(g_tmv_parcel_pad.pre_s, 0, sizeof(g_tmv_parcel_pad.pre_s));
-    for (int i = 0; i < TMV_PARCEL_CELLS; i++) g_tmv_parcel_pad.tk[i] = 295.0f;
+    int cx0 = (meta->occ_min[0] - 6 > 0)  ? ((meta->occ_min[0] - 6) & ~3) : 0;
+    int cx1 = (meta->occ_max[0] + 6 < 31) ? ((meta->occ_max[0] + 6) | 3)  : 31;
+    int cy0 = (meta->occ_min[1] - 6 > 0)  ? ((meta->occ_min[1] - 6) & ~3) : 0;
+    int cy1 = (meta->occ_max[1] + 6 < 31) ? ((meta->occ_max[1] + 6) | 3)  : 31;
+    int cz0 = (meta->occ_min[2] - 6 > 0)  ? ((meta->occ_min[2] - 6) & ~3) : 0;
+    int cz1 = (meta->occ_max[2] + 6 < 31) ? ((meta->occ_max[2] + 6) | 3)  : 31;
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.w,     cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.m,     cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.s,     cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.vx,    cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.vy,    cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.vz,    cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.ac,    cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.pre_w, cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.pre_s, cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_fill_box(g_tmv_parcel_pad.tk, 295.0f, cx0, cx1, cy0, cy1, cz0, cz1);
 
     for (int z = meta->occ_min[2]; z <= meta->occ_max[2]; z++) {
         for (int y = meta->occ_min[1]; y <= meta->occ_max[1]; y++) {
@@ -826,20 +861,27 @@ static inline void tmv_parcel_post_pde_solve(
     int y1 = meta->occ_max[1] + 2; if (y1 > TMV_PARCEL_DIM - 2) y1 = TMV_PARCEL_DIM - 2;
     int z1 = meta->occ_max[2] + 2; if (z1 > TMV_PARCEL_DIM - 2) z1 = TMV_PARCEL_DIM - 2;
 
-    memset(g_tmv_parcel_pad.w,    0, sizeof(g_tmv_parcel_pad.w));
-    memset(g_tmv_parcel_pad.m,    0, sizeof(g_tmv_parcel_pad.m));
-    memset(g_tmv_parcel_pad.s,    0, sizeof(g_tmv_parcel_pad.s));
-    memset(g_tmv_parcel_pad.vx,   0, sizeof(g_tmv_parcel_pad.vx));
-    memset(g_tmv_parcel_pad.vy,   0, sizeof(g_tmv_parcel_pad.vy));
-    memset(g_tmv_parcel_pad.vz,   0, sizeof(g_tmv_parcel_pad.vz));
-    memset(g_tmv_parcel_pad.ac,   0, sizeof(g_tmv_parcel_pad.ac));
-    memset(g_tmv_parcel_pad.p,    0, sizeof(g_tmv_parcel_pad.p));
-    memset(g_tmv_parcel_pad.blur, 0, sizeof(g_tmv_parcel_pad.blur));
-    memset(g_tmv_parcel_pad.div,  0, sizeof(g_tmv_parcel_pad.div));
-    memset(g_tmv_parcel_pad.nw,   0, sizeof(g_tmv_parcel_pad.nw));
-    memset(g_tmv_parcel_pad.nm,   0, sizeof(g_tmv_parcel_pad.nm));
-    memset(g_tmv_parcel_pad.nt,   0, sizeof(g_tmv_parcel_pad.nt));
-    for (int i = 0; i < TMV_PARCEL_CELLS; i++) g_tmv_parcel_pad.tk[i] = 295.0f;
+    int cx0 = ((x0 >> 2) << 2) - 1; if (cx0 < 0) cx0 = 0;
+    int cy0 = ((y0 >> 2) << 2) - 1; if (cy0 < 0) cy0 = 0;
+    int cz0 = ((z0 >> 2) << 2) - 1; if (cz0 < 0) cz0 = 0;
+    int cx1 = ((x1 >> 2) << 2) + 4; if (cx1 > 31) cx1 = 31;
+    int cy1 = ((y1 >> 2) << 2) + 4; if (cy1 > 31) cy1 = 31;
+    int cz1 = ((z1 >> 2) << 2) + 4; if (cz1 > 31) cz1 = 31;
+
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.w,    cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.m,    cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.s,    cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.vx,   cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.vy,   cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.vz,   cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.ac,   cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.p,    cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.blur, cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.div,  cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.nw,   cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.nm,   cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.nt,   cx0, cx1, cy0, cy1, cz0, cz1);
+    tmv_parcel_pad_fill_box(g_tmv_parcel_pad.tk, 295.0f, cx0, cx1, cy0, cy1, cz0, cz1);
 
     for (int z = z0; z <= z1; z++) {
         for (int y = y0; y <= y1; y++) {
@@ -957,7 +999,7 @@ static inline void tmv_parcel_post_pde_solve(
             }
         }
     }
-    memset(g_tmv_parcel_pad.div, 0, sizeof(g_tmv_parcel_pad.div));
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.div, cx0, cx1, cy0, cy1, cz0, cz1);
 
     bool  zero_g = (gx_cells * gx_cells + gy_cells * gy_cells + gz_cells * gz_cells) < 0.25f;
     float lcx    = (liq_vol > 1.0e-3f) ? (liq_cx / liq_vol) : 16.0f;
@@ -1027,7 +1069,7 @@ static inline void tmv_parcel_post_pde_solve(
         }
     }
 
-    memset(g_tmv_parcel_pad.nw, 0, sizeof(g_tmv_parcel_pad.nw));
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.nw, cx0, cx1, cy0, cy1, cz0, cz1);
     for (int it = 0; it < 6; it++) {
         float* src_p = (it & 1) ? g_tmv_parcel_pad.nw : g_tmv_parcel_pad.p;
         float* dst_p = (it & 1) ? g_tmv_parcel_pad.p  : g_tmv_parcel_pad.nw;
@@ -1096,9 +1138,12 @@ static inline void tmv_parcel_post_pde_solve(
     /* 4. Classify Coarse Interior (`mode == 1`) vs Active Fine Interface/Cut-Cell/Acoustic (`mode == 2`) `4x4x4` PDE Bricks */
     memset(meta->brick_mode, 0, sizeof(meta->brick_mode));
     int n_coarse = 0, n_fine = 0;
-    for (int bz = 0; bz < 8; bz++) {
-        for (int by = 0; by < 8; by++) {
-            for (int bx = 0; bx < 8; bx++) {
+    int fbx0 = x0 >> 2, fbx1 = x1 >> 2;
+    int fby0 = y0 >> 2, fby1 = y1 >> 2;
+    int fbz0 = z0 >> 2, fbz1 = z1 >> 2;
+    for (int bz = fbz0; bz <= fbz1; bz++) {
+        for (int by = fby0; by <= fby1; by++) {
+            for (int bx = fbx0; bx <= fbx1; bx++) {
                 int bi = (bz * 8 + by) * 8 + bx;
                 bool any_fluid = false, needs_fine = false;
                 for (int lz = 0; lz < 4; lz++) {
@@ -1214,14 +1259,20 @@ static inline void tmv_parcel_post_pde_solve(
         }
     }
 
-    memset(g_tmv_parcel_pad.w,  0, sizeof(g_tmv_parcel_pad.w));
-    memset(g_tmv_parcel_pad.m,  0, sizeof(g_tmv_parcel_pad.m));
-    memset(g_tmv_parcel_pad.s,  0, sizeof(g_tmv_parcel_pad.s));
-    memset(g_tmv_parcel_pad.vx, 0, sizeof(g_tmv_parcel_pad.vx));
-    memset(g_tmv_parcel_pad.vy, 0, sizeof(g_tmv_parcel_pad.vy));
-    memset(g_tmv_parcel_pad.vz, 0, sizeof(g_tmv_parcel_pad.vz));
-    memset(g_tmv_parcel_pad.ac, 0, sizeof(g_tmv_parcel_pad.ac));
-    for (int i = 0; i < TMV_PARCEL_CELLS; i++) g_tmv_parcel_pad.tk[i] = 295.0f;
+    int ux0 = (sx0 - 2 > 0)  ? ((sx0 - 2) & ~3) : 0;
+    int uy0 = (sy0 - 2 > 0)  ? ((sy0 - 2) & ~3) : 0;
+    int uz0 = (sz0 - 2 > 0)  ? ((sz0 - 2) & ~3) : 0;
+    int ux1 = (sx1 + 2 < 31) ? ((sx1 + 2) | 3)  : 31;
+    int uy1 = (sy1 + 2 < 31) ? ((sy1 + 2) | 3)  : 31;
+    int uz1 = (sz1 + 2 < 31) ? ((sz1 + 2) | 3)  : 31;
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.w,  ux0, ux1, uy0, uy1, uz0, uz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.m,  ux0, ux1, uy0, uy1, uz0, uz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.s,  ux0, ux1, uy0, uy1, uz0, uz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.vx, ux0, ux1, uy0, uy1, uz0, uz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.vy, ux0, ux1, uy0, uy1, uz0, uz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.vz, ux0, ux1, uy0, uy1, uz0, uz1);
+    tmv_parcel_pad_zero_box(g_tmv_parcel_pad.ac, ux0, ux1, uy0, uy1, uz0, uz1);
+    tmv_parcel_pad_fill_box(g_tmv_parcel_pad.tk, 295.0f, ux0, ux1, uy0, uy1, uz0, uz1);
 
     float com_x = 0.0f, com_y = 0.0f, com_z = 0.0f, rho_sum = 0.0f;
     float tw_acc = 0.0f, tm_acc = 0.0f, ts_acc = 0.0f;
@@ -1343,22 +1394,39 @@ static inline void tmv_parcel_post_pde_solve(
         meta->prev_com[2] = cz + (float)sz;
 
         if (sx != 0 || sy != 0 || sz != 0) {
-            memset(g_tmv_parcel_pad.nw,  0, sizeof(g_tmv_parcel_pad.nw));
-            memset(g_tmv_parcel_pad.nm,  0, sizeof(g_tmv_parcel_pad.nm));
-            memset(g_tmv_parcel_pad.ns,  0, sizeof(g_tmv_parcel_pad.ns));
-            memset(g_tmv_parcel_pad.nt,  0, sizeof(g_tmv_parcel_pad.nt));
-            memset(g_tmv_parcel_pad.nu,  0, sizeof(g_tmv_parcel_pad.nu));
-            memset(g_tmv_parcel_pad.nv,  0, sizeof(g_tmv_parcel_pad.nv));
-            memset(g_tmv_parcel_pad.nwv, 0, sizeof(g_tmv_parcel_pad.nwv));
-            memset(g_tmv_parcel_pad.nac, 0, sizeof(g_tmv_parcel_pad.nac));
+            int qx0 = (sx0 > 1) ? sx0 : 1, qx1 = (sx1 < 30) ? sx1 : 30;
+            int qy0 = (sy0 > 1) ? sy0 : 1, qy1 = (sy1 < 30) ? sy1 : 30;
+            int qz0 = (sz0 > 1) ? sz0 : 1, qz1 = (sz1 < 30) ? sz1 : 30;
+            int dx0 = qx0 + sx; if (dx0 < 1) dx0 = 1;
+            int dx1 = qx1 + sx; if (dx1 > 30) dx1 = 30;
+            int dy0 = qy0 + sy; if (dy0 < 1) dy0 = 1;
+            int dy1 = qy1 + sy; if (dy1 > 30) dy1 = 30;
+            int dz0 = qz0 + sz; if (dz0 < 1) dz0 = 1;
+            int dz1 = qz1 + sz; if (dz1 > 30) dz1 = 30;
+
+            int bx0 = (dx0 - 2 > 0)  ? ((dx0 - 2) & ~3) : 0;
+            int by0 = (dy0 - 2 > 0)  ? ((dy0 - 2) & ~3) : 0;
+            int bz0 = (dz0 - 2 > 0)  ? ((dz0 - 2) & ~3) : 0;
+            int bx1 = (dx1 + 2 < 31) ? ((dx1 + 2) | 3)  : 31;
+            int by1 = (dy1 + 2 < 31) ? ((dy1 + 2) | 3)  : 31;
+            int bz1 = (dz1 + 2 < 31) ? ((dz1 + 2) | 3)  : 31;
+
+            tmv_parcel_pad_zero_box(g_tmv_parcel_pad.nw,  bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_zero_box(g_tmv_parcel_pad.nm,  bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_zero_box(g_tmv_parcel_pad.ns,  bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_zero_box(g_tmv_parcel_pad.nt,  bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_zero_box(g_tmv_parcel_pad.nu,  bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_zero_box(g_tmv_parcel_pad.nv,  bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_zero_box(g_tmv_parcel_pad.nwv, bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_zero_box(g_tmv_parcel_pad.nac, bx0, bx1, by0, by1, bz0, bz1);
 
             int sminx = TMV_PARCEL_DIM, sminy = TMV_PARCEL_DIM, sminz = TMV_PARCEL_DIM;
             int smaxx = -1, smaxy = -1, smaxz = -1;
-            for (int z = 1; z < TMV_PARCEL_DIM - 1; z++) {
+            for (int z = qz0; z <= qz1; z++) {
                 int nz = z + sz; if (nz < 1) nz = 1; else if (nz > TMV_PARCEL_DIM - 2) nz = TMV_PARCEL_DIM - 2;
-                for (int y = 1; y < TMV_PARCEL_DIM - 1; y++) {
+                for (int y = qy0; y <= qy1; y++) {
                     int ny = y + sy; if (ny < 1) ny = 1; else if (ny > TMV_PARCEL_DIM - 2) ny = TMV_PARCEL_DIM - 2;
-                    for (int x = 1; x < TMV_PARCEL_DIM - 1; x++) {
+                    for (int x = qx0; x <= qx1; x++) {
                         int si = tmv_parcel_idx(x, y, z);
                         float mw = g_tmv_parcel_pad.w[si], mm = g_tmv_parcel_pad.m[si], ms = g_tmv_parcel_pad.s[si];
                         float tot = mw + mm + ms;
@@ -1384,20 +1452,25 @@ static inline void tmv_parcel_post_pde_solve(
                     }
                 }
             }
-            for (int i = 0; i < TMV_PARCEL_CELLS; i++) {
-                if (g_tmv_parcel_pad.nw[i] + g_tmv_parcel_pad.nm[i] + g_tmv_parcel_pad.ns[i] <= 1.0e-6f) {
-                    g_tmv_parcel_pad.nt[i]  = 295.0f;
-                    g_tmv_parcel_pad.nac[i] = 0.0f;
+            for (int z = bz0; z <= bz1; z++) {
+                for (int y = by0; y <= by1; y++) {
+                    for (int x = bx0; x <= bx1; x++) {
+                        int i = tmv_parcel_idx(x, y, z);
+                        if (g_tmv_parcel_pad.nw[i] + g_tmv_parcel_pad.nm[i] + g_tmv_parcel_pad.ns[i] <= 1.0e-6f) {
+                            g_tmv_parcel_pad.nt[i]  = 295.0f;
+                            g_tmv_parcel_pad.nac[i] = 0.0f;
+                        }
+                    }
                 }
             }
-            memcpy(g_tmv_parcel_pad.w,  g_tmv_parcel_pad.nw,  sizeof(g_tmv_parcel_pad.nw));
-            memcpy(g_tmv_parcel_pad.m,  g_tmv_parcel_pad.nm,  sizeof(g_tmv_parcel_pad.nm));
-            memcpy(g_tmv_parcel_pad.s,  g_tmv_parcel_pad.ns,  sizeof(g_tmv_parcel_pad.ns));
-            memcpy(g_tmv_parcel_pad.tk, g_tmv_parcel_pad.nt,  sizeof(g_tmv_parcel_pad.nt));
-            memcpy(g_tmv_parcel_pad.vx, g_tmv_parcel_pad.nu,  sizeof(g_tmv_parcel_pad.nu));
-            memcpy(g_tmv_parcel_pad.vy, g_tmv_parcel_pad.nv,  sizeof(g_tmv_parcel_pad.nv));
-            memcpy(g_tmv_parcel_pad.vz, g_tmv_parcel_pad.nwv, sizeof(g_tmv_parcel_pad.nwv));
-            memcpy(g_tmv_parcel_pad.ac, g_tmv_parcel_pad.nac, sizeof(g_tmv_parcel_pad.nac));
+            tmv_parcel_pad_copy_box(g_tmv_parcel_pad.w,  g_tmv_parcel_pad.nw,  bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_copy_box(g_tmv_parcel_pad.m,  g_tmv_parcel_pad.nm,  bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_copy_box(g_tmv_parcel_pad.s,  g_tmv_parcel_pad.ns,  bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_copy_box(g_tmv_parcel_pad.tk, g_tmv_parcel_pad.nt,  bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_copy_box(g_tmv_parcel_pad.vx, g_tmv_parcel_pad.nu,  bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_copy_box(g_tmv_parcel_pad.vy, g_tmv_parcel_pad.nv,  bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_copy_box(g_tmv_parcel_pad.vz, g_tmv_parcel_pad.nwv, bx0, bx1, by0, by1, bz0, bz1);
+            tmv_parcel_pad_copy_box(g_tmv_parcel_pad.ac, g_tmv_parcel_pad.nac, bx0, bx1, by0, by1, bz0, bz1);
             if (smaxx >= sminx) {
                 meta->occ_min[0] = sminx; meta->occ_min[1] = sminy; meta->occ_min[2] = sminz;
                 meta->occ_max[0] = smaxx; meta->occ_max[1] = smaxy; meta->occ_max[2] = smaxz;
@@ -2033,23 +2106,67 @@ static inline int tmv_parcel_pack_gpu_zslab(
     *out_z0     = z0;
     *out_zcount = zc;
 
-    const float vel_to_lat = 1.0f / 125.0f;
+    const float    vel_to_lat = 1.0f / 125.0f;
+    const uint32_t vac_w1     = cinterop_pack2x16(0.0f, 295.0f);
+    const uint32_t vac_w3     = cinterop_pack2x16(0.0f, 1.0f);
+    const uint32_t sol_w3     = cinterop_pack2x16(0.0f, -2.0f);
     uint32_t* wp = dst_u32;
     for (int z = z0; z <= z1; z++) {
+        int bz       = z >> 2;
+        int lz_shift = (z & 3) << 4;
         for (int y = 0; y < TMV_PARCEL_DIM; y++) {
-            for (int x = 0; x < TMV_PARCEL_DIM; x++) {
-                int i = (z << 10) | (y << 5) | x;
-                float mw, mm, ms, tk, vx, vy, vz, ac;
-                tmv_parcel_read_cell(dir, sbuf, x, y, z, &mw, &mm, &ms, &tk, &vx, &vy, &vz, &ac);
-                float uxl = tmv_parcel_clampf(vx * vel_to_lat, -0.34f, 0.34f);
-                float uyl = tmv_parcel_clampf(vy * vel_to_lat, -0.34f, 0.34f);
-                float uzl = tmv_parcel_clampf(vz * vel_to_lat, -0.34f, 0.34f);
-                float rac = meta->solid[i] ? -2.0f : tmv_parcel_clampf(1.0f + ac, 0.65f, 1.55f);
-                wp[0] = cinterop_pack2x16(mw, mm);
-                wp[1] = cinterop_pack2x16(ms, tk);
-                wp[2] = cinterop_pack2x16(uxl, uyl);
-                wp[3] = cinterop_pack2x16(uzl, rac);
-                wp += 4;
+            int by       = y >> 2;
+            int ly_shift = lz_shift | ((y & 3) << 2);
+            int row_i    = (z << 10) | (y << 5);
+            int b_row    = (bz * TMV_PARCEL_BDIM + by) * TMV_PARCEL_BDIM;
+            for (int bx = 0; bx < TMV_PARCEL_BDIM; bx++) {
+                uint32_t sl = dir[b_row + bx];
+                int x_base  = bx << 2;
+                if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) {
+                    for (int lx = 0; lx < 4; lx++) {
+                        int i = row_i | (x_base + lx);
+                        wp[0] = 0u;
+                        wp[1] = vac_w1;
+                        wp[2] = 0u;
+                        wp[3] = meta->solid[i] ? sol_w3 : vac_w3;
+                        wp += 4;
+                    }
+                } else {
+                    size_t pbase = (size_t)(sl & CPDE_PAYLOAD30) * (size_t)(TMV_PARCEL_NCH * 64) + (size_t)ly_shift;
+                    for (int lx = 0; lx < 4; lx++) {
+                        int i    = row_i | (x_base + lx);
+                        size_t b = pbase + (size_t)lx;
+                        float w  = sbuf[b + 0u * 64u];
+                        float m  = sbuf[b + 1u * 64u];
+                        float s  = sbuf[b + 2u * 64u];
+                        float mw = (w > 0.0f) ? w : 0.0f;
+                        float mm = (m > 0.0f) ? m : 0.0f;
+                        float ms = (s > 0.0f) ? s : 0.0f;
+                        float vx = sbuf[b + 4u * 64u];
+                        float vy = sbuf[b + 5u * 64u];
+                        float vz = sbuf[b + 6u * 64u];
+                        float ac = sbuf[b + 7u * 64u];
+                        if (mw + mm + ms <= 1.0e-5f && vx == 0.0f && vy == 0.0f && vz == 0.0f && ac == 0.0f) {
+                            wp[0] = 0u;
+                            wp[1] = vac_w1;
+                            wp[2] = 0u;
+                            wp[3] = meta->solid[i] ? sol_w3 : vac_w3;
+                        } else {
+                            float tk  = (mw + mm + ms > 1.0e-5f)
+                                      ? tmv_parcel_clampf(295.0f + sbuf[b + 3u * 64u], 250.0f, 3200.0f)
+                                      : 295.0f;
+                            float uxl = tmv_parcel_clampf(vx * vel_to_lat, -0.34f, 0.34f);
+                            float uyl = tmv_parcel_clampf(vy * vel_to_lat, -0.34f, 0.34f);
+                            float uzl = tmv_parcel_clampf(vz * vel_to_lat, -0.34f, 0.34f);
+                            float rac = meta->solid[i] ? -2.0f : tmv_parcel_clampf(1.0f + ac, 0.65f, 1.55f);
+                            wp[0] = cinterop_pack2x16(mw, mm);
+                            wp[1] = cinterop_pack2x16(ms, tk);
+                            wp[2] = cinterop_pack2x16(uxl, uyl);
+                            wp[3] = cinterop_pack2x16(uzl, rac);
+                        }
+                        wp += 4;
+                    }
+                }
             }
         }
     }

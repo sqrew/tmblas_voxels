@@ -204,18 +204,16 @@
                   c1   (+ (* c01  (- 1.0 fy)) (* c11  fy))]
               (+ (* c0 (- 1.0 fz)) (* c1 fz))))))))
 
-  ;; Project occupied voxels/bricks of a solid `BlasRigidBody` (`sblas`) into `fp`'s `32^3` cut-cell `solid[]` mask!
+  ;; Project occupied voxels/bricks of a solid `PyramidBlas64` (`sblas` at `(sgpos, srot, svs)`) into `fp`'s `32^3` cut-cell `solid[]` mask!
   ;;   - When `svs > 1.35 * fvs` (smol fluid vs larger solid body): runs O(1) parcel-grid trilinear `sdf_q8`
   ;;     queries (`<= 3,375` pts regardless of scale!) so even `1 mm` water lands on the exact smooth `sdf_q8 == 0` surface!
-  ;;   - When `svs <= 1.35 * fvs` (fine/comparable solid pebbles): runs fast brick-window forward projection!
-  (defn project-solid-into-fluid! [fp sbody sblas pool]
+  ;;   - When `svs <= 1.35 * fvs` (fine/comparable solid pebbles or `TelescopingPlug`s): runs fast brick-window forward projection!
+  (defn project-pyramid-pose-into-fluid! [fp sgpos-ref srot svs sblas pool]
     (let [fpos   (FluidParcel.pos fp)
           fvs    @(FluidParcel.voxel-size fp)
           tiny   (Double.pow 10.0 -300.0)
           inv-fv (/ 1.0 (max tiny fvs))
-          sgpos  (BlasDynamics.geometric-center sbody)
-          srot   (BlasRigidBody.rot sbody)
-          svs    @(BlasRigidBody.voxel-size sbody)
+          sgpos  @sgpos-ref
           inv-sv (/ 1.0 (max tiny svs))
           bd     @(PyramidBlas64.bdim sblas)
           dm-f   (* 0.5 (Double.from-int @(PyramidBlas64.dim sblas)))
@@ -335,6 +333,11 @@
                                                           (and (>= (+ vcz hr-v) oz0) (<= (- vcz hr-v) oz1))))))
                                             (set! hits (+ hits 1))))))))))))))))))
             hits)))))
+
+  (defn project-solid-into-fluid! [fp sbody sblas pool]
+    (let [sgpos (BlasDynamics.geometric-center sbody)]
+      (project-pyramid-pose-into-fluid!
+        fp &sgpos (BlasRigidBody.rot sbody) @(BlasRigidBody.voxel-size sbody) sblas pool)))
 
   ;; Project Cyclic Menger `HashDag64` solid cells into a `pock-macro` `FluidParcel`!
   (defn project-menger-into-fluid! [sc fp]
@@ -487,6 +490,55 @@
                                          (> (cblas-get-voxel-temp-k draw) 650.0))
                                 (ignore (thermal-quench-at-voxel!
                                           sc pid @(BlasRigidBody.inst-id dbody) dbid svx svy svz 4.6 300.0))))))))))))))
+        ;; Project `16x`-per-hop `TelescopingPlug` micro-surfaces so micro-scale water/magma pools inside carved
+        ;; micro-bowls/channels and routes splash/buoyancy coupling back onto 6-DOF host shards!
+        (let [plgs (GeodeScene.plugs sc)
+              nplg (Array.length plgs)]
+          (when (> nplg 0)
+            (let [pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                  ents (TlasIndex.entries (TmblasPocket.tlas pock))]
+              (for [pi 0 nplg]
+                (let [plg (Array.unsafe-nth plgs pi)]
+                  (when (= @(TelescopingPlug.pocket-id plg) pid)
+                    (let [piid     @(TelescopingPlug.plug-iid plg)
+                          pbid     @(TelescopingPlug.plug-bid plg)
+                          pvs      @(TelescopingPlug.plug-vs plg)
+                          phd      (* 56.0 pvs)
+                          root-iid (TmblasPlugs.resolve-root-inst plgs pid piid)
+                          r-di     (find-dyn-body-idx sc pid root-iid)
+                          trel     (TmblasPlugs.root-rel-pos plgs pid piid)]
+                      (if (>= r-di 0)
+                        (let [rbody (DynBody.body (Array.unsafe-nth dlist r-di))
+                              rgpos (BlasDynamics.geometric-center rbody)
+                              rrot  @(BlasRigidBody.rot rbody)
+                              pgpos (Vector3.add &rgpos &(Quaternion.rotate &rrot &trel))]
+                          (when (< (Vector3.mag &(Vector3.sub (FluidParcel.pos fp) &pgpos)) (+ fhd phd))
+                            (let [hc (project-pyramid-pose-into-fluid!
+                                       fp &pgpos &rrot pvs (Array.unsafe-nth blst pbid) (GeodeScene.ring-pool sc))]
+                              (when (> hc 0)
+                                (do
+                                  (set! wall-cnt (+ wall-cnt hc))
+                                  (Array.push-back! out-info r-di)
+                                  (Array.push-back! out-info hc)
+                                  (when (>= hc dyn-hc)
+                                    (do
+                                      (set! dyn-hit r-di)
+                                      (set! dyn-hc  hc))))))))
+                        (when (and (>= root-iid 0)
+                                   (and (< root-iid (Array.length ents))
+                                        @(TlasEntry.active (Array.unsafe-nth ents root-iid))))
+                          (let [rent  @(Array.unsafe-nth ents root-iid)
+                                rgpos @(TlasEntry.pos &rent)
+                                rrot  @(TlasEntry.rot &rent)
+                                pgpos (Vector3.add &rgpos &(Quaternion.rotate &rrot &trel))]
+                            (when (< (Vector3.mag &(Vector3.sub (FluidParcel.pos fp) &pgpos)) (+ fhd phd))
+                              (let [hc (project-pyramid-pose-into-fluid!
+                                         fp &pgpos &rrot pvs (Array.unsafe-nth blst pbid) (GeodeScene.ring-pool sc))]
+                                (when (> hc 0)
+                                  (do
+                                    (set! wall-cnt   (+ wall-cnt hc))
+                                    (set! static-cnt (+ static-cnt hc))))))))))))))))
+
         (when (and (= pid pmac) (sphere-overlaps-menger-pillars? sc (FluidParcel.pos fp) fhd))
           (let [hc (project-menger-into-fluid! sc fp)]
             (when (> hc 0)

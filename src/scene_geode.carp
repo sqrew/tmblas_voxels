@@ -31,9 +31,9 @@
 (load "scene_solid_stress.carp")
 (load "scene_fluids.carp")
 (load "scene_atmos.carp")
+(load "scene_plugs.carp")
 (load "scene_tools.carp")
 (load "scene_blueprints.carp")
-(load "scene_plugs.carp")
 (load "scene_scalar.carp")
 (load "scene_navigation.carp")
 
@@ -197,6 +197,82 @@
                           (when (and (= pid pmac) (sphere-overlaps-menger-pillars? sc &gpos hd-i))
                             (when (collide-vs-menger-dag! sc body)
                               (set! hit-static? true)))
+
+                          ;; 2B. Collide against `16x`-per-hop `TelescopingPlug` micro-surfaces (static walls & 6-DOF host shards!)
+                          ;;     so micro-pebbles bounce off telescoped bowls/pedestals instead of phasing through punched `2x2x2` apertures!
+                          (let [plgs (GeodeScene.plugs sc)
+                                nplg (Array.length plgs)]
+                            (when (> nplg 0)
+                              (let [my-iid @(BlasRigidBody.inst-id body)]
+                                (for [pi 0 nplg]
+                                  (let [plg (Array.unsafe-nth plgs pi)]
+                                    (when (= @(TelescopingPlug.pocket-id plg) pid)
+                                      (let [piid     @(TelescopingPlug.plug-iid plg)
+                                            pbid     @(TelescopingPlug.plug-bid plg)
+                                            pvs      @(TelescopingPlug.plug-vs plg)
+                                            phd      (* 56.0 pvs)
+                                            root-iid (TmblasPlugs.resolve-root-inst plgs pid piid)]
+                                        (when (and (/= root-iid my-iid)
+                                                   (not (bodies-directly-jointed? sc pid my-iid root-iid)))
+                                          (let [r-di (find-dyn-body-idx sc pid root-iid)]
+                                            (if (>= r-di 0)
+                                              (let [rdb     (Array.unsafe-nth dlist r-di)
+                                                    rbody   (DynBody.body rdb)
+                                                    rgpos   (BlasDynamics.geometric-center rbody)
+                                                    rrot    @(BlasRigidBody.rot rbody)
+                                                    trel    (TmblasPlugs.root-rel-pos plgs pid piid)
+                                                    pgpos   (Vector3.add &rgpos &(Quaternion.rotate &rrot &trel))
+                                                    cur-gp  (BlasDynamics.geometric-center body)]
+                                                (when (< (Vector3.mag &(Vector3.sub &cur-gp &pgpos)) (+ hd-i phd))
+                                                  (let [vr0  @(BlasRigidBody.vel rbody)
+                                                        vi0  @(BlasRigidBody.vel body)
+                                                        bvs  @(BlasRigidBody.voxel-size body)
+                                                        cts  (BlasNarrowphase.collide-pyramids
+                                                               (Array.unsafe-nth blst @(BlasRigidBody.blas-id body))
+                                                               &cur-gp (BlasRigidBody.rot body) bvs
+                                                               (Array.unsafe-nth blst pbid)
+                                                               &pgpos &rrot pvs true 24)]
+                                                    (when (> (Array.length &cts) 0)
+                                                      (let [rspd (Vector3.mag &(Vector3.sub &vi0 &vr0))]
+                                                        (do
+                                                          (when (> rspd (* 0.42 (min bvs pvs)))
+                                                            (do
+                                                              (DynBody.set-awake! rdb true)
+                                                              (DynBody.set-calm-ticks! rdb 0)))
+                                                          (let [jn (BlasDynamics.resolve-contacts!
+                                                                     body rbody &cts (* 0.04 (min bvs pvs)) 0.65)]
+                                                            (do
+                                                              (set! gpos (BlasDynamics.geometric-center body))
+                                                              (when (> jn 0.0)
+                                                                (let [dvr (Vector3.sub (BlasRigidBody.vel rbody) &vr0)]
+                                                                  (do
+                                                                    (Array.aset! &dv-con r-di (Vector3.add (Array.unsafe-nth &dv-con r-di) &dvr))
+                                                                    (GeodeScene.set-bounce-count! sc (+ @(GeodeScene.bounce-count sc) 1)))))))))))))
+                                              (for [si 0 ns]
+                                                (let [sb    (Array.unsafe-nth slist si)
+                                                      sbody (StaticBody.body sb)]
+                                                  (when (and (= @(StaticBody.pocket-id sb) pid)
+                                                             (= @(BlasRigidBody.inst-id sbody) root-iid))
+                                                    (let [sgpos  (BlasDynamics.geometric-center sbody)
+                                                          srot   @(BlasRigidBody.rot sbody)
+                                                          trel   (TmblasPlugs.root-rel-pos plgs pid piid)
+                                                          pgpos  (Vector3.add &sgpos &(Quaternion.rotate &srot &trel))
+                                                          cur-gp (BlasDynamics.geometric-center body)]
+                                                      (when (< (Vector3.mag &(Vector3.sub &cur-gp &pgpos)) (+ hd-i phd))
+                                                        (let [bvs @(BlasRigidBody.voxel-size body)
+                                                              cts (BlasNarrowphase.collide-pyramids
+                                                                    (Array.unsafe-nth blst @(BlasRigidBody.blas-id body))
+                                                                    &cur-gp (BlasRigidBody.rot body) bvs
+                                                                    (Array.unsafe-nth blst pbid)
+                                                                    &pgpos &srot pvs true 32)]
+                                                          (when (> (Array.length &cts) 0)
+                                                            (let [jn (BlasDynamics.resolve-contacts!
+                                                                       body sbody &cts (* 0.04 (min bvs pvs)) 0.65)]
+                                                              (do
+                                                                (set! hit-static? true)
+                                                                (set! gpos (BlasDynamics.geometric-center body))
+                                                                (when (> jn 0.0)
+                                                                  (GeodeScene.set-bounce-count! sc (+ @(GeodeScene.bounce-count sc) 1))))))))))))))))))))))
 
                           ;; Resting projectile / quenched-crust sleep transition (`orbiting shards & active motorized joints never sleep!`)
                           (when (and @(DynBody.is-projectile db)

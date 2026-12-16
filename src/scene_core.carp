@@ -345,34 +345,65 @@
   ;; Unified Multiscale Raycast across `PyramidBlas64` Scale Pockets + `HashDag64` Menger + `TelescopingPlug` Root Resolution!
   (defn pick-ray-ex [sc ray-origin ray-dir cam-scale max-t-cam min-oct max-oct layer-mask check-menger? skip-pid skip-root-iid]
     (let [nrd   (Vector3.normalize ray-dir)
-          shit  (TmblasWorld.raycast-pyramids
-                  (GeodeScene.world sc) (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
-                  ray-origin &nrd cam-scale max-t-cam min-oct max-oct layer-mask)
-          spid  (if @(TmblasMultiscaleHit.hit &shit) @(TmblasMultiscaleHit.pocket-id &shit) -1)
-          siid  (if @(TmblasMultiscaleHit.hit &shit) @(TmblasMultiscaleHit.inst-id &shit) -1)
-          sroot (if (>= spid 0) (TmblasPlugs.resolve-root-inst (GeodeScene.plugs sc) spid siid) -1)
-          s-ok? (and @(TmblasMultiscaleHit.hit &shit)
-                     (not (and (>= skip-pid 0) (and (= spid skip-pid) (= sroot skip-root-iid)))))
-          t-sol (if s-ok? @(TmblasMultiscaleHit.t-ray-scale &shit) max-t-cam)
-          mpick (if check-menger?
-                  (pick-menger-cone sc ray-origin &nrd cam-scale (min max-t-cam t-sol))
-                  (TmvRayPick.miss max-t-cam))]
-      (if @(TmvRayPick.hit &mpick)
-        mpick
-        (if (not s-ok?)
-          (TmvRayPick.miss max-t-cam)
-          (let [pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) spid)
-                wpos @(TmblasMultiscaleHit.world-pos &shit)
-                wnrm (Vector3.normalize (TmblasMultiscaleHit.world-norm &shit))
-                lpt  (TmblasWorld.world-pos->pocket-local pock &wpos)
-                lnrm (Vector3.normalize &(Quaternion.rotate (TmblasPocket.inv-rot pock) &wnrm))
-                hvox (Vector3.init @(TmblasMultiscaleHit.vx &shit)
-                                   @(TmblasMultiscaleHit.vy &shit)
-                                   @(TmblasMultiscaleHit.vz &shit))]
-            (TmvRayPick.init
-              true false false spid siid sroot @(TmblasMultiscaleHit.blas-id &shit) t-sol
-              wpos wnrm lpt lnrm hvox
-              (Vector3.zero) (Vector3.init 0.0 1.0 0.0) 0 0.0))))))
+          pocks (TmblasWorld.pockets (GeodeScene.world sc))
+          saved (the (Array Int) [])]
+      (do
+        ;; Temporarily mask `(skip-pid, skip-root-iid)` (and any `TelescopingPlug` children!) in `TLAS`
+        ;; so `raycast-pyramids` genuinely sees THROUGH the skipped body to hit targets behind it!
+        (when (and (>= skip-pid 0) (and (< skip-pid (Array.length pocks)) (>= skip-root-iid 0)))
+          (let [ents (TlasIndex.entries (TmblasPocket.tlas (Array.unsafe-nth pocks skip-pid)))
+                ne   (Array.length ents)]
+            (do
+              (when (< skip-root-iid ne)
+                (let [e0 (Array.unsafe-nth ents skip-root-iid)]
+                  (when @(TlasEntry.active e0)
+                    (do
+                      (TlasEntry.set-active! e0 false)
+                      (Array.push-back! &saved skip-root-iid)))))
+              (let [plgs (GeodeScene.plugs sc)]
+                (for [pi 0 (Array.length plgs)]
+                  (let [plg  (Array.unsafe-nth plgs pi)
+                        piid @(TelescopingPlug.plug-iid plg)]
+                    (when (and (= @(TelescopingPlug.pocket-id plg) skip-pid)
+                               (and (>= piid 0) (and (< piid ne)
+                                    (= (TmblasPlugs.resolve-root-inst plgs skip-pid piid) skip-root-iid))))
+                      (let [ep (Array.unsafe-nth ents piid)]
+                        (when @(TlasEntry.active ep)
+                          (do
+                            (TlasEntry.set-active! ep false)
+                            (Array.push-back! &saved piid)))))))))))
+        (let [shit (TmblasWorld.raycast-pyramids
+                     (GeodeScene.world sc) (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
+                     ray-origin &nrd cam-scale max-t-cam min-oct max-oct layer-mask)]
+          (do
+            (when (> (Array.length &saved) 0)
+              (let [ents (TlasIndex.entries (TmblasPocket.tlas (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) skip-pid)))]
+                (for [si 0 (Array.length &saved)]
+                  (TlasEntry.set-active! (Array.unsafe-nth ents @(Array.unsafe-nth &saved si)) true))))
+            (let [spid  (if @(TmblasMultiscaleHit.hit &shit) @(TmblasMultiscaleHit.pocket-id &shit) -1)
+                  siid  (if @(TmblasMultiscaleHit.hit &shit) @(TmblasMultiscaleHit.inst-id &shit) -1)
+                  sroot (if (>= spid 0) (TmblasPlugs.resolve-root-inst (GeodeScene.plugs sc) spid siid) -1)
+                  s-ok? @(TmblasMultiscaleHit.hit &shit)
+                  t-sol (if s-ok? @(TmblasMultiscaleHit.t-ray-scale &shit) max-t-cam)
+                  mpick (if check-menger?
+                          (pick-menger-cone sc ray-origin &nrd cam-scale (min max-t-cam t-sol))
+                          (TmvRayPick.miss max-t-cam))]
+              (if @(TmvRayPick.hit &mpick)
+                mpick
+                (if (not s-ok?)
+                  (TmvRayPick.miss max-t-cam)
+                  (let [pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) spid)
+                        wpos @(TmblasMultiscaleHit.world-pos &shit)
+                        wnrm (Vector3.normalize (TmblasMultiscaleHit.world-norm &shit))
+                        lpt  (TmblasWorld.world-pos->pocket-local pock &wpos)
+                        lnrm (Vector3.normalize &(Quaternion.rotate (TmblasPocket.inv-rot pock) &wnrm))
+                        hvox (Vector3.init @(TmblasMultiscaleHit.vx &shit)
+                                           @(TmblasMultiscaleHit.vy &shit)
+                                           @(TmblasMultiscaleHit.vz &shit))]
+                    (TmvRayPick.init
+                      true false false spid siid sroot @(TmblasMultiscaleHit.blas-id &shit) t-sol
+                      wpos wnrm lpt lnrm hvox
+                      (Vector3.zero) (Vector3.init 0.0 1.0 0.0) 0 0.0))))))))))
 
   (defn pick-ray [sc ray-origin ray-dir cam-scale layer-mask]
     (pick-ray-ex sc ray-origin ray-dir cam-scale 2000000.0 -14.0 20.0 layer-mask true -1 -1))

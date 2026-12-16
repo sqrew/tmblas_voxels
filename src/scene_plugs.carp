@@ -1,10 +1,9 @@
 ;; =============================================================================
 ;; tmblas_voxels / src/scene_plugs.carp
-;; Scene-Level `GeodeScene` Orchestration for:
-;;   1. `carp-tmblas` `TmblasPlugs` (`16x`-per-hop Telescoping Pocket Plugs +
-;;      Collar-Anchored 6-DOF Micro-Spall Fracture & LRU Eviction)
-;;   2. `carp-sdf-blas` `SdfBaker` (`sculpt-sphere-sdf!` & `carve-swept-quad-sdf!`
-;;      Continuous 60-FPS Swept 3D Planar Laser Slicer)
+;; Scene-Level `GeodeScene` Lifecycle for `carp-tmblas` `TmblasPlugs`:
+;;   - `16x`-per-hop Telescoping Pocket Plugs (`1..6` hops -> `16.7M x` finer!)
+;;   - Nyquist-Safe `16^3 -> 1` Coarsening LRU Eviction (`evict-lru-plug!`)
+;;   - Collar-Anchored 6-DOF Micro-Spall Fracture (`sever-plug-islands!`)
 ;; =============================================================================
 
 (defmodule GeodeScene
@@ -20,8 +19,9 @@
       @(BlasSlabBounds.min-y sb) @(BlasSlabBounds.max-y sb)
       @(BlasSlabBounds.min-z sb) @(BlasSlabBounds.max-z sb)))
 
-  ;; Lossless LRU eviction of the oldest leaf `TelescopingPlug` via `TmblasPlugs.pick-lru-leaf`
-  ;; and `TmblasPlugs.restore-parent-2x2x2!`!
+  ;; Nyquist-safe LRU eviction of the oldest leaf `TelescopingPlug`:
+  ;;   - Unedited / sub-Nyquist micro-scratches restore `saved-words` bit-for-bit (`0.0` macro curvature drift!).
+  ;;   - Macroscopic tunnels, clay builds, material inlays, & scorching coarsen (`16^3 -> 1`) into the parent `2x2x2` aperture!
   (defn evict-lru-plug! [sc]
     (let [plgs     (GeodeScene.plugs sc)
           np       (Array.length plgs)
@@ -38,24 +38,42 @@
               pz0   @(TelescopingPlug.pz0 &vplg)
               swrds (TelescopingPlug.saved-words &vplg)
               ssol  @(TelescopingPlug.saved-solid &vplg)
+              ed?   @(TelescopingPlug.edited &vplg)
               pock  (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
               tlas  (TmblasPocket.tlas pock)
               ents  (TlasIndex.entries tlas)
-              pool  (GeodeScene.ring-pool sc)]
+              pool  (GeodeScene.ring-pool sc)
+              par-mod-flags 0
+              par-bid-saved -1]
           (do
             (when (and (>= pari 0) (and (< pari (Array.length ents))
                                         @(TlasEntry.active (Array.unsafe-nth ents pari))))
-              (let [par-bid  @(TlasEntry.blas-id (Array.unsafe-nth ents pari))
+              (let [raw-pbid @(TlasEntry.blas-id (Array.unsafe-nth ents pari))
+                    par-bid  (if ed? (ensure-unique-blas! sc pid pari raw-pbid) raw-pbid)
+                    eflg     (TmblasPlugs.evict-into-parent-2x2x2!
+                               (Array.unsafe-nth (GeodeScene.blas-list sc) par-bid)
+                               (Array.unsafe-nth (GeodeScene.blas-list sc) pbid)
+                               pool px0 py0 pz0 swrds ssol ed?)
                     par-blas (Array.unsafe-nth (GeodeScene.blas-list sc) par-bid)
-                    bd       @(PyramidBlas64.bdim par-blas)]
+                    bd       @(PyramidBlas64.bdim par-blas)
+                    halo?    (/= (Int.bit-and eflg 2) 0)
+                    vx0      (if halo? (max 0 (- px0 1)) px0)
+                    vx1      (if halo? (+ px0 2) (+ px0 1))
+                    vy0      (if halo? (max 0 (- py0 1)) py0)
+                    vy1      (if halo? (+ py0 2) (+ py0 1))
+                    vz0      (if halo? (max 0 (- pz0 1)) pz0)
+                    vz1      (if halo? (+ pz0 2) (+ pz0 1))]
                 (do
-                  (TmblasPlugs.restore-parent-2x2x2! par-blas pool px0 py0 pz0 swrds ssol)
+                  (set! par-mod-flags eflg)
+                  (set! par-bid-saved par-bid)
+                  (when (/= (Int.bit-and eflg 4) 0)
+                    (Array.aset! (GeodeScene.blas-therm sc) par-bid true))
                   (Array.aset! (GeodeScene.blas-dirty sc) par-bid true)
                   (queue-blas-box-dirty-slots!
                     sc par-blas
-                    (/ px0 4) (min bd (+ (/ (+ px0 1) 4) 1))
-                    (/ py0 4) (min bd (+ (/ (+ py0 1) 4) 1))
-                    (/ pz0 4) (min bd (+ (/ (+ pz0 1) 4) 1))))))
+                    (/ vx0 4) (min bd (+ (/ vx1 4) 1))
+                    (/ vy0 4) (min bd (+ (/ vy1 4) 1))
+                    (/ vz0 4) (min bd (+ (/ vz1 4) 1))))))
             (when (and (>= piid 0) (< piid (Array.length ents)))
               (TlasIndex.remove! tlas piid))
             (when (and (>= pbid TMV_BASE_NUM_BLAS) (< pbid (Array.length (GeodeScene.blas-list sc))))
@@ -69,6 +87,19 @@
                   (when (/= k best-idx)
                     (Array.push-back! &kept @(Array.unsafe-nth plgs k))))
                 (GeodeScene.set-plugs! sc kept)))
+            (when (/= (Int.bit-and par-mod-flags 1) 0)
+              (if (TmblasPlugs.is-plug? (GeodeScene.plugs sc) pid pari)
+                (TmblasPlugs.mark-edited! (GeodeScene.plugs sc) pid pari)
+                (when (and (/= (Int.bit-and par-mod-flags 2) 0) (>= par-bid-saved 0))
+                  (when (> (PyramidBlas64.count-solid-capped (Array.unsafe-nth (GeodeScene.blas-list sc) par-bid-saved) 1) 0)
+                    (do
+                      (TmblasWorld.refresh-blas-moments!
+                        (GeodeScene.world sc) par-bid-saved (Array.unsafe-nth (GeodeScene.blas-list sc) par-bid-saved))
+                      (let [di (find-dyn-body-idx sc pid pari)]
+                        (when (>= di 0)
+                          (refresh-material-body-inertia!
+                            sc (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di)) par-bid-saved)))
+                      (TmblasWorld.propagate-fields! (GeodeScene.world sc)))))))
             (refresh-folded-total! sc)
             true)))))
 
@@ -321,7 +352,7 @@
                                                   (Array.push-back! (GeodeScene.plugs sc)
                                                     (TelescopingPlug.init
                                                       pid plug-iid plug-bid cur-iid
-                                                      px0 py0 pz0 rel-p plug-vs swrds ssol t1))
+                                                      px0 py0 pz0 rel-p plug-vs swrds ssol t1 false))
                                                   (touch-scene-plug! sc pid plug-iid)
                                                   (refresh-folded-total! sc)
                                                   (snap-loc-hit-to-plug! sc pid plug-iid loc-hit ray-origin ray-dir cam-scale)
@@ -329,251 +360,4 @@
                                                   (set! hop (+ hop 1)))))))))))))))))))))))
         (touch-scene-plug! sc pid cur-iid)
         cur-iid)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Telescoping Micro-Brush (`carve-telescoping-ray!`, Tool Mode `11`)
-  ;; ---------------------------------------------------------------------------
-
-  (defn carve-telescoping-ray! [sc ray-origin ray-dir cam-scale carve? stamp-mat brush-rad-vox]
-    (let [pk (pick-ray sc ray-origin ray-dir cam-scale TMV_LAYER_MATTER_AND_FLUID)]
-      (if (not @(TmvRayPick.hit &pk))
-        false
-        (if @(TmvRayPick.is-menger &pk)
-          (sculpt-menger-pick! sc &pk cam-scale carve? stamp-mat brush-rad-vox)
-          (let [pid     @(TmvRayPick.pocket-id &pk)
-                hit-iid @(TmvRayPick.inst-id &pk)]
-            (if (>= (find-fluid-parcel-idx sc pid hit-iid) 0)
-              (sculpt-ray-from-pick! sc &pk cam-scale carve? stamp-mat brush-rad-vox)
-              (let [pock     (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
-                    s-rat    (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock))
-                    hit-vs   @(TlasEntry.voxel-size (Array.unsafe-nth (TlasIndex.entries (TmblasPocket.tlas pock)) hit-iid))
-                    rad-pock (* (* 0.42 (Double.clamp 0.8 8.0 brush-rad-vox)) s-rat)
-                    loc-hit  @(TmvRayPick.pocket-pt &pk)]
-                (if (>= rad-pock (* 0.85 hit-vs))
-                  (sculpt-ray-from-pick! sc &pk cam-scale carve? stamp-mat brush-rad-vox)
-                  (let [tiid   (descend-or-spawn-telescoping-plug! sc pid hit-iid &loc-hit rad-pock ray-origin ray-dir cam-scale)
-                        pock2  (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
-                        tlas2  (TmblasPocket.tlas pock2)
-                        tent   @(Array.unsafe-nth (TlasIndex.entries tlas2) tiid)
-                        tvs    (max (Double.pow 10.0 -290.0) @(TlasEntry.voxel-size &tent))
-                        raw-b  @(TlasEntry.blas-id &tent)
-                        bid    (ensure-unique-blas! sc pid tiid raw-b)
-                        tpos   @(TlasEntry.pos &tent)
-                        trot   @(TlasEntry.rot &tent)
-                        tirot  (Quaternion.conjugate &trot)
-                        l-nrm  (Quaternion.rotate &tirot (TmvRayPick.pocket-nrm &pk))
-                        rel-h  (Quaternion.rotate &tirot &(Vector3.sub &loc-hit &tpos))
-                        rad-v  (Double.clamp 1.15 11.5 (/ rad-pock tvs))
-                        push-v (if carve? 0.0 (* rad-v 0.50))
-                        cx     (+ (+ (/ @(Vector3.x &rel-h) tvs) 32.0) (* @(Vector3.x &l-nrm) push-v))
-                        cy     (+ (+ (/ @(Vector3.y &rel-h) tvs) 32.0) (* @(Vector3.y &l-nrm) push-v))
-                        cz     (+ (+ (/ @(Vector3.z &rel-h) tvs) 32.0) (* @(Vector3.z &l-nrm) push-v))
-                        blas   (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
-                        pool   (GeodeScene.ring-pool sc)
-                        bd     @(PyramidBlas64.bdim blas)
-                        box6   [0 0 0 0 0 0]]
-                    (do
-                      (ignore (SdfBaker.sculpt-sphere-sdf! blas pool cx cy cz rad-v carve? stamp-mat &box6))
-                      (Array.aset! (GeodeScene.blas-dirty sc) bid true)
-                      (let [bx0 (/ @(Array.unsafe-nth &box6 0) 4)
-                            bx1 (min bd (+ (/ @(Array.unsafe-nth &box6 1) 4) 1))
-                            by0 (/ @(Array.unsafe-nth &box6 2) 4)
-                            by1 (min bd (+ (/ @(Array.unsafe-nth &box6 3) 4) 1))
-                            bz0 (/ @(Array.unsafe-nth &box6 4) 4)
-                            bz1 (min bd (+ (/ @(Array.unsafe-nth &box6 5) 4) 1))]
-                        (if (TmblasPlugs.is-plug? (GeodeScene.plugs sc) pid tiid)
-                          (do
-                            (when carve?
-                              (ignore (sever-plug-islands! sc pid tiid)))
-                            (if @(GeodeScene.pool-dirty sc)
-                              (sync-merged-headers! sc)
-                              (do
-                                (queue-blas-box-dirty-slots!
-                                  sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
-                                  bx0 bx1 by0 by1 bz0 bz1)
-                                (refresh-folded-total! sc))))
-                          (let [frc0 @(GeodeScene.fracture-count sc)]
-                            (do
-                              (when carve?
-                                (handle-post-carve-fracture! sc pid tiid bid))
-                              (when (/= @(GeodeScene.fracture-count sc) frc0)
-                                (GeodeScene.set-pool-dirty! sc true))
-                              (if @(GeodeScene.pool-dirty sc)
-                                (sync-merged-headers! sc)
-                                (do
-                                  (queue-blas-box-dirty-slots!
-                                    sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
-                                    bx0 bx1 by0 by1 bz0 bz1)
-                                  (refresh-folded-total! sc)))))))
-                      (let [root-iid (TmblasPlugs.resolve-root-inst (GeodeScene.plugs sc) pid tiid)]
-                        (do
-                          (wake-fluids-and-bodies-near! sc pid &loc-hit (* rad-pock 3.0))
-                          (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS root-iid &loc-hit (* rad-pock 3.5))))
-                      true))))))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 3. Continuous 60-FPS Swept 3D Planar Laser Slicer (`laser-sweep-ray!`)
-  ;; ---------------------------------------------------------------------------
-
-  (defn sever-laser-target! [sc nav]
-    (let [dpid @(TmvNavState.laser-dirty-pid nav)
-          diid @(TmvNavState.laser-dirty-inst nav)]
-      (do
-        (TmvNavState.set-laser-dirty-pid! nav -1)
-        (TmvNavState.set-laser-dirty-inst! nav -1)
-        (TmvNavState.set-laser-sever-cd! nav 0.0)
-        (if (or (< dpid 0) (or (>= dpid (Array.length (TmblasWorld.pockets (GeodeScene.world sc)))) (< diid 0)))
-          false
-          (let [pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) dpid)
-                ents (TlasIndex.entries (TmblasPocket.tlas pock))]
-            (if (or (>= diid (Array.length ents)) (not @(TlasEntry.active (Array.unsafe-nth ents diid))))
-              false
-              (let [bid @(TlasEntry.blas-id (Array.unsafe-nth ents diid))]
-                (if (TmblasPlugs.is-plug? (GeodeScene.plugs sc) dpid diid)
-                  (sever-plug-islands! sc dpid diid)
-                  (let [frc0 @(GeodeScene.fracture-count sc)]
-                    (do
-                      (handle-post-carve-fracture! sc dpid diid bid)
-                      (when (/= @(GeodeScene.fracture-count sc) frc0)
-                        (do
-                          (GeodeScene.set-pool-dirty! sc true)
-                          (sync-merged-headers! sc)))
-                      (let [ents2 (TlasIndex.entries (TmblasPocket.tlas (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) dpid)))]
-                        (when (and (< diid (Array.length ents2)) @(TlasEntry.active (Array.unsafe-nth ents2 diid)))
-                          (let [bid2 @(TlasEntry.blas-id (Array.unsafe-nth ents2 diid))]
-                            (when (> (PyramidBlas64.count-solid-capped (Array.unsafe-nth (GeodeScene.blas-list sc) bid2) 1) 0)
-                              (do
-                                (TmblasWorld.refresh-blas-moments!
-                                  (GeodeScene.world sc) bid2 (Array.unsafe-nth (GeodeScene.blas-list sc) bid2))
-                                (let [di (find-dyn-body-idx sc dpid diid)]
-                                  (when (>= di 0)
-                                    (refresh-material-body-inertia!
-                                      sc (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di)) bid2))))))))
-                      (TmblasWorld.propagate-fields! (GeodeScene.world sc))
-                      (/= @(GeodeScene.fracture-count sc) frc0)))))))))))
-
-  (defn end-laser-sweep! [sc nav]
-    (do
-      (TmvNavState.set-laser-pid! nav -1)
-      (TmvNavState.set-laser-inst! nav -1)
-      (when (>= @(TmvNavState.laser-dirty-pid nav) 0)
-        (ignore (sever-laser-target! sc nav)))))
-
-  (defn tick-laser-cooldown! [sc nav dt laser-held?]
-    (if (not laser-held?)
-      (when (or (>= @(TmvNavState.laser-pid nav) 0) (>= @(TmvNavState.laser-dirty-pid nav) 0))
-        (end-laser-sweep! sc nav))
-      (when (>= @(TmvNavState.laser-dirty-pid nav) 0)
-        (let [cd1 (- @(TmvNavState.laser-sever-cd nav) dt)]
-          (if (<= cd1 0.0)
-            (ignore (sever-laser-target! sc nav))
-            (TmvNavState.set-laser-sever-cd! nav cd1))))))
-
-  (defn laser-sweep-ray! [sc nav ray-origin ray-dir cam-scale deep-sever? kerf-scale]
-    (let [nrm-rd (Vector3.normalize ray-dir)
-          pk     (pick-ray sc ray-origin &nrm-rd cam-scale TLAS_LAYER_MATTER)
-          mng?   @(TmvRayPick.is-menger &pk)
-          t-max  (if mng?
-                   @(TmvRayPick.t-cam &pk)
-                   (if @(TmvRayPick.hit &pk) (+ @(TmvRayPick.t-cam &pk) 2.0) 2000000.0))
-          f-ok?  false]
-      (do
-        (when (spark-atmos-along-ray! sc ray-origin &nrm-rd cam-scale)
-          (set! f-ok? true))
-        (when (heat-fluid-parcel-on-ray! sc ray-origin &nrm-rd cam-scale t-max 2.6 860.0 0.0 0.0 0.0)
-          (set! f-ok? true))
-        (if mng?
-          (do
-            (when (>= @(TmvNavState.laser-dirty-pid nav) 0)
-              (ignore (sever-laser-target! sc nav)))
-            (TmvNavState.set-laser-pid! nav @(GeodeScene.pock-macro sc))
-            (TmvNavState.set-laser-inst! nav -2)
-            (or (sculpt-menger-pick! sc &pk cam-scale true 1 1.35) f-ok?))
-          (if (not @(TmvRayPick.hit &pk))
-            (do
-              (TmvNavState.set-laser-pid! nav -1)
-              (TmvNavState.set-laser-inst! nav -1)
-              f-ok?)
-            (let [pid       @(TmvRayPick.pocket-id &pk)
-                  hit-iid   @(TmvRayPick.inst-id &pk)
-                  pock0     (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
-                  s-rat     (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock0))
-                  loc-hit   @(TmvRayPick.pocket-pt &pk)
-                  loc-dir   (Vector3.normalize &(Quaternion.rotate (TmblasPocket.inv-rot pock0) &nrm-rd))
-                  k-scl     (Double.clamp 0.35 3.5 kerf-scale)
-                  kerf-pock (* (* 0.24 k-scl) s-rat)
-                  tiid      (if deep-sever?
-                              @(TmvRayPick.root-iid &pk)
-                              (descend-or-spawn-telescoping-plug! sc pid hit-iid &loc-hit kerf-pock ray-origin ray-dir cam-scale))
-                  pock      (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
-                  tlas      (TmblasPocket.tlas pock)
-                  tent      @(Array.unsafe-nth (TlasIndex.entries tlas) tiid)
-                  tvs       (max (Double.pow 10.0 -290.0) @(TlasEntry.voxel-size &tent))
-                  raw-bid   @(TlasEntry.blas-id &tent)
-                  bid       (ensure-unique-blas! sc pid tiid raw-bid)
-                  tpos      @(TlasEntry.pos &tent)
-                  trot      @(TlasEntry.rot &tent)
-                  tirot     (Quaternion.conjugate &trot)
-                  rv        (Double.clamp 0.72 3.10 (/ kerf-pock tvs))
-                  pen-pock  (if deep-sever?
-                              (max (* 56.0 tvs) (* 28.0 s-rat))
-                              (max (* 10.5 tvs) (* 6.8 s-rat)))
-                  lead-pock (max (* 0.90 kerf-pock) (* 0.85 tvs))
-                  p-near    (Vector3.sub &loc-hit &(Vector3.mul &loc-dir lead-pock))
-                  p-far     (Vector3.add &loc-hit &(Vector3.mul &loc-dir pen-pock))
-                  rel-b0    (Quaternion.rotate &tirot &(Vector3.sub &p-near &tpos))
-                  rel-b1    (Quaternion.rotate &tirot &(Vector3.sub &p-far  &tpos))
-                  inv-tvs   (/ 1.0 tvs)
-                  vb0       (Vector3.init (+ (* @(Vector3.x &rel-b0) inv-tvs) 32.0)
-                                          (+ (* @(Vector3.y &rel-b0) inv-tvs) 32.0)
-                                          (+ (* @(Vector3.z &rel-b0) inv-tvs) 32.0))
-                  vb1       (Vector3.init (+ (* @(Vector3.x &rel-b1) inv-tvs) 32.0)
-                                          (+ (* @(Vector3.y &rel-b1) inv-tvs) 32.0)
-                                          (+ (* @(Vector3.z &rel-b1) inv-tvs) 32.0))
-                  same-tgt? (and (= @(TmvNavState.laser-pid nav) pid)
-                                 (and (= @(TmvNavState.laser-inst nav) tiid)
-                                      (< (Vector3.mag &(Vector3.sub &vb0 (TmvNavState.laser-loc-a nav))) 44.0)))
-                  va0       (if same-tgt? @(TmvNavState.laser-loc-a nav) (Vector3.copy &vb0))
-                  va1       (if same-tgt? @(TmvNavState.laser-loc-b nav) (Vector3.copy &vb1))]
-              (do
-                (when (and (>= @(TmvNavState.laser-dirty-pid nav) 0)
-                           (or (/= @(TmvNavState.laser-dirty-pid nav) pid)
-                               (/= @(TmvNavState.laser-dirty-inst nav) tiid)))
-                  (ignore (sever-laser-target! sc nav)))
-
-                (let [dslots  (the (Array Int) [])
-                      mod-tot (SdfBaker.carve-swept-quad-sdf!
-                                (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
-                                (GeodeScene.ring-pool sc)
-                                &va0 &va1 &vb0 &vb1 rv 2150.0
-                                (GeodeScene.tmelt-lut sc)
-                                &dslots)]
-                  (do
-                    (for [di 0 (Array.length &dslots)]
-                      (queue-dirty-pool-slot!
-                        sc
-                        (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
-                        @(Array.unsafe-nth &dslots di)))
-
-                    (TmvNavState.set-laser-pid! nav pid)
-                    (TmvNavState.set-laser-inst! nav tiid)
-                    (TmvNavState.set-laser-loc-a! nav vb0)
-                    (TmvNavState.set-laser-loc-b! nav vb1)
-
-                    (when (> mod-tot 0)
-                      (let [root-iid (TmblasPlugs.resolve-root-inst (GeodeScene.plugs sc) pid tiid)]
-                        (do
-                          (Array.aset! (GeodeScene.blas-therm sc) bid true)
-                          (Array.aset! (GeodeScene.blas-dirty sc) bid true)
-                          (refresh-folded-total! sc)
-                          (wake-fluids-and-bodies-near! sc pid &loc-hit (* kerf-pock 6.0))
-                          (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS root-iid &loc-hit (* pen-pock 1.5))
-                          (when (or (< @(TmvNavState.laser-dirty-pid nav) 0)
-                                    (or (/= @(TmvNavState.laser-dirty-pid nav) pid)
-                                        (/= @(TmvNavState.laser-dirty-inst nav) tiid)))
-                            (do
-                              (TmvNavState.set-laser-dirty-pid! nav pid)
-                              (TmvNavState.set-laser-dirty-inst! nav tiid)
-                              (TmvNavState.set-laser-sever-cd! nav 0.12))))))
-                    (or (> mod-tot 0) f-ok?))))))))))
 )

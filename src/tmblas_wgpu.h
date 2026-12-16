@@ -76,7 +76,10 @@ static int   g_tmv_hud_jcnt     = 0;
 static int   g_tmv_hud_bp_idx   = 0;
 static int   g_tmv_hud_bp_cnt   = 1;
 static char  g_tmv_hud_bp_name[64] = "Aether Turbine";
-static double g_tmv_hud_loc_ts  = 1.0;
+static double g_tmv_hud_loc_ts    = 1.0;
+static int    g_tmv_hud_jpend_vis = 0;
+static double g_tmv_hud_jpend_nx  = 0.0;
+static double g_tmv_hud_jpend_ny  = 0.0;
 static double g_tmv_prev_cur_x  = 0.0;
 static double g_tmv_prev_cur_y  = 0.0;
 static int    g_tmv_has_cur     = 0;
@@ -569,13 +572,16 @@ static inline double tmv_fin(double v) {
     return isfinite(v) ? v : 0.0;
 }
 
-static void tmv_set_hud_extra(int jkind, int jpend, int jcnt, int bp_idx, int bp_cnt, const char* bp_name, double loc_ts) {
-    g_tmv_hud_jkind  = jkind;
-    g_tmv_hud_jpend  = jpend;
-    g_tmv_hud_jcnt   = jcnt;
-    g_tmv_hud_bp_idx = bp_idx;
-    g_tmv_hud_bp_cnt = bp_cnt;
-    g_tmv_hud_loc_ts = isfinite(loc_ts) ? loc_ts : 1.0;
+static void tmv_set_hud_extra(int jkind, int jpend, int jcnt, int bp_idx, int bp_cnt, const char* bp_name, double loc_ts, int jpend_vis, double jpend_nx, double jpend_ny) {
+    g_tmv_hud_jkind     = jkind;
+    g_tmv_hud_jpend     = jpend;
+    g_tmv_hud_jcnt      = jcnt;
+    g_tmv_hud_bp_idx    = bp_idx;
+    g_tmv_hud_bp_cnt    = bp_cnt;
+    g_tmv_hud_loc_ts    = isfinite(loc_ts) ? loc_ts : 1.0;
+    g_tmv_hud_jpend_vis = jpend_vis;
+    g_tmv_hud_jpend_nx  = isfinite(jpend_nx) ? jpend_nx : 0.0;
+    g_tmv_hud_jpend_ny  = isfinite(jpend_ny) ? jpend_ny : 0.0;
     if (bp_name) {
         size_t o = 0;
         for (size_t i = 0; bp_name[i] && o + 1 < sizeof(g_tmv_hud_bp_name); i++) {
@@ -671,9 +677,9 @@ static void tmv_render_frame(
     double now = glfwGetTime();
     if (now - g_tmv_last_hud_t >= 0.07) {
         g_tmv_last_hud_t = now;
-        char js[1088];
+        char js[1152];
         snprintf(js, sizeof(js),
-                 "if(window.tmv_on_stats)window.tmv_on_stats(%.1f,'%s',%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.1f,%d,%d,%.5f,%d,%d,%d,%d,%d,%d,'%s',%.5f,%d,%d);",
+                 "if(window.tmv_on_stats)window.tmv_on_stats(%.1f,'%s',%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.1f,%d,%d,%.5f,%d,%d,%d,%d,%d,%d,'%s',%.5f,%d,%d,%d,%.4f,%.4f);",
                  tmv_fin(fps), scale_str ? scale_str : "1.0e+0 m",
                  vis_pockets, ni, nb, nm, pool_used, folded_bricks, dag_nodes,
                  bounce_count, fracture_count, fluid_count, fluid_bricks, (int)roundf(tmv_fin(g_tmv_tool_mode)), locked_flag,
@@ -683,7 +689,8 @@ static void tmv_render_frame(
                  tmv_fin(log10_scale),
                  g_tmv_paused, g_tmv_hud_jkind, g_tmv_hud_jpend, g_tmv_hud_jcnt,
                  g_tmv_hud_bp_idx, g_tmv_hud_bp_cnt, g_tmv_hud_bp_name, tmv_fin(g_tmv_hud_loc_ts),
-                 g->pde.ready, g->pde.last_frame_dispatches);
+                 g->pde.ready, g->pde.last_frame_dispatches,
+                 g_tmv_hud_jpend_vis, tmv_fin(g_tmv_hud_jpend_nx), tmv_fin(g_tmv_hud_jpend_ny));
         emscripten_run_script(js);
     }
 #else

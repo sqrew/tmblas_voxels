@@ -458,11 +458,285 @@
             (GeodeScene.set-broken-joint-count! sc (+ @(GeodeScene.broken-joint-count sc) cut))))
         cut)))
 
-  ;; Cross-Octave 2-Click 6-DOF Joint Rigger & Joint Sever Ray (`Key 7` / Tool Mode 8 `LMB` & `RMB`)!
-  ;;   - `sever? == true`: severs all joints on the hit body (or clears pending first-click if miss)
-  ;;   - Click 1: records Anchor A `(pid, iid, voxel, local_pt, surface_normal)` (`iid = -2` on Menger Sponge)
-  ;;   - Click 2 on another body in `pid`: links `Body A <-> Body B` with scale-matched motor/limits!
-  ;;   - Click 2 on the SAME `DynBody` (or Menger): pins that `DynBody` to the pocket frame (`inst = -1`)!
+  ;; Pole-safe shortest-arc `Quaternion` rotating unit direction `from-dir` onto `to-dir`
+  (defn- align-dir-to-dir [from-dir to-dir]
+    (let [f0   (Vector3.normalize from-dir)
+          t0   (Vector3.normalize to-dir)
+          cr   (Vector3.cross &f0 &t0)
+          cm   (Vector3.mag &cr)
+          dt-u (Double.clamp -1.0 1.0 (Vector3.dot &f0 &t0))]
+      (if (> cm 0.0001)
+        (Quaternion.from-axis-angle (Vector3.mul &cr (/ 1.0 cm)) (Double.acos dt-u))
+        (if (< dt-u 0.0)
+          (let [ax0 (Vector3.cross &f0 &(Vector3.init 1.0 0.0 0.0))
+                ax1 (if (> (Vector3.mag &ax0) 0.01) ax0 (Vector3.cross &f0 &(Vector3.init 0.0 1.0 0.0)))]
+            (Quaternion.from-axis-angle (Vector3.normalize &ax1) 3.141592653589793))
+          (Quaternion.identity)))))
+
+  ;; Latch Click-1 Anchor A in Body A's local geometric-center frame (or pocket space when `root-iid < 0` on Menger)
+  ;; so orbiting / tumbling bodies NEVER leave behind a stale mid-air anchor while aiming Click 2!
+  (defn latch-joint-anchor-a! [sc pid root-iid lpt lnrm]
+    (if (< root-iid 0)
+      (do
+        (GeodeScene.set-joint-pend-pid! sc pid)
+        (GeodeScene.set-joint-pend-iid! sc -2)
+        (GeodeScene.set-joint-pend-vox! sc (Vector3.init -1 -1 -1))
+        (GeodeScene.set-joint-pend-loc! sc @lpt)
+        (GeodeScene.set-joint-pend-nrm! sc (Vector3.normalize lnrm))
+        true)
+      (let [ok-a  [false]
+            dyn-a [false]
+            ba    (snapshot-endpoint-body sc pid root-iid &ok-a &dyn-a)]
+        (if (not @(Array.unsafe-nth &ok-a 0))
+          (do
+            (GeodeScene.set-joint-pend-pid! sc -1)
+            false)
+          (let [ga   (BlasDynamics.geometric-center &ba)
+                iqa  (Quaternion.conjugate (BlasRigidBody.rot &ba))
+                aloc (Quaternion.rotate &iqa &(Vector3.sub lpt &ga))
+                nloc (Vector3.normalize &(Quaternion.rotate &iqa lnrm))
+                bla  (Array.unsafe-nth (GeodeScene.blas-list sc) @(BlasRigidBody.blas-id &ba))
+                v0   (BlasJoints.anchor-local->voxel3 bla @(BlasRigidBody.voxel-size &ba) &aloc)
+                va   (BlasJoints.snap-to-nearest-solid-voxel3 bla (GeodeScene.ring-pool sc) &v0)]
+            (do
+              (GeodeScene.set-joint-pend-pid! sc pid)
+              (GeodeScene.set-joint-pend-iid! sc root-iid)
+              (GeodeScene.set-joint-pend-vox! sc va)
+              (GeodeScene.set-joint-pend-loc! sc aloc)
+              (GeodeScene.set-joint-pend-nrm! sc nloc)
+              true))))))
+
+  ;; Evaluate the live world-space `InfinitePos` & unit normal of latched Anchor A (riding live on moving Body A!)
+  (defn eval-pending-joint-world! [sc out-wpos out-wnrm]
+    (let [ppid  @(GeodeScene.joint-pend-pid sc)
+          piid  @(GeodeScene.joint-pend-iid sc)
+          pocks (TmblasWorld.pockets (GeodeScene.world sc))]
+      (if (or (< ppid 0) (>= ppid (Array.length pocks)))
+        false
+        (let [pock (Array.unsafe-nth pocks ppid)]
+          (if (< piid 0)
+            (let [wp (TmblasWorld.pocket-local->world-pos pock (GeodeScene.joint-pend-loc sc))
+                  wn (Vector3.normalize &(Quaternion.rotate (TmblasPocket.rot pock) (GeodeScene.joint-pend-nrm sc)))]
+              (do
+                (InfinitePos.set-ks!  out-wpos @(InfinitePos.ks &wp))
+                (InfinitePos.set-xyz! out-wpos @(InfinitePos.xyz &wp))
+                (Vector3.set-x! out-wnrm @(Vector3.x &wn))
+                (Vector3.set-y! out-wnrm @(Vector3.y &wn))
+                (Vector3.set-z! out-wnrm @(Vector3.z &wn))
+                true))
+            (let [ok-a  [false]
+                  dyn-a [false]
+                  ba    (snapshot-endpoint-body sc ppid piid &ok-a &dyn-a)]
+              (if (not @(Array.unsafe-nth &ok-a 0))
+                (do
+                  (GeodeScene.set-joint-pend-pid! sc -1)
+                  false)
+                (let [ga   (BlasDynamics.geometric-center &ba)
+                      qa   (BlasRigidBody.rot &ba)
+                      lpt  (Vector3.add &ga &(Quaternion.rotate qa (GeodeScene.joint-pend-loc sc)))
+                      lnrm (Vector3.normalize &(Quaternion.rotate qa (GeodeScene.joint-pend-nrm sc)))
+                      wp   (TmblasWorld.pocket-local->world-pos pock &lpt)
+                      wn   (Vector3.normalize &(Quaternion.rotate (TmblasPocket.rot pock) &lnrm))]
+                  (do
+                    (InfinitePos.set-ks!  out-wpos @(InfinitePos.ks &wp))
+                    (InfinitePos.set-xyz! out-wpos @(InfinitePos.xyz &wp))
+                    (Vector3.set-x! out-wnrm @(Vector3.x &wn))
+                    (Vector3.set-y! out-wnrm @(Vector3.y &wn))
+                    (Vector3.set-z! out-wnrm @(Vector3.z &wn))
+                    true)))))))))
+
+  ;; Face-mating 6-DOF Smoosh & Joint Builder:
+  ;;   - Double-clicking the same `DynBody` (`ia-in >= 0 && ia-in == ib-in`) pins it in place to the pocket frame at `lpt-b`!
+  ;;   - Clicking two distinct targets rotates & translates the movable body so the two clicked surface points & outward
+  ;;     normals kiss flush (`-n_mover == +n_target`, `0.20 * vs` surface clearance, matched contact velocity -> `0` shock!),
+  ;;     then bolts `vox-a` and `vox-b` with gravity-beating scale-covariant motor torque/force!
+  (defn smoosh-and-rig-endpoints! [sc pid ia-in anc-a-in nrm-a-in va-in ib-in lpt-b lnrm-b]
+    (let [kind @(GeodeScene.joint-kind-sel sc)
+          pool (GeodeScene.ring-pool sc)
+          blst (GeodeScene.blas-list sc)
+          w    (GeodeScene.world sc)]
+      (if (and (>= ia-in 0) (= ia-in ib-in))
+        ;; Double-click on same `DynBody` -> pin to pocket frame (`-1`) in-place at `lpt-b`!
+        (let [db (find-dyn-body-idx sc pid ib-in)]
+          (if (< db 0)
+            -1
+            (let [dbody (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) db))
+                  rm    (max 0.000001 @(BlasRigidBody.mass dbody))
+                  rvs   (max (Double.pow 10.0 -290.0) @(BlasRigidBody.voxel-size dbody))
+                  span  (* 16.0 rvs)
+                  lo    (if (= kind BLAS_JOINT_SLIDER) (- 0.0 span) 1.0)
+                  hi    (if (= kind BLAS_JOINT_SLIDER) span -1.0)
+                  mvel  (if (= kind BLAS_JOINT_HINGE) 4.5 (if (= kind BLAS_JOINT_SLIDER) (* 12.0 rvs) 0.0))
+                  mfrc  (if (= kind BLAS_JOINT_HINGE)
+                          (* (* rm (* rvs rvs)) 18000.0)
+                          (if (= kind BLAS_JOINT_SLIDER) (* (* rm rvs) 2400.0) 0.0))
+                  pgn   (if (or (= kind BLAS_JOINT_HINGE) (= kind BLAS_JOINT_SLIDER)) 1.0 0.0)
+                  axis  (Vector3.normalize lnrm-b)
+                  gb    (BlasDynamics.geometric-center dbody)
+                  iqb   (Quaternion.conjugate (BlasRigidBody.rot dbody))
+                  ancB  (Quaternion.rotate &iqb &(Vector3.sub lpt-b &gb))
+                  blb   (Array.unsafe-nth blst @(BlasRigidBody.blas-id dbody))
+                  vb0   (BlasJoints.anchor-local->voxel3 blb rvs &ancB)
+                  vb    (BlasJoints.snap-to-nearest-solid-voxel3 blb pool &vb0)
+                  jid   (add-joint-between-instances! sc pid -1 ib-in kind lpt-b &axis lo hi mvel mfrc 0.0 0.0 pgn)]
+              (do
+                (when (>= jid 0)
+                  (GeodeJoint.set-vox-b! (Array.unsafe-nth (GeodeScene.joints sc) jid) vb))
+                jid))))
+        (let [ia (if (< ia-in 0) -1 ia-in)
+              ib (if (< ib-in 0) -1 ib-in)
+              da (if (< ia 0) -1 (find-dyn-body-idx sc pid ia))
+              db (if (< ib 0) -1 (find-dyn-body-idx sc pid ib))]
+          (if (or (= ia ib) (and (< da 0) (< db 0)))
+            -1
+            (let [ok-a   [false] dyn-a [false]
+                  ok-b   [false] dyn-b [false]
+                  ba0    (snapshot-endpoint-body sc pid ia &ok-a &dyn-a)
+                  bb0    (snapshot-endpoint-body sc pid ib &ok-b &dyn-b)]
+              (if (or (not @(Array.unsafe-nth &ok-a 0)) (not @(Array.unsafe-nth &ok-b 0)))
+                -1
+                (let [move-a? (if (< da 0)
+                                false
+                                (if (< db 0)
+                                  true
+                                  (let [pa? @(DynBody.is-projectile (Array.unsafe-nth (GeodeScene.shards sc) da))
+                                        pb? @(DynBody.is-projectile (Array.unsafe-nth (GeodeScene.shards sc) db))]
+                                    (not (and (not pa?) pb?)))))
+                      va      (if (< ia 0)
+                                (Vector3.init -1 -1 -1)
+                                (if (>= @(Vector3.x va-in) 0)
+                                  @va-in
+                                  (let [bla (Array.unsafe-nth blst @(BlasRigidBody.blas-id &ba0))
+                                        v0  (BlasJoints.anchor-local->voxel3 bla @(BlasRigidBody.voxel-size &ba0) anc-a-in)]
+                                    (BlasJoints.snap-to-nearest-solid-voxel3 bla pool &v0))))
+                      vb      (if (< ib 0)
+                                (Vector3.init -1 -1 -1)
+                                (let [gb  (BlasDynamics.geometric-center &bb0)
+                                      iqb (Quaternion.conjugate (BlasRigidBody.rot &bb0))
+                                      ab  (Quaternion.rotate &iqb &(Vector3.sub lpt-b &gb))
+                                      blb (Array.unsafe-nth blst @(BlasRigidBody.blas-id &bb0))
+                                      v0  (BlasJoints.anchor-local->voxel3 blb @(BlasRigidBody.voxel-size &bb0) &ab)]
+                                  (BlasJoints.snap-to-nearest-solid-voxel3 blb pool &v0)))
+                      piv     (Vector3.zero)
+                      axis    (Vector3.init 0.0 1.0 0.0)]
+                  (do
+                    (if move-a?
+                      ;; Smoosh movable `DynBody A` right onto `Target B`'s clicked face `(lpt-b, lnrm-b)`!
+                      (let [dba    (Array.unsafe-nth (GeodeScene.shards sc) da)
+                            body-a (DynBody.body dba)
+                            vs-a   @(BlasRigidBody.voxel-size body-a)
+                            qa0    @(BlasRigidBody.rot body-a)
+                            nA0    (Vector3.normalize &(Quaternion.rotate &qa0 nrm-a-in))
+                            nB     (Vector3.normalize lnrm-b)
+                            neg-nB (Vector3.mul &nB -1.0)
+                            dq     (align-dir-to-dir &nA0 &neg-nB)
+                            qa-new (Quaternion.normalize &(Quaternion.mul &dq &qa0))
+                            pA-tgt (Vector3.add lpt-b &(Vector3.mul &nB (* 0.20 vs-a)))
+                            ga-new (Vector3.sub &pA-tgt &(Quaternion.rotate &qa-new anc-a-in))
+                            ca-new (Vector3.add &ga-new &(Quaternion.rotate &qa-new (BlasRigidBody.com-local body-a)))
+                            vB-pt  (if (>= db 0)
+                                     (let [body-b (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) db))]
+                                       (Vector3.add (BlasRigidBody.vel body-b)
+                                         &(Vector3.cross (BlasRigidBody.omega body-b)
+                                            &(Vector3.sub lpt-b (BlasRigidBody.com-pos body-b)))))
+                                     (Vector3.zero))
+                            wA-new (if (and (= kind BLAS_JOINT_WELD) (>= db 0))
+                                     @(BlasRigidBody.omega (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) db)))
+                                     (Vector3.zero))
+                            vA-new (Vector3.sub &vB-pt &(Vector3.cross &wA-new &(Vector3.sub &pA-tgt &ca-new)))
+                            lA-new (BlasDynamics.apply-world-inertia &qa-new (BlasRigidBody.i-body body-a) &wA-new)]
+                        (do
+                          (BlasRigidBody.set-rot!     body-a (Quaternion.copy &qa-new))
+                          (BlasRigidBody.set-com-pos! body-a ca-new)
+                          (BlasRigidBody.set-vel!     body-a vA-new)
+                          (BlasRigidBody.set-omega!   body-a wA-new)
+                          (BlasRigidBody.set-ang-mom! body-a lA-new)
+                          (DynBody.set-awake! dba true)
+                          (DynBody.set-calm-ticks! dba 0)
+                          (TmblasWorld.move-host-instance! w pid ia &ga-new &qa-new)
+                          (TmblasPlugs.sync-poses! w (GeodeScene.plugs sc))
+                          (set! piv  (Vector3.mul &(Vector3.add &pA-tgt lpt-b) 0.5))
+                          (set! axis neg-nB)))
+                      ;; Smoosh movable `DynBody B` onto `Target A`'s live face `(pA-live, nA-live)`!
+                      (let [pA-lv  (if (< ia 0)
+                                     @anc-a-in
+                                     (Vector3.add &(BlasDynamics.geometric-center &ba0)
+                                       &(Quaternion.rotate (BlasRigidBody.rot &ba0) anc-a-in)))
+                            nA-lv  (if (< ia 0)
+                                     (Vector3.normalize nrm-a-in)
+                                     (Vector3.normalize &(Quaternion.rotate (BlasRigidBody.rot &ba0) nrm-a-in)))
+                            neg-nA (Vector3.mul &nA-lv -1.0)
+                            dbb    (Array.unsafe-nth (GeodeScene.shards sc) db)
+                            body-b (DynBody.body dbb)
+                            vs-b   @(BlasRigidBody.voxel-size body-b)
+                            gb0    (BlasDynamics.geometric-center body-b)
+                            qb0    @(BlasRigidBody.rot body-b)
+                            iqb0   (Quaternion.conjugate &qb0)
+                            anc-B  (Quaternion.rotate &iqb0 &(Vector3.sub lpt-b &gb0))
+                            nB0    (Vector3.normalize lnrm-b)
+                            dq     (align-dir-to-dir &nB0 &neg-nA)
+                            qb-new (Quaternion.normalize &(Quaternion.mul &dq &qb0))
+                            pB-tgt (Vector3.add &pA-lv &(Vector3.mul &nA-lv (* 0.20 vs-b)))
+                            gb-new (Vector3.sub &pB-tgt &(Quaternion.rotate &qb-new &anc-B))
+                            cb-new (Vector3.add &gb-new &(Quaternion.rotate &qb-new (BlasRigidBody.com-local body-b)))
+                            vA-pt  (if (>= da 0)
+                                     (let [body-a (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) da))]
+                                       (Vector3.add (BlasRigidBody.vel body-a)
+                                         &(Vector3.cross (BlasRigidBody.omega body-a)
+                                            &(Vector3.sub &pA-lv (BlasRigidBody.com-pos body-a)))))
+                                     (Vector3.zero))
+                            wB-new (if (and (= kind BLAS_JOINT_WELD) (>= da 0))
+                                     @(BlasRigidBody.omega (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) da)))
+                                     (Vector3.zero))
+                            vB-new (Vector3.sub &vA-pt &(Vector3.cross &wB-new &(Vector3.sub &pB-tgt &cb-new)))
+                            lB-new (BlasDynamics.apply-world-inertia &qb-new (BlasRigidBody.i-body body-b) &wB-new)]
+                        (do
+                          (BlasRigidBody.set-rot!     body-b (Quaternion.copy &qb-new))
+                          (BlasRigidBody.set-com-pos! body-b cb-new)
+                          (BlasRigidBody.set-vel!     body-b vB-new)
+                          (BlasRigidBody.set-omega!   body-b wB-new)
+                          (BlasRigidBody.set-ang-mom! body-b lB-new)
+                          (DynBody.set-awake! dbb true)
+                          (DynBody.set-calm-ticks! dbb 0)
+                          (TmblasWorld.move-host-instance! w pid ib &gb-new &qb-new)
+                          (TmblasPlugs.sync-poses! w (GeodeScene.plugs sc))
+                          (set! piv  (Vector3.mul &(Vector3.add &pA-lv &pB-tgt) 0.5))
+                          (set! axis nA-lv))))
+                    (let [refb (if (and (>= da 0) (>= db 0))
+                                 (let [ba-d (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) da))
+                                       bb-d (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) db))]
+                                   (if (< @(BlasRigidBody.mass ba-d) @(BlasRigidBody.mass bb-d)) ba-d bb-d))
+                                 (if (>= db 0)
+                                   (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) db))
+                                   (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) da))))
+                          rm   (max 0.000001 @(BlasRigidBody.mass refb))
+                          rvs  (max (Double.pow 10.0 -290.0) @(BlasRigidBody.voxel-size refb))
+                          span (* 16.0 rvs)
+                          lo   (if (= kind BLAS_JOINT_SLIDER) (- 0.0 span) 1.0)
+                          hi   (if (= kind BLAS_JOINT_SLIDER) span -1.0)
+                          mvel (if (= kind BLAS_JOINT_HINGE)
+                                 4.5
+                                 (if (= kind BLAS_JOINT_SLIDER) (* 12.0 rvs) 0.0))
+                          mfrc (if (= kind BLAS_JOINT_HINGE)
+                                 (* (* rm (* rvs rvs)) 18000.0)
+                                 (if (= kind BLAS_JOINT_SLIDER) (* (* rm rvs) 2400.0) 0.0))
+                          pgn  (if (or (= kind BLAS_JOINT_HINGE) (= kind BLAS_JOINT_SLIDER)) 1.0 0.0)
+                          jid  (add-joint-between-instances!
+                                 sc pid ia ib kind &piv &axis
+                                 lo hi mvel mfrc 0.0 0.0 pgn)]
+                      (do
+                        (when (>= jid 0)
+                          (let [gj (Array.unsafe-nth (GeodeScene.joints sc) jid)]
+                            (do
+                              (when (>= ia 0) (GeodeJoint.set-vox-a! gj va))
+                              (when (>= ib 0) (GeodeJoint.set-vox-b! gj vb)))))
+                        jid)))))))))))
+
+  ;; Cross-Octave 2-Click 6-DOF Joint Smoosher & Sever Ray (`Key 7` / Tool Mode 8 `LMB` & `RMB`)!
+  ;;   - Resolves `TmvRayPick.root-iid` so `16x` `TelescopingPlug` surfaces rig seamlessly
+  ;;   - Click 1: latches Anchor A in Body A's local frame (never drifts when Body A orbits or spins!)
+  ;;   - Click 2 on another body / wall / Menger: smooshes the two clicked faces flush together & bolts them!
+  ;;   - Click 2 on the SAME `DynBody`: pins that `DynBody` to the pocket frame (`inst = -1`) in-place!
   (defn rig-joint-ray! [sc ray-origin ray-dir cam-scale sever?]
     (let [pk (pick-ray sc ray-origin ray-dir cam-scale TLAS_LAYER_MATTER)]
       (if (not @(TmvRayPick.hit &pk))
@@ -470,93 +744,29 @@
           (GeodeScene.set-joint-pend-pid! sc -1)
           false)
         (let [pid  @(TmvRayPick.pocket-id &pk)
-              iid  @(TmvRayPick.inst-id &pk)
+              riid (if @(TmvRayPick.is-menger &pk) -2 @(TmvRayPick.root-iid &pk))
               lpt  @(TmvRayPick.pocket-pt &pk)
-              lnrm @(TmvRayPick.pocket-nrm &pk)
-              hvox @(TmvRayPick.vox &pk)]
+              lnrm @(TmvRayPick.pocket-nrm &pk)]
           (if sever?
             (do
               (GeodeScene.set-joint-pend-pid! sc -1)
-              (if (< iid 0)
+              (if (< riid 0)
                 false
-                (> (sever-joints-on-instance! sc pid iid) 0)))
+                (> (sever-joints-on-instance! sc pid riid) 0)))
             (let [ppid @(GeodeScene.joint-pend-pid sc)
                   piid @(GeodeScene.joint-pend-iid sc)]
               (if (or (< ppid 0) (/= ppid pid))
-                ;; First click: latch Anchor A!
-                (do
-                  (GeodeScene.set-joint-pend-pid! sc pid)
-                  (GeodeScene.set-joint-pend-iid! sc iid)
-                  (GeodeScene.set-joint-pend-vox! sc hvox)
-                  (GeodeScene.set-joint-pend-loc! sc lpt)
-                  (GeodeScene.set-joint-pend-nrm! sc lnrm)
-                  true)
-                ;; Second click in same pocket: rig `Body A <-> Body B` (or `-1 <-> Body` on Menger / double-click)!
-                (let [ia-raw (if (= iid piid) -1 piid)
-                      ia     (if (< ia-raw 0) -1 ia-raw)
-                      ib     (if (< iid 0) -1 iid)
-                      da     (if (< ia 0) -1 (find-dyn-body-idx sc pid ia))
-                      db     (if (< ib 0) -1 (find-dyn-body-idx sc pid ib))]
+                (latch-joint-anchor-a! sc pid riid &lpt &lnrm)
+                (let [da (if (< piid 0) -1 (find-dyn-body-idx sc pid piid))
+                      db (if (< riid 0) -1 (find-dyn-body-idx sc pid riid))]
                   (if (and (< da 0) (< db 0))
-                    ;; Both clicks were on static walls / Menger -> treat this click as fresh Anchor A
-                    (do
-                      (GeodeScene.set-joint-pend-iid! sc iid)
-                      (GeodeScene.set-joint-pend-vox! sc hvox)
-                      (GeodeScene.set-joint-pend-loc! sc lpt)
-                      (GeodeScene.set-joint-pend-nrm! sc lnrm)
-                      true)
-                    (let [kind @(GeodeScene.joint-kind-sel sc)
-                          piv  (if (< piid 0)
-                                 @(GeodeScene.joint-pend-loc sc)
-                                 (if (or (< ia 0) (< ib 0))
-                                   (Vector3.copy &lpt)
-                                   (Vector3.mul &(Vector3.add (GeodeScene.joint-pend-loc sc) &lpt) 0.5)))
-                          sepv (Vector3.sub &lpt (GeodeScene.joint-pend-loc sc))
-                          sepm (Vector3.mag &sepv)
-                          axis (if (and (and (>= ia 0) (>= ib 0)) (> sepm 0.0001))
-                                 (Vector3.mul &sepv (/ 1.0 sepm))
-                                 (if (< piid 0) @(GeodeScene.joint-pend-nrm sc) lnrm))
-                          refb (if (>= db 0)
-                                 (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) db))
-                                 (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) da)))
-                          rm   (max 0.000001 @(BlasRigidBody.mass refb))
-                          rvs  (max (Double.pow 10.0 -290.0) @(BlasRigidBody.voxel-size refb))
-                          span (* 24.0 rvs)
-                          lo   (if (= kind BLAS_JOINT_SLIDER) (- 0.0 span) 1.0)
-                          hi   (if (= kind BLAS_JOINT_SLIDER) span -1.0)
-                          mvel (if (= kind BLAS_JOINT_HINGE)
-                                 4.2
-                                 (if (= kind BLAS_JOINT_SLIDER) (* 12.0 rvs) 0.0))
-                          mfrc (if (= kind BLAS_JOINT_HINGE)
-                                 (* (* rm (* rvs rvs)) 420.0)
-                                 (if (= kind BLAS_JOINT_SLIDER) (* (* rm rvs) 180.0) 0.0))
-                          pgn  (if (or (= kind BLAS_JOINT_HINGE) (= kind BLAS_JOINT_SLIDER)) 1.0 0.0)
-                          jid  (add-joint-between-instances!
-                                 sc pid ia ib kind &piv &axis
-                                 lo hi mvel mfrc 0.0 0.0 pgn)]
+                    ;; Both clicks were on static walls / Menger -> treat this click as fresh Anchor A!
+                    (latch-joint-anchor-a! sc pid riid &lpt &lnrm)
+                    (let [ancA @(GeodeScene.joint-pend-loc sc)
+                          nrmA @(GeodeScene.joint-pend-nrm sc)
+                          va   @(GeodeScene.joint-pend-vox sc)
+                          jid  (smoosh-and-rig-endpoints! sc pid piid &ancA &nrmA &va riid &lpt &lnrm)]
                       (do
-                        ;; Bolt `vox-a` and `vox-b` directly into the clicked solid voxels so wide-gap rigs never snap on tick 1!
-                        (when (>= jid 0)
-                          (let [gj   (Array.unsafe-nth (GeodeScene.joints sc) jid)
-                                pool (GeodeScene.ring-pool sc)
-                                blst (GeodeScene.blas-list sc)
-                                pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
-                                ents (TlasIndex.entries (TmblasPocket.tlas pock))]
-                            (do
-                              (when (and (>= ia 0) (>= @(Vector3.x (GeodeScene.joint-pend-vox sc)) 0))
-                                (let [bida (if (>= da 0)
-                                             @(BlasRigidBody.blas-id (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) da)))
-                                             @(TlasEntry.blas-id (Array.unsafe-nth ents ia)))
-                                      bla  (Array.unsafe-nth blst bida)]
-                                  (GeodeJoint.set-vox-a! gj
-                                    (BlasJoints.snap-to-nearest-solid-voxel3 bla pool (GeodeScene.joint-pend-vox sc)))))
-                              (when (and (>= ib 0) (>= @(Vector3.x &hvox) 0))
-                                (let [bidb (if (>= db 0)
-                                             @(BlasRigidBody.blas-id (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) db)))
-                                             @(TlasEntry.blas-id (Array.unsafe-nth ents ib)))
-                                      blb  (Array.unsafe-nth blst bidb)]
-                                  (GeodeJoint.set-vox-b! gj
-                                    (BlasJoints.snap-to-nearest-solid-voxel3 blb pool &hvox)))))))
                         (GeodeScene.set-joint-pend-pid! sc -1)
                         (>= jid 0))))))))))))
 )
