@@ -35,6 +35,12 @@
                          (and (= @(TmblasPocket.parent-pocket cp) pid)
                               (= @(TmblasPocket.host-inst-id cp) iid)))
                 (set! host? true))))
+          (let [plgs (GeodeScene.plugs sc)]
+            (for [pi 0 (Array.length plgs)]
+              (let [plg (Array.unsafe-nth plgs pi)]
+                (when (and (= @(TelescopingPlug.pocket-id plg) pid)
+                           (= @(TelescopingPlug.parent-iid plg) iid))
+                  (set! host? true)))))
           (not host?)))))
 
   ;; Integer-Brick Recentering (`0` bit-shifts, `0` unfolding, `0.000000` world-space voxel pop!):
@@ -122,7 +128,7 @@
                                         (when (and (>= nx 0) (and (< nx dm)
                                                    (and (>= ny 0) (and (< ny dm)
                                                         (and (>= nz 0) (< nz dm))))))
-                                          (when (cfvm-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool nx ny nz))
+                                          (when (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool nx ny nz))
                                             (set! adj? true))))))))
                               (when (not adj?)
                                 (let [olo @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 0))
@@ -157,8 +163,8 @@
                                   vz (+ (* bz 4) lz)
                                   sw (if folded? (cblas-payload30 slot) (RingPool.read-word pool pid bit))
                                   m8 (max 1 (Int.bit-and (cslab-u2i sw) 255))
-                                  d0 (min 0.0 (cfvm-get-voxel-sdf sw))
-                                  tk (cfvm-get-voxel-temp-k sw)]
+                                  d0 (min 0.0 (cblas-get-voxel-sdf sw))
+                                  tk (cblas-get-voxel-temp-k sw)]
                               (for [dz -1 2]
                                 (for [dy -1 2]
                                   (for [dx -1 2]
@@ -173,7 +179,7 @@
                                             (when (<= dh 1.18)
                                               (PyramidBlas64.set-u32!
                                                 blas pool nx ny nz
-                                                (cfvm-pack-solid-sdf-word m8 (Double.clamp 0.16 1.18 dh) tk)
+                                                (cblas-pack-solid-sdf-word m8 (Double.clamp 0.16 1.18 dh) tk)
                                                 false false)))))))))))))))))))))))
 
   ;; Mark any overlapping or target-attached `AtmosVolume` & `SolidVolume` dirty when solid voxels carve, stamp, melt, or fracture!
@@ -258,7 +264,7 @@
                             (Array.aset! (PyramidBlas64.headers &dst) (+ hb 3) @(Array.unsafe-nth &info5 3))
                             (Array.aset! (PyramidBlas64.headers &dst) (+ hb 4) z)
                             (Array.aset! (PyramidBlas64.headers &dst) (+ hb 5) z)
-                            (cfvm-write-pool-slot64-c pcells pid (cslab-arr-ptr &words64))))))))))))
+                            (cblas-write-pool-slot64-c pcells pid (cslab-arr-ptr &words64))))))))))))
         dst)))
 
   ;; Replace `(pid, iid, bid)`'s `PyramidBlas64` in-place with a tight-fit-upsampled or `2x`-expanded `new-blas`,

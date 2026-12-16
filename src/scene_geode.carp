@@ -13,11 +13,8 @@
 ;; =============================================================================
 
 (load-once "../../carp-csg/csg.carp")
-
-(load-once "../../carp-csg/csg.carp")
 (load-once "../../carp-tmblas/carp-tmblas.carp")
 (load-once "../../carp-blas-physics/carp-blas-physics.carp")
-(load-once "../../carp-lbm/carp-lbm.carp")
 (load-once "pde_solid.carp")
 
 (use Double)
@@ -36,7 +33,9 @@
 (load "scene_atmos.carp")
 (load "scene_tools.carp")
 (load "scene_blueprints.carp")
+(load "scene_plugs.carp")
 (load "scene_scalar.carp")
+(load "scene_navigation.carp")
 
 (defmodule GeodeScene
 
@@ -338,7 +337,8 @@
                     (let [body (DynBody.body db)
                           iid  @(BlasRigidBody.inst-id body)
                           gpos (BlasDynamics.geometric-center body)]
-                      (TmblasWorld.move-host-instance! w pid iid &gpos (BlasRigidBody.rot body)))))))))
+                      (TmblasWorld.move-host-instance! w pid iid &gpos (BlasRigidBody.rot body))))))
+              (sync-all-telescoping-plug-poses! sc))))
 
         ;; 5. Refresh ghost-free moving multipoles & sync Equivalence-Principle free-fall + physical impact-jolt accelerations!
         (TmblasWorld.propagate-fields! w)

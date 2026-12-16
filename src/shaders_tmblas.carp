@@ -1662,18 +1662,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 "
     ]))
 
-  ;; Dawn/Tint-Strict `@workgroup_size(4, 4, 4)` Active-Brick `D3Q19` LBM + 27-Tap Isotropic `sdf_q8` & Feathered Steam
-  ;; WebGPU Compute Pass (`5` bindings total -> `0 MB` CPU `RingPool` upload on fluid frames, `0` workgroups for sleeping puddles!):
+  ;; Dawn/Tint-Strict `@workgroup_size(4, 4, 4)` Active-Brick `carp-pde` 19-Pt Acoustic + 27-Tap Isotropic `sdf_q8`
+  ;; & Feathered Steam WebGPU Compute Pass (`5` bindings total -> `0 MB` CPU `RingPool` upload on fluid frames!):
   ;;   1. Cooperative `6x6x6` (`216`-cell) `var<workgroup>` apron load (`unpack2x16float`, 100% uniform `workgroupBarrier()`).
-  ;;   2. Leaf bricks (`b_mode == 2`): GPU `D3Q19` Lattice Boltzmann step (`Chapman-Enskog` strain-rate prolongation ->
-  ;;      18-link pull-stream with `85%` free-slip specular wall reflection + atmospheric free-surface BC + Shan-Chen cohesion
-  ;;      -> `Smagorinsky-LES` collision) refining `wg_rac` capillary/acoustic surface ripples in shared SRAM!
+  ;;   2. Fine interface/acoustic bricks (`b_mode == 2`): 19-point O(k^4)-isotropic cut-cell acoustic & capillary surface
+  ;;      ripple PDE step (`min(b_a, b_b)` corner-leak-proof edge gates + `85%` free-slip wall reflection) in shared SRAM!
   ;;   3. 27-tap `[1/6, 4/6, 1/6]^3` B-spline `sdf_q8` liquid (`9=Water`, `10=Magma`) + feathered `11=Steam` synthesis
   ;;      written straight into `pool_cell_out[pid * 64 + bit]` + 64-bit `occ/solid/awake` header into `pool_hdr_out[pid * 8]`!
   (defn fluid-compute-wgsl []
-    (String.concat &[
-      (LbmWGSL.d3q19-common-wgsl)
-      @"
+    @"
 struct FluidCompUniforms {
     num_bricks: u32,
     tick:       u32,
@@ -1702,15 +1699,6 @@ var<workgroup> wg_hdr_bits: array<atomic<u32>, 6>;
 
 fn tmv_apron_idx(ax: i32, ay: i32, az: i32) -> u32 {
     return u32((az * 6 + ay) * 6 + ax);
-}
-
-fn tmv_lbm_find_link(rx: i32, ry: i32, rz: i32) -> u32 {
-    for (var k: u32 = 1u; k < 19u; k = k + 1u) {
-        if (CLBM_EX[k] == rx && CLBM_EY[k] == ry && CLBM_EZ[k] == rz) {
-            return k;
-        }
-    }
-    return 0u;
 }
 
 fn tmv_pack_field_voxel_sdf_gpu(mat_id: u32, phase: u32, d_vox: f32, fill01: f32, temp_k: f32) -> u32 {
@@ -1784,8 +1772,7 @@ fn cs_fluid_bricks(
     }
     workgroupBarrier();
 
-    // 2. GPU Leaf-Brick `D3Q19` Kinetic Sub-Step (`b_mode == 2u`: wall contact, free surface, vortex wake, shockwave!)
-    //    Calm interior `b_mode == 1u` Coarse FVM bricks skip 19-link kinetic math while hitting uniform barriers!
+    // 2. GPU Fine-Brick (`b_mode == 2u`) 19-Point Isotropic Cut-Cell Acoustic & Capillary Ripple Step (`0` register arrays!)
     let lx = i32(lid.x) + 1;
     let ly = i32(lid.y) + 1;
     let lz = i32(lid.z) + 1;
@@ -1798,67 +1785,56 @@ fn cs_fluid_bricks(
         let ms_me  = wg_steam[ap_me];
         let tot_me = mw_me + mm_me + ms_me;
         if (tot_me > 0.018) {
-            let u_me = wg_vel[ap_me];
             let r_me = wg_rac[ap_me];
-            let tau0 = select(cu.tau_water, cu.tau_magma, mm_me > mw_me);
+            let u_me = wg_vel[ap_me];
+            let tau0 = select(cu.tau_water, cu.tau_magma, mm_me > mw_me) + cu.c_smag * 0.05;
 
-            let u_xm = wg_vel[tmv_apron_idx(lx - 1, ly,     lz)];
-            let u_xp = wg_vel[tmv_apron_idx(lx + 1, ly,     lz)];
-            let u_ym = wg_vel[tmv_apron_idx(lx,     ly - 1, lz)];
-            let u_yp = wg_vel[tmv_apron_idx(lx,     ly + 1, lz)];
-            let u_zm = wg_vel[tmv_apron_idx(lx,     ly,     lz - 1)];
-            let u_zp = wg_vel[tmv_apron_idx(lx,     ly,     lz + 1)];
+            let ixp = tmv_apron_idx(lx + 1, ly,     lz);
+            let ixm = tmv_apron_idx(lx - 1, ly,     lz);
+            let iyp = tmv_apron_idx(lx,     ly + 1, lz);
+            let iym = tmv_apron_idx(lx,     ly - 1, lz);
+            let izp = tmv_apron_idx(lx,     ly,     lz + 1);
+            let izm = tmv_apron_idx(lx,     ly,     lz - 1);
 
-            let dudx = 0.5 * (u_xp - u_xm);
-            let dudy = 0.5 * (u_yp - u_ym);
-            let dudz = 0.5 * (u_zp - u_zm);
-            let s_diag = vec3<f32>(dudx.x, dudy.y, dudz.z);
-            let s_off  = 0.5 * vec3<f32>(dudy.x + dudx.y, dudz.x + dudx.z, dudz.y + dudy.z);
+            let bxp = wg_solid[ixp] == 0u;
+            let bxm = wg_solid[ixm] == 0u;
+            let byp = wg_solid[iyp] == 0u;
+            let bym = wg_solid[iym] == 0u;
+            let bzp = wg_solid[izp] == 0u;
+            let bzm = wg_solid[izm] == 0u;
 
-            var f_self: array<f32, 19>;
-            var f_in:   array<f32, 19>;
-            clbm_fvm_to_lbm_ce(r_me, u_me, tau0, s_diag, s_off, &f_self);
-            f_in[0] = f_self[0];
+            let f_flux = (select(r_me, wg_rac[ixp], bxp) - r_me)
+                       + (select(r_me, wg_rac[ixm], bxm) - r_me)
+                       + (select(r_me, wg_rac[iyp], byp) - r_me)
+                       + (select(r_me, wg_rac[iym], bym) - r_me)
+                       + (select(r_me, wg_rac[izp], bzp) - r_me)
+                       + (select(r_me, wg_rac[izm], bzm) - r_me);
 
-            var sc_force = vec3<f32>(0.0);
-            let psi_me = 1.0 - exp(-max(0.0, min(1.5, tot_me)));
+            var e_flux: f32 = 0.0;
+            if (bxp && byp) { let ie = tmv_apron_idx(lx + 1, ly + 1, lz); if (wg_solid[ie] == 0u) { e_flux += wg_rac[ie] - r_me; } }
+            if (bxp && bym) { let ie = tmv_apron_idx(lx + 1, ly - 1, lz); if (wg_solid[ie] == 0u) { e_flux += wg_rac[ie] - r_me; } }
+            if (bxm && byp) { let ie = tmv_apron_idx(lx - 1, ly + 1, lz); if (wg_solid[ie] == 0u) { e_flux += wg_rac[ie] - r_me; } }
+            if (bxm && bym) { let ie = tmv_apron_idx(lx - 1, ly - 1, lz); if (wg_solid[ie] == 0u) { e_flux += wg_rac[ie] - r_me; } }
+            if (bxp && bzp) { let ie = tmv_apron_idx(lx + 1, ly, lz + 1); if (wg_solid[ie] == 0u) { e_flux += wg_rac[ie] - r_me; } }
+            if (bxp && bzm) { let ie = tmv_apron_idx(lx + 1, ly, lz - 1); if (wg_solid[ie] == 0u) { e_flux += wg_rac[ie] - r_me; } }
+            if (bxm && bzp) { let ie = tmv_apron_idx(lx - 1, ly, lz + 1); if (wg_solid[ie] == 0u) { e_flux += wg_rac[ie] - r_me; } }
+            if (bxm && bzm) { let ie = tmv_apron_idx(lx - 1, ly, lz - 1); if (wg_solid[ie] == 0u) { e_flux += wg_rac[ie] - r_me; } }
+            if (byp && bzp) { let ie = tmv_apron_idx(lx, ly + 1, lz + 1); if (wg_solid[ie] == 0u) { e_flux += wg_rac[ie] - r_me; } }
+            if (byp && bzm) { let ie = tmv_apron_idx(lx, ly + 1, lz - 1); if (wg_solid[ie] == 0u) { e_flux += wg_rac[ie] - r_me; } }
+            if (bym && bzp) { let ie = tmv_apron_idx(lx, ly - 1, lz + 1); if (wg_solid[ie] == 0u) { e_flux += wg_rac[ie] - r_me; } }
+            if (bym && bzm) { let ie = tmv_apron_idx(lx, ly - 1, lz - 1); if (wg_solid[ie] == 0u) { e_flux += wg_rac[ie] - r_me; } }
 
-            for (var q: u32 = 1u; q < 19u; q = q + 1u) {
-                let ex  = CLBM_EX[q];
-                let ey  = CLBM_EY[q];
-                let ez  = CLBM_EZ[q];
-                let qo  = clbm_opp(q);
-                let apn = tmv_apron_idx(lx - ex, ly - ey, lz - ez);
-                if (wg_solid[apn] != 0u) {
-                    // 85% Free-Slip Specular Tangential Reflection + 15% Halfway Bounce-Back
-                    let sx_s = (ex != 0) && (wg_solid[tmv_apron_idx(lx - ex, ly,      lz)]      != 0u);
-                    let sy_s = (ey != 0) && (wg_solid[tmv_apron_idx(lx,      ly - ey, lz)]      != 0u);
-                    let sz_s = (ez != 0) && (wg_solid[tmv_apron_idx(lx,      ly,      lz - ez)] != 0u);
-                    var qs = qo;
-                    if (sx_s || sy_s || sz_s) {
-                        let rx = select(ex, -ex, sx_s);
-                        let ry = select(ey, -ey, sy_s);
-                        let rz = select(ez, -ez, sz_s);
-                        let fk = tmv_lbm_find_link(rx, ry, rz);
-                        if (fk > 0u) { qs = fk; }
-                    }
-                    f_in[q] = 0.85 * f_self[qs] + 0.15 * f_self[qo];
-                } else {
-                    let ntot = wg_water[apn] + wg_magma[apn] + wg_steam[apn];
-                    if (ntot <= 0.018) {
-                        // Atmospheric P_0 = c_s^2 * 1.0 free-surface reconstruction
-                        f_in[q] = max(1.0e-6, clbm_feq(q, 1.0, u_me) + clbm_feq(qo, 1.0, u_me) - f_self[qo]);
-                    } else {
-                        f_in[q] = clbm_feq(q, wg_rac[apn], wg_vel[apn]);
-                    }
-                    let psi_nb = 1.0 - exp(-max(0.0, min(1.5, ntot)));
-                    sc_force -= cu.g_cohesion * psi_me * CLBM_W[q] * psi_nb * vec3<f32>(f32(ex), f32(ey), f32(ez));
-                }
-            }
-
-            clbm_collide_smagorinsky(&f_in, tau0, cu.c_smag, sc_force);
-            let mom_post = clbm_moments(&f_in, sc_force);
-            next_rac = clamp(mom_post.w, 0.70, 1.50);
+            let lap19 = (2.0 * f_flux + e_flux) * (1.0 / 6.0);
+            let uxp   = select(-0.15 * u_me.x, wg_vel[ixp].x, bxp);
+            let uxm   = select(-0.15 * u_me.x, wg_vel[ixm].x, bxm);
+            let uyp   = select(-0.15 * u_me.y, wg_vel[iyp].y, byp);
+            let uym   = select(-0.15 * u_me.y, wg_vel[iym].y, bym);
+            let uzp   = select(-0.15 * u_me.z, wg_vel[izp].z, bzp);
+            let uzm   = select(-0.15 * u_me.z, wg_vel[izm].z, bzm);
+            let div_u = 0.5 * ((uxp - uxm) + (uyp - uym) + (uzp - uzm));
+            let damp  = clamp(1.04 - 0.14 * tau0, 0.86, 0.97);
+            let ac_d  = ((r_me - 1.0) + 0.16 * lap19 - 0.35 * div_u + cu.g_cohesion * 0.03 * (tot_me - 0.85)) * damp;
+            next_rac  = clamp(1.0 + ac_d, 0.70, 1.50);
         }
     }
     workgroupBarrier();
@@ -1961,6 +1937,5 @@ fn cs_fluid_bricks(
         pool_hdr_out[hb + 7u] = 0u;
     }
 }
-"
-    ]))
+")
 )

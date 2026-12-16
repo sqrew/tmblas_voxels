@@ -627,7 +627,7 @@ static void tmv_render_frame(
     uni[4]  = (float)rx;  uni[5]  = (float)ry;  uni[6]  = (float)rz;  uni[7]  = (float)aspect;
     uni[8]  = (float)ux;  uni[9]  = (float)uy;  uni[10] = (float)uz;  uni[11] = (float)time_sec;
     uni[12] = (float)ni;  uni[13] = (float)nm;  uni[14] = g_tmv_shade_mode; uni[15] = g_tmv_shadows;
-    uni[16] = g_tmv_ao;   uni[17] = (float)log10_scale; uni[18] = (float)g_const_cam; uni[19] = (float)locked_flag;
+    uni[16] = g_tmv_ao;   uni[17] = (float)log10_scale; uni[18] = (float)g_const_cam; uni[19] = (locked_flag > 0) ? 1.0f : 0.0f;
     uni[20] = 0.48f;      uni[21] = 0.72f;      uni[22] = -0.50f;     uni[23] = g_tmv_sdf_smooth;
     uni[24] = (float)nb;  uni[25] = (float)cone_tan;    uni[26] = (float)dag_nodes;   uni[27] = (float)tgrid_half_span;
     memcpy(&uni[28], g_tmv_atmos_xforms, 64u * sizeof(float));
@@ -704,7 +704,9 @@ static void tmv_scroll_cb(GLFWwindow* w, double xoff, double yoff) {
 #ifndef __EMSCRIPTEN__
 static void tmv_mouse_btn_cb(GLFWwindow* w, int button, int action, int mods) {
     (void)w; (void)mods;
-    int bit = (button == GLFW_MOUSE_BUTTON_LEFT) ? 1 : ((button == GLFW_MOUSE_BUTTON_RIGHT) ? 2 : 0);
+    int bit = (button == GLFW_MOUSE_BUTTON_LEFT) ? 1
+            : ((button == GLFW_MOUSE_BUTTON_RIGHT) ? 2
+            : ((button == GLFW_MOUSE_BUTTON_MIDDLE) ? 4 : 0));
     if (bit != 0) {
         if (action == GLFW_PRESS) g_tmv_mouse_btns |= bit;
         else if (action == GLFW_RELEASE) g_tmv_mouse_btns &= ~bit;
@@ -752,7 +754,7 @@ static int    tmv_is_paused(void)       { return g_tmv_paused; }
 static double tmv_mouse_ndc_x(void)     { return (double)g_tmv_mouse_ndc_x; }
 static double tmv_mouse_ndc_y(void)     { return (double)g_tmv_mouse_ndc_y; }
 static void   tmv_cycle_shade(void)     { g_tmv_shade_mode = fmodf(g_tmv_shade_mode + 1.0f, 5.0f); }
-static void   tmv_cycle_tool(void)      { g_tmv_tool_mode  = fmodf(g_tmv_tool_mode  + 1.0f, 10.0f); }
+static void   tmv_cycle_tool(void)      { g_tmv_tool_mode  = fmodf(g_tmv_tool_mode  + 1.0f, 12.0f); }
 static void   tmv_toggle_sdf(void)      { g_tmv_sdf_smooth = (g_tmv_sdf_smooth > 0.5f) ? 0.0f : 1.0f; }
 static void   tmv_toggle_pause(void)    { g_tmv_paused = !g_tmv_paused; }
 

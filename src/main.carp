@@ -90,7 +90,9 @@
   cam-scale    InfiniteScale
   cam-fwd      (Vector3 Double)
   cam-up       (Vector3 Double)
-  shard-locked  Bool
+  nav          TmvNavState
+  prev-grab-held Bool
+  grab-punted  Bool
   tlas-floats   (Array Float)
   mlas-floats   (Array Float)
   taylor-floats (Array Float)
@@ -168,6 +170,23 @@
             ry-v  (Vector3.mul (TmvApp.cam-up app) (* ndc-y tfov))]
         (Vector3.normalize &(Vector3.add (TmvApp.cam-fwd app) &(Vector3.add &rx-v &ry-v)))))))
 
+;; Reset transient navigation state cleanly on bookmark teleport!
+(defn reset-nav-for-bookmark! [app lock-pid lock-inst]
+  (let [sc  (TmvApp.scene app)
+        nav (TmvApp.nav app)]
+    (do
+      (GeodeScene.tractor-release! nav)
+      (GeodeScene.end-laser-sweep! sc nav)
+      (TmvApp.set-prev-grab-held! app false)
+      (TmvApp.set-grab-punted! app false)
+      (TmvNavState.set-mag-boots! nav false)
+      (TmvNavState.set-mag-grounded! nav false)
+      (TmvNavState.set-mag-vy! nav 0.0)
+      (TmvNavState.set-manual-lock! nav false)
+      (TmvNavState.set-auto-lock-on! nav true)
+      (TmvNavState.set-frame-pid! nav lock-pid)
+      (TmvNavState.set-frame-inst! nav lock-inst))))
+
 ;; Teleport camera cleanly to one of the 5 Multiscale Bookmarks (`1..5`)!
 (defn apply-bookmark! [app idx]
   (let [sc (TmvApp.scene app)
@@ -184,7 +203,7 @@
           (TmvApp.set-cam-scale! app s1)
           (TmvApp.set-cam-fwd! app f1)
           (TmvApp.set-cam-up! app u1)
-          (TmvApp.set-shard-locked! app false)))
+          (reset-nav-for-bookmark! app -1 -1)))
       (if (= idx 2)
         ;; Bookmark 2: Alchemical Grotto inside the Geode (`gauge = 0.125 m`, `8 m` chamber)
         (let [s2 (InfiniteScale.from-meters 0.125)
@@ -197,7 +216,7 @@
             (TmvApp.set-cam-scale! app s2)
             (TmvApp.set-cam-fwd! app f2)
             (TmvApp.set-cam-up! app u2)
-            (TmvApp.set-shard-locked! app false)))
+            (reset-nav-for-bookmark! app -1 -1)))
         (if (= idx 3)
           ;; Bookmark 3: Co-Moving Emerald Micro-Vault (`0.25 mm` voxel scale, riding 6-DOF Shard #0!)
           (let [pvlt  @(GeodeScene.pock-vault sc)
@@ -213,7 +232,7 @@
               (TmvApp.set-cam-scale! app vscl)
               (TmvApp.set-cam-fwd! app f3)
               (TmvApp.set-cam-up! app u3)
-              (TmvApp.set-shard-locked! app true)))
+              (reset-nav-for-bookmark! app pvlt -1)))
           (if (= idx 4)
             ;; Bookmark 4: Micron Gyro-Astrolabe (`10^-6 m` / `1 µm` scale — ~8 octaves below `0.25 mm` Vault, bespoke 3-ring gimbal + outer halo!)
             (let [pplk  @(GeodeScene.pock-planck sc)
@@ -229,7 +248,7 @@
                 (TmvApp.set-cam-scale! app pscl)
                 (TmvApp.set-cam-fwd! app f4)
                 (TmvApp.set-cam-up! app u4)
-                (TmvApp.set-shard-locked! app true)))
+                (reset-nav-for-bookmark! app pplk -1)))
             ;; Bookmark 5: `16-Byte` Cyclic `HashDag64` Menger Megastructure (`4,096^3` = 68.7B virtual voxels, scales live!)
             (do
               (when (not (GeodeScene.menger-active? sc))
@@ -249,7 +268,7 @@
                   (TmvApp.set-cam-scale! app s5)
                   (TmvApp.set-cam-fwd! app f5)
                   (TmvApp.set-cam-up! app u5)
-                  (TmvApp.set-shard-locked! app false))))))))))
+                  (reset-nav-for-bookmark! app -1 -1))))))))))
 
 ;; Upload dirty `PyramidBlas64` topologies, solid-rock `RingPool` bricks (`only on rock edits!`),
 ;; awake `FluidParcel` `f16x2` Z-slabs (`0 B` when puddles sleep!), `@workgroup_size(4,4,4)` Active-Brick
@@ -294,7 +313,7 @@
         (for [fi 0 (Array.length fls)]
           (let [fp (Array.unsafe-nth fls fi)]
             (when @(FluidParcel.slab-dirty fp)
-              (let [nw   (FvmAleGrid.pack-gpu-zslab! (FluidParcel.grid fp) &z2 slab)
+              (let [nw   (PdeParcelGrid.pack-gpu-zslab! (FluidParcel.grid fp) &z2 slab)
                     fbid @(FluidParcel.blas-id fp)]
                 (do
                   (when (> nw 0)
@@ -307,7 +326,7 @@
                   ;; Ensure post-`step-fluids!` thermal/atmos/melt updates ALSO bind active bricks for `cs_fluid_bricks`
                   ;; (`tmv_set_active_fluid_bricks` deduplicates `r_pid` in O(1) so zero duplicate workgroups occur!)
                   (when (not rock-pool?)
-                    (when (FvmAleGrid.bind-active-bricks-gpu!
+                    (when (PdeParcelGrid.bind-active-bricks-gpu!
                             (FluidParcel.grid fp)
                             (Array.unsafe-nth blst fbid)
                             (GeodeScene.ring-pool sc)
@@ -477,7 +496,10 @@
               (if (and (>= cmd 1) (<= cmd 5))
                 (apply-bookmark! app cmd)
                 (if (= cmd 6)
-                  (TmvApp.set-shard-locked! app (not @(TmvApp.shard-locked app)))
+                  (let [adir (aim-ray-dir app)]
+                    (ignore (GeodeScene.toggle-velocity-lock-ray!
+                              (TmvApp.scene app) (TmvApp.nav app)
+                              (TmvApp.cam-pos app) &adir (TmvApp.cam-scale app))))
                   (if (= cmd 7)
                     (do
                       (TmvApp.set-scene! app (GeodeScene.build))
@@ -532,7 +554,7 @@
                                         (let [adir (aim-ray-dir app)]
                                           (ignore (GeodeScene.pump-gas-ray!
                                                     (TmvApp.scene app) (TmvApp.cam-pos app)
-                                                    &adir (TmvApp.cam-scale app) FVM_ATMOS_PLASMA)))
+                                                    &adir (TmvApp.cam-scale app) TMV_ATMOS_PLASMA)))
                                         (if (= cmd 18)
                                           (let [adir (aim-ray-dir app)]
                                             (ignore (GeodeScene.zap-electric-ray!
@@ -562,9 +584,17 @@
                                                         (ignore (GeodeScene.stamp-blueprint-at-ray!
                                                                   (TmvApp.scene app) (TmvApp.cam-pos app)
                                                                   &adir (TmvApp.cam-up app) (TmvApp.cam-scale app))))
-                                                      (when (= cmd 26)
-                                                        (ignore (GeodeScene.cycle-active-blueprint! (TmvApp.scene app) 1)))))))))))))))))))))))))
+                                                      (if (= cmd 26)
+                                                        (ignore (GeodeScene.cycle-active-blueprint! (TmvApp.scene app) 1))
+                                                        (when (= cmd 27)
+                                                          (let [adir (aim-ray-dir app)]
+                                                            (ignore (GeodeScene.toggle-mag-boots!
+                                                                      (TmvApp.scene app) (TmvApp.nav app)
+                                                                      (TmvApp.cam-pos app) (TmvApp.cam-fwd app) (TmvApp.cam-up app)
+                                                                      &adir (TmvApp.cam-scale app))))))))))))))))))))))))))))
 
+          (let [prev-keys @(TmvApp.key-latch app)]
+            (do
           (let [k0 (> (tmv-key-down win 48) 0) ;; '0' — Toggle `HashDag64` Menger Megastructure On/Off!
                 k1 (> (tmv-key-down win 49) 0) ;; '1'
                 k2 (> (tmv-key-down win 50) 0) ;; '2'
@@ -589,10 +619,12 @@
                 kn (> (tmv-key-down win 78) 0) ;; 'N' — Toggle Smooth Sub-Voxel SDF <-> Crisp Voxels
                 kx (> (tmv-key-down win 88) 0) ;; 'X' — Shoot Scale-Aware 3D Kelvin Vortex Ring!
                 kj (> (tmv-key-down win 74) 0) ;; 'J' — Seal Airlock Bulkheads & Pressurize (460 kPa; Shift+J = Plasma+O2)!
-                kz (> (tmv-key-down win 90) 0) ;; 'Z' — Pump High-Pressure Breathable Air Canister!
-                ky (> (tmv-key-down win 89) 0) ;; 'Y' — Leak SS13 Purple Plasma Gas Canister!
-                ki (> (tmv-key-down win 73) 0) ;; 'I' — Asplode at Point! (Shift+I = Max-Cap Thermobaric Plasma Bomb!)
-                sh (or (> (tmv-key-down win 340) 0) (> (tmv-key-down win 344) 0))
+                kz   (> (tmv-key-down win 90) 0) ;; 'Z' — Pump High-Pressure Breathable Air Canister!
+                ky   (> (tmv-key-down win 89) 0) ;; 'Y' — Leak SS13 Purple Plasma Gas Canister!
+                ki   (> (tmv-key-down win 73) 0) ;; 'I' — Asplode at Point! (Shift+I = Max-Cap Thermobaric Plasma Bomb!)
+                ktab (> (tmv-key-down win 258) 0) ;; 'Tab' — Toggle Mag-Boots Hull/Cavern/Planetary/Menger Walk!
+                kspc (> (tmv-key-down win 32) 0)  ;; 'Space' — Jump edge in Mag-Boots Walk!
+                sh   (or (> (tmv-key-down win 340) 0) (> (tmv-key-down win 344) 0))
                 mask (Int.bit-or (if k1 1 0)
                      (Int.bit-or (if k2 2 0)
                      (Int.bit-or (if k3 4 0)
@@ -618,8 +650,11 @@
                      (Int.bit-or (if k0 4194304 0)
                      (Int.bit-or (if k6 8388608 0)
                      (Int.bit-or (if k7 16777216 0)
-                     (Int.bit-or (if k8 33554432 0) (if k9 67108864 0)))))))))))))))))))))))))))
-                prev @(TmvApp.key-latch app)
+                     (Int.bit-or (if k8 33554432 0)
+                     (Int.bit-or (if k9 67108864 0)
+                     (Int.bit-or (if ktab 134217728 0)
+                                 (if kspc 268435456 0)))))))))))))))))))))))))))))
+                prev prev-keys
                 edge (Int.bit-and mask (Int.bit-not prev))]
             (do
               (TmvApp.set-key-latch! app mask)
@@ -639,12 +674,27 @@
                 (let [adir (aim-ray-dir app)]
                   (ignore (GeodeScene.stamp-blueprint-at-ray!
                             (TmvApp.scene app) (TmvApp.cam-pos app) &adir (TmvApp.cam-up app) (TmvApp.cam-scale app)))))
+              (when (/= (Int.bit-and edge 134217728) 0)
+                (let [adir (aim-ray-dir app)]
+                  (ignore (GeodeScene.toggle-mag-boots!
+                            (TmvApp.scene app) (TmvApp.nav app)
+                            (TmvApp.cam-pos app) (TmvApp.cam-fwd app) (TmvApp.cam-up app)
+                            &adir (TmvApp.cam-scale app)))))
               (when (/= (Int.bit-and edge 1) 0)     (apply-bookmark! app 1))
               (when (/= (Int.bit-and edge 2) 0)     (apply-bookmark! app 2))
               (when (/= (Int.bit-and edge 4) 0)     (apply-bookmark! app 3))
               (when (/= (Int.bit-and edge 8) 0)     (apply-bookmark! app 4))
               (when (/= (Int.bit-and edge 16) 0)    (apply-bookmark! app 5))
-              (when (/= (Int.bit-and edge 32) 0)    (TmvApp.set-shard-locked! app (not @(TmvApp.shard-locked app))))
+              (when (/= (Int.bit-and edge 32) 0)
+                (let [adir (aim-ray-dir app)]
+                  (if sh
+                    (ignore (GeodeScene.toggle-mag-boots!
+                              (TmvApp.scene app) (TmvApp.nav app)
+                              (TmvApp.cam-pos app) (TmvApp.cam-fwd app) (TmvApp.cam-up app)
+                              &adir (TmvApp.cam-scale app)))
+                    (ignore (GeodeScene.toggle-velocity-lock-ray!
+                              (TmvApp.scene app) (TmvApp.nav app)
+                              (TmvApp.cam-pos app) &adir (TmvApp.cam-scale app))))))
               (when (/= (Int.bit-and edge 64) 0)    (tmv-cycle-shade))
               (when (/= (Int.bit-and edge 128) 0)   (tmv-toggle-pause))
               (when (/= (Int.bit-and edge 256) 0)
@@ -677,12 +727,12 @@
                 (let [adir (aim-ray-dir app)]
                   (ignore (GeodeScene.launch-fluid-glob!
                             (TmvApp.scene app) (TmvApp.cam-pos app)
-                            &adir (TmvApp.cam-scale app) FVM_ALE_WATER))))
+                            &adir (TmvApp.cam-scale app) PDE_PARCEL_WATER))))
               (when (/= (Int.bit-and edge 32768) 0)
                 (let [adir (aim-ray-dir app)]
                   (ignore (GeodeScene.launch-fluid-glob!
                             (TmvApp.scene app) (TmvApp.cam-pos app)
-                            &adir (TmvApp.cam-scale app) FVM_ALE_MAGMA))))
+                            &adir (TmvApp.cam-scale app) PDE_PARCEL_MAGMA))))
               (when (/= (Int.bit-and edge 65536) 0) (tmv-toggle-sdf))
               (when (/= (Int.bit-and edge 131072) 0)
                 (let [adir (aim-ray-dir app)]
@@ -697,101 +747,102 @@
                 (let [adir (aim-ray-dir app)]
                   (ignore (GeodeScene.pump-gas-ray!
                             (TmvApp.scene app) (TmvApp.cam-pos app)
-                            &adir (TmvApp.cam-scale app) FVM_ATMOS_N2))))
+                            &adir (TmvApp.cam-scale app) TMV_ATMOS_N2))))
               (when (/= (Int.bit-and edge 1048576) 0)
                 (let [adir (aim-ray-dir app)]
                   (ignore (GeodeScene.pump-gas-ray!
                             (TmvApp.scene app) (TmvApp.cam-pos app)
-                            &adir (TmvApp.cam-scale app) FVM_ATMOS_PLASMA))))
+                            &adir (TmvApp.cam-scale app) TMV_ATMOS_PLASMA))))
               (when (/= (Int.bit-and edge 2097152) 0)
                 (let [adir (aim-ray-dir app)]
                   (ignore (GeodeScene.detonate-at-ray!
                             (TmvApp.scene app) (TmvApp.cam-pos app)
                             &adir (TmvApp.cam-scale app) (tmv-brush-rad) sh))))))
 
-          ;; 2. Step 6-DOF Voxel-Accurate `BlasRigidBody` Orbits & Collisions + Co-Moving Frame Transport!
+          ;; 2. Target/SOI Velocity-Matching Auto-Lock + 6-DOF `BlasRigidBody` Orbits & Co-Moving Frame Transport!
+          (GeodeScene.update-auto-soi-lock!
+            (TmvApp.scene app) (TmvApp.nav app) (TmvApp.cam-pos app) (TmvApp.cam-scale app))
           (when (= (tmv-is-paused) 0)
-            (let [sc0     (TmvApp.scene app)
-                  w0      (GeodeScene.world sc0)
-                  pvlt0   @(GeodeScene.pock-vault sc0)
-                  old-vlt @(TmblasPocket.anchor (Array.unsafe-nth (TmblasWorld.pockets w0) pvlt0))
-                  old-vrt @(TmblasPocket.rot    (Array.unsafe-nth (TmblasWorld.pockets w0) pvlt0))]
+            (let [old-wpos (InfinitePos.zero)
+                  old-wrot (Quaternion.identity)
+                  old-ok?  (GeodeScene.eval-frame-anchor!
+                             (TmvApp.scene app) (TmvApp.nav app) (TmvApp.cam-pos app)
+                             &old-wpos &old-wrot)]
               (do
                 (TmvApp.set-sim-time! app (+ @(TmvApp.sim-time app) dt))
                 (GeodeScene.set-active-cam-scale! (TmvApp.scene app) @(TmvApp.cam-scale app))
                 (GeodeScene.set-cam-hibernation! (TmvApp.scene app) true)
                 (GeodeScene.set-time-dilation-on! (TmvApp.scene app) true)
                 (GeodeScene.step-orbits! (TmvApp.scene app) dt)
-                (when @(TmvApp.shard-locked app)
-                  (let [sc1     (TmvApp.scene app)
-                        w1      (GeodeScene.world sc1)
-                        vpock   (Array.unsafe-nth (TmblasWorld.pockets w1) pvlt0)
-                        new-vlt (TmblasPocket.anchor vpock)
-                        new-vrt (TmblasPocket.rot vpock)
-                        old-inv (Quaternion.conjugate &old-vrt)
-                        d-wrot  (Quaternion.mul new-vrt &old-inv)
-                        c-scale (TmblasPocket.scale vpock)
-                        rel-cam (InfinitePos.rebase-delta (TmvApp.cam-pos app) &old-vlt c-scale)
-                        rot-cam (Quaternion.rotate &d-wrot &rel-cam)
-                        new-cam (InfinitePos.add-scaled new-vlt &rot-cam c-scale)
-                        nfwd    (Quaternion.rotate &d-wrot (TmvApp.cam-fwd app))
-                        nup     (Quaternion.rotate &d-wrot (TmvApp.cam-up app))]
-                    (do
-                      (TmvApp.set-cam-pos! app new-cam)
-                      (TmvApp.set-cam-fwd! app nfwd)
-                      (TmvApp.set-cam-up!  app nup)))))))
+                (GeodeScene.apply-frame-transport!
+                  (TmvApp.scene app) (TmvApp.nav app)
+                  old-ok? &old-wpos &old-wrot
+                  (TmvApp.cam-pos app) (TmvApp.cam-fwd app) (TmvApp.cam-up app)
+                  (TmvApp.cam-scale app)))))
 
-          ;; 3. Mouse-Look + Continuous Exponential `InfiniteScale` Scroll-Zoom + Scale-Proportional 6-DOF Flight!
-          (let [dx-m  (Double.from-float (tmv-consume-look-dx))
-                dy-m  (Double.from-float (tmv-consume-look-dy))
-                scrl  (Double.from-float (tmv-consume-scroll))
-                rgt0  (orthonormalize-cam! (TmvApp.cam-fwd app) (TmvApp.cam-up app))]
+          ;; 3. Mouse-Look + Tractor Scroll-Reel / `InfiniteScale` Scroll-Zoom + Mag-Boots Walk / 6-DOF EVA Flight!
+          (let [dx-m      (Double.from-float (tmv-consume-look-dx))
+                dy-m      (Double.from-float (tmv-consume-look-dy))
+                scrl-raw  (Double.from-float (tmv-consume-scroll))
+                reeled?   (GeodeScene.tractor-reel-scroll! (TmvApp.nav app) scrl-raw)
+                scrl      (if reeled? 0.0 scrl-raw)
+                zq        (if (> (tmv-key-down win 81) 0) -1.0 0.0)
+                ze        (if (> (tmv-key-down win 69) 0)  1.0 0.0)
+                d-oct     (+ (* (- 0.0 scrl) 0.28) (* (+ zq ze) (* 2.6 dt)))]
             (do
-              (when (> (+ (Double.abs dx-m) (Double.abs dy-m)) 0.0001)
-                (let [q-yaw  (Quaternion.from-axis-angle @(TmvApp.cam-up app) (* (- 0.0 dx-m) 0.0024))
-                      f-yaw  (Quaternion.rotate &q-yaw (TmvApp.cam-fwd app))
-                      r-yaw  (Vector3.normalize &(Vector3.cross &f-yaw (TmvApp.cam-up app)))
-                      q-pit  (Quaternion.from-axis-angle r-yaw (* (- 0.0 dy-m) 0.0024))
-                      f-new  (Quaternion.rotate &q-pit &f-yaw)
-                      dot-up (Vector3.dot &f-new (TmvApp.cam-up app))]
-                  (do
-                    (if (< (Double.abs dot-up) 0.985)
-                      (TmvApp.set-cam-fwd! app f-new)
-                      (TmvApp.set-cam-fwd! app f-yaw))
-                    (ignore (orthonormalize-cam! (TmvApp.cam-fwd app) (TmvApp.cam-up app))))))
-              (ignore rgt0)
+              (when (> (Double.abs d-oct) 0.00001)
+                (TmvApp.set-cam-scale! app (InfiniteScale.zoom (TmvApp.cam-scale app) d-oct)))
 
-              (let [zq    (if (> (tmv-key-down win 81) 0) -1.0 0.0)
-                    ze    (if (> (tmv-key-down win 69) 0)  1.0 0.0)
-                    d-oct (+ (* (- 0.0 scrl) 0.28) (* (+ zq ze) (* 2.6 dt)))]
-                (when (> (Double.abs d-oct) 0.00001)
-                  (TmvApp.set-cam-scale! app (InfiniteScale.zoom (TmvApp.cam-scale app) d-oct))))
-
-              (let [rgt   (orthonormalize-cam! (TmvApp.cam-fwd app) (TmvApp.cam-up app))
-                    kw    (if (> (tmv-key-down win 87) 0) 1.0 0.0)
-                    ks    (if (> (tmv-key-down win 83) 0) 1.0 0.0)
-                    kd    (if (> (tmv-key-down win 68) 0) 1.0 0.0)
-                    ka    (if (> (tmv-key-down win 65) 0) 1.0 0.0)
-                    ksp   (if (> (tmv-key-down win 32) 0) 1.0 0.0)
-                    kc    (if (or (> (tmv-key-down win 67) 0) (> (tmv-key-down win 341) 0)) 1.0 0.0)
-                    boost (if (> (tmv-key-down win 340) 0) 3.2 1.0)
-                    mv-f  (- kw ks)
-                    mv-r  (- kd ka)
-                    mv-u  (- ksp kc)]
+              (let [kw        (if (> (tmv-key-down win 87) 0) 1.0 0.0)
+                    ks        (if (> (tmv-key-down win 83) 0) 1.0 0.0)
+                    kd        (if (> (tmv-key-down win 68) 0) 1.0 0.0)
+                    ka        (if (> (tmv-key-down win 65) 0) 1.0 0.0)
+                    ksp       (if (> (tmv-key-down win 32) 0) 1.0 0.0)
+                    kc        (if (or (> (tmv-key-down win 67) 0) (> (tmv-key-down win 341) 0)) 1.0 0.0)
+                    sh-now    (or (> (tmv-key-down win 340) 0) (> (tmv-key-down win 344) 0))
+                    boost     (if sh-now 3.2 1.0)
+                    mv-f      (- kw ks)
+                    mv-r      (- kd ka)
+                    mv-u      (- ksp kc)
+                    jmp-edge? (and (> ksp 0.5) (= (Int.bit-and prev-keys 268435456) 0))
+                    cam-vel-c (Vector3.init 0.0 0.0 0.0)]
                 (do
-                  (when (> (+ (Double.abs mv-f) (+ (Double.abs mv-r) (Double.abs mv-u))) 0.01)
-                    (let [dir-f (Vector3.mul (TmvApp.cam-fwd app) mv-f)
-                          dir-r (Vector3.mul &rgt mv-r)
-                          dir-u (Vector3.mul (TmvApp.cam-up app) mv-u)
-                          tot-d (Vector3.normalize &(Vector3.add &dir-f &(Vector3.add &dir-r &dir-u)))
-                          step  (Vector3.mul &tot-d (* (* 28.0 boost) dt))]
-                      (TmvApp.set-cam-pos! app
-                        (InfinitePos.add-scaled (TmvApp.cam-pos app) &step (TmvApp.cam-scale app)))))
+                  (if @(TmvNavState.mag-boots (TmvApp.nav app))
+                    (set! cam-vel-c
+                      (GeodeScene.step-mag-boots-walk!
+                        (TmvApp.scene app) (TmvApp.nav app)
+                        (TmvApp.cam-pos app) (TmvApp.cam-fwd app) (TmvApp.cam-up app)
+                        (TmvApp.cam-scale app)
+                        dx-m dy-m mv-f mv-r jmp-edge? sh-now dt))
+                    (do
+                      (when (> (+ (Double.abs dx-m) (Double.abs dy-m)) 0.0001)
+                        (let [q-yaw  (Quaternion.from-axis-angle @(TmvApp.cam-up app) (* (- 0.0 dx-m) 0.0024))
+                              f-yaw  (Quaternion.rotate &q-yaw (TmvApp.cam-fwd app))
+                              r-yaw  (Vector3.normalize &(Vector3.cross &f-yaw (TmvApp.cam-up app)))
+                              q-pit  (Quaternion.from-axis-angle r-yaw (* (- 0.0 dy-m) 0.0024))
+                              f-new  (Quaternion.rotate &q-pit &f-yaw)
+                              dot-up (Vector3.dot &f-new (TmvApp.cam-up app))]
+                          (do
+                            (if (< (Double.abs dot-up) 0.985)
+                              (TmvApp.set-cam-fwd! app f-new)
+                              (TmvApp.set-cam-fwd! app f-yaw))
+                            (ignore (orthonormalize-cam! (TmvApp.cam-fwd app) (TmvApp.cam-up app))))))
+                      (let [rgt-f (orthonormalize-cam! (TmvApp.cam-fwd app) (TmvApp.cam-up app))]
+                        (when (> (+ (Double.abs mv-f) (+ (Double.abs mv-r) (Double.abs mv-u))) 0.01)
+                          (let [dir-f (Vector3.mul (TmvApp.cam-fwd app) mv-f)
+                                dir-r (Vector3.mul &rgt-f mv-r)
+                                dir-u (Vector3.mul (TmvApp.cam-up app) mv-u)
+                                tot-d (Vector3.normalize &(Vector3.add &dir-f &(Vector3.add &dir-r &dir-u)))
+                                spd-c (* 28.0 boost)
+                                step  (Vector3.mul &tot-d (* spd-c dt))]
+                            (do
+                              (set! cam-vel-c (Vector3.mul &tot-d spd-c))
+                              (TmvApp.set-cam-pos! app
+                                (InfinitePos.add-scaled (TmvApp.cam-pos app) &step (TmvApp.cam-scale app)))))))))
 
-                  ;; 4. Multi-Tool Cross-Octave Mouse Dispatch + Continuous `H` Thermal Melt Beam:
-                  ;;    Mode 0 (`Laser Carve & Sever / Stamp`): LMB Carve + Live `BlasFracture`, RMB Stamp (`PyramidBlas64` + CoW `HashDag64`!)
-                  ;;    Mode 1 (`Boulder Cannon / Force-Kick`): LMB Scale-Aware 6-DOF Boulder/T-Handle, RMB Off-Center Force-Kick & Shockwave!
-                  ;;    Mode 2 (`Fluid Glob Cannon / Heat Beam`): LMB Shoot `Water`/`Magma` `FluidParcel`, RMB Thermal Heat & Melt Beam!
+                  (let [rgt (orthonormalize-cam! (TmvApp.cam-fwd app) (TmvApp.cam-up app))]
+                    (do
+                  ;; 4. Multi-Tool Cross-Octave Dispatch + Swept 3D Laser + Telescoping Brush + 6-DOF Tractor Beam!
                   (when (and (> (tmv-key-down win 72) 0) (<= @(TmvApp.brush-cd app) 0.0)) ;; Hold 'H' -> Thermal Melt / Spark Beam!
                     (let [hdir (aim-ray-dir app)]
                       (when (GeodeScene.heat-beam-ray!
@@ -801,14 +852,14 @@
                         (TmvApp.set-brush-cd! app 0.065))))
 
                   (when (and (> (tmv-key-down win 76) 0) (<= @(TmvApp.brush-cd app) 0.0)) ;; Tap/Hold 'L' -> 3D Tesla Lightning & Circuit Joule Zap (`Shift+L` = Ground Pin)!
-                    (let [ldir (aim-ray-dir app)
-                          sh?  (or (> (tmv-key-down win 340) 0) (> (tmv-key-down win 344) 0))]
+                    (let [ldir (aim-ray-dir app)]
                       (when (GeodeScene.zap-electric-ray!
                               (TmvApp.scene app)
-                              (TmvApp.cam-pos app) &ldir (TmvApp.cam-scale app) sh?)
-                        (TmvApp.set-brush-cd! app (if sh? 0.18 0.105)))))
+                              (TmvApp.cam-pos app) &ldir (TmvApp.cam-scale app) sh-now)
+                        (TmvApp.set-brush-cd! app (if sh-now 0.18 0.105)))))
 
                   ;; Continuous Zero-VRAM `TLAS` Scalar Beam (`Hold [` = Shrink, `Hold ]` = Grow, or `Tool 7` LMB=Grow / RMB=Shrink)!
+                  ;; Automatically resizes the held `DynBody` mid-air when Tractor Beam is active!
                   (let [k-shr  (> (tmv-key-down win 91) 0)
                         k-grw  (> (tmv-key-down win 93) 0)
                         btns-s (tmv-js-mouse-btns)
@@ -820,96 +871,149 @@
                                    1.0
                                    (if k-shr -1.0 0.0)))]
                     (when (/= s-dir 0.0)
-                      (let [sdir-v (aim-ray-dir app)
-                            s-rate (* (* s-dir dt) (* 1.15 (/ (tmv-brush-rad) 3.0)))
+                      (let [s-rate (* (* s-dir dt) (* 1.15 (/ (tmv-brush-rad) 3.0)))
                             s-fac  (Double.exp s-rate)]
-                        (ignore (GeodeScene.scale-beam-ray!
-                                  (TmvApp.scene app)
-                                  (TmvApp.cam-pos app) &sdir-v (TmvApp.cam-scale app) s-fac)))))
+                        (if (and (GeodeScene.tractor-active? (TmvApp.nav app)) (or k-shr k-grw))
+                          (ignore (GeodeScene.tractor-scale-held! (TmvApp.scene app) (TmvApp.nav app) s-fac))
+                          (let [sdir-v (aim-ray-dir app)]
+                            (ignore (GeodeScene.scale-beam-ray!
+                                      (TmvApp.scene app)
+                                      (TmvApp.cam-pos app) &sdir-v (TmvApp.cam-scale app) s-fac)))))))
 
-                  (let [btns     (tmv-js-mouse-btns)
-                        over     (tmv-ui-mouse-over)
-                        eff-btns (if (= over 0) btns 0)
-                        btn-edge (Int.bit-and eff-btns (Int.bit-not @(TmvApp.prev-mouse-btns app)))]
+                  (let [btns      (tmv-js-mouse-btns)
+                        over      (tmv-ui-mouse-over)
+                        eff-btns  (if (= over 0) btns 0)
+                        btn-edge  (Int.bit-and eff-btns (Int.bit-not @(TmvApp.prev-mouse-btns app)))
+                        locked?   (> (tmv-pointer-locked) 0)
+                        ndc-x     (if locked? 0.0 (tmv-mouse-ndc-x))
+                        ndc-y     (if locked? 0.0 (tmv-mouse-ndc-y))
+                        asp0      (/ (Double.from-int (max 1 @(TmvApp.width app)))
+                                     (Double.from-int (max 1 @(TmvApp.height app))))
+                        tfov0     0.577350269
+                        rx-v0     (Vector3.mul &rgt (* (* ndc-x asp0) tfov0))
+                        ry-v0     (Vector3.mul (TmvApp.cam-up app) (* ndc-y tfov0))
+                        rdir      (Vector3.normalize &(Vector3.add (TmvApp.cam-fwd app) &(Vector3.add &rx-v0 &ry-v0)))
+                        lmb?      (/= (Int.bit-and eff-btns 1) 0)
+                        rmb?      (/= (Int.bit-and eff-btns 2) 0)
+                        mmb?      (/= (Int.bit-and eff-btns 4) 0)
+                        rmb-edge? (/= (Int.bit-and btn-edge 2) 0)
+                        edge?     (/= btn-edge 0)
+                        tmode     (tmv-tool-mode)
+                        k-semi    (> (tmv-key-down win 59) 0)
+                        raw-grab? (or k-semi (or mmb? (and (= tmode 10) lmb?)))]
                     (do
                       (TmvApp.set-prev-mouse-btns! app eff-btns)
-                      (when (and (> eff-btns 0) (and (/= (tmv-tool-mode) 7) (<= @(TmvApp.brush-cd app) 0.0)))
-                        (let [locked? (> (tmv-pointer-locked) 0)
-                              ndc-x   (if locked? 0.0 (tmv-mouse-ndc-x))
-                              ndc-y   (if locked? 0.0 (tmv-mouse-ndc-y))
-                              asp     (/ (Double.from-int (max 1 @(TmvApp.width app)))
-                                         (Double.from-int (max 1 @(TmvApp.height app))))
-                              tfov    0.577350269
-                              rx-v    (Vector3.mul &rgt (* (* ndc-x asp) tfov))
-                              ry-v    (Vector3.mul (TmvApp.cam-up app) (* ndc-y tfov))
-                              rdir    (Vector3.normalize &(Vector3.add (TmvApp.cam-fwd app) &(Vector3.add &rx-v &ry-v)))
-                              lmb?    (/= (Int.bit-and eff-btns 1) 0)
-                              edge?   (/= btn-edge 0)
-                              tmode   (tmv-tool-mode)]
-                          (if (= tmode 0)
-                            (when (GeodeScene.sculpt-ray!
+                      (when (not raw-grab?)
+                        (TmvApp.set-grab-punted! app false))
+
+                      ;; Scale-Invariant 6-DOF Tractor / Smoosh Beam (`Hold ;` / `MMB` / `Tool 10 LMB`; `RMB` = Gravity-Gun Punt!)
+                      (let [eff-grab? (and raw-grab? (not @(TmvApp.grab-punted app)))]
+                        (do
+                          (if (and rmb-edge? (or (GeodeScene.tractor-active? (TmvApp.nav app)) (= tmode 10)))
+                            (do
+                              (ignore (GeodeScene.tractor-punt-ray!
+                                        (TmvApp.scene app) (TmvApp.nav app)
+                                        (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app)))
+                              (TmvApp.set-grab-punted! app true)
+                              (TmvApp.set-prev-grab-held! app false)
+                              (TmvApp.set-brush-cd! app 0.14))
+                            (do
+                              (when (and eff-grab? (not @(TmvApp.prev-grab-held app)))
+                                (ignore (GeodeScene.tractor-grab-ray!
+                                          (TmvApp.scene app) (TmvApp.nav app)
+                                          (TmvApp.cam-pos app) (TmvApp.cam-fwd app) (TmvApp.cam-up app)
+                                          &rdir (TmvApp.cam-scale app))))
+                              (when eff-grab?
+                                (ignore (GeodeScene.tractor-step!
+                                          (TmvApp.scene app) (TmvApp.nav app)
+                                          (TmvApp.cam-pos app) (TmvApp.cam-fwd app) (TmvApp.cam-up app)
+                                          &rdir &cam-vel-c (TmvApp.cam-scale app) dt)))
+                              (when (and (not eff-grab?) @(TmvApp.prev-grab-held app))
+                                (GeodeScene.tractor-release! (TmvApp.nav app)))
+                              (TmvApp.set-prev-grab-held! app eff-grab?)))))
+
+                      ;; Continuous 60-FPS Swept 3D Planar Laser Slicer (`Tool 0 LMB` / `Shift+LMB` Deep Sever) + `120 ms` Fracture Timer!
+                      (let [laser-on? (and (= tmode 0) (and lmb? (not raw-grab?)))]
+                        (do
+                          (GeodeScene.tick-laser-cooldown! (TmvApp.scene app) (TmvApp.nav app) dt laser-on?)
+                          (when laser-on?
+                            (ignore (GeodeScene.laser-sweep-ray!
+                                      (TmvApp.scene app) (TmvApp.nav app)
+                                      (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app)
+                                      sh-now (/ (tmv-brush-rad) 3.0))))))
+
+                      ;; Cooldown-Gated Tools (`Tool 0 RMB Stamp`, `Tool 1..6`, `Tool 8..9`, `Tool 11 Telescoping Micro-Brush`)
+                      (when (and (> eff-btns 0)
+                                 (and (/= tmode 7)
+                                      (and (/= tmode 10)
+                                           (and (not mmb?)
+                                                (<= @(TmvApp.brush-cd app) 0.0)))))
+                        (if (= tmode 0)
+                          (when rmb?
+                            (when (GeodeScene.carve-telescoping-ray!
                                     (TmvApp.scene app)
                                     (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app)
-                                    lmb? (tmv-stamp-mat) (tmv-brush-rad))
-                              (TmvApp.set-brush-cd! app (if lmb? 0.075 0.14)))
-                            (if (= tmode 1)
+                                    false (tmv-stamp-mat) (tmv-brush-rad))
+                              (TmvApp.set-brush-cd! app 0.13)))
+                          (if (= tmode 1)
+                            (if lmb?
+                              (when (GeodeScene.launch-boulder!
+                                      (TmvApp.scene app)
+                                      (TmvApp.cam-pos app) &rdir (TmvApp.cam-up app) (TmvApp.cam-scale app))
+                                (TmvApp.set-brush-cd! app 0.18))
+                              (when (GeodeScene.force-kick-ray!
+                                      (TmvApp.scene app)
+                                      (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app))
+                                (TmvApp.set-brush-cd! app 0.16)))
+                            (if (= tmode 2)
                               (if lmb?
-                                (when (GeodeScene.launch-boulder!
+                                (when (GeodeScene.launch-fluid-glob!
                                         (TmvApp.scene app)
-                                        (TmvApp.cam-pos app) &rdir (TmvApp.cam-up app) (TmvApp.cam-scale app))
-                                  (TmvApp.set-brush-cd! app 0.18))
-                                (when (GeodeScene.force-kick-ray!
+                                        (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (tmv-fluid-kind))
+                                  (TmvApp.set-brush-cd! app 0.20))
+                                (when (GeodeScene.heat-beam-ray!
                                         (TmvApp.scene app)
-                                        (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app))
-                                  (TmvApp.set-brush-cd! app 0.16)))
-                              (if (= tmode 2)
+                                        (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (tmv-brush-rad))
+                                  (TmvApp.set-brush-cd! app 0.065)))
+                              (if (= tmode 3)
                                 (if lmb?
-                                  (when (GeodeScene.launch-fluid-glob!
+                                  (when (GeodeScene.launch-vortex-ring!
                                           (TmvApp.scene app)
-                                          (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (tmv-fluid-kind))
-                                    (TmvApp.set-brush-cd! app 0.20))
-                                  (when (GeodeScene.heat-beam-ray!
+                                          (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app))
+                                    (TmvApp.set-brush-cd! app 0.18))
+                                  (when (GeodeScene.force-kick-ray!
                                           (TmvApp.scene app)
-                                          (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (tmv-brush-rad))
-                                    (TmvApp.set-brush-cd! app 0.065)))
-                                (if (= tmode 3)
+                                          (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app))
+                                    (TmvApp.set-brush-cd! app 0.16)))
+                                (if (= tmode 4)
                                   (if lmb?
-                                    (when (GeodeScene.launch-vortex-ring!
+                                    (when (GeodeScene.pump-gas-ray!
                                             (TmvApp.scene app)
-                                            (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app))
-                                      (TmvApp.set-brush-cd! app 0.18))
-                                    (when (GeodeScene.force-kick-ray!
+                                            (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (tmv-gas-kind))
+                                      (TmvApp.set-brush-cd! app 0.085))
+                                    (when (GeodeScene.pump-gas-ray!
                                             (TmvApp.scene app)
-                                            (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app))
-                                      (TmvApp.set-brush-cd! app 0.16)))
-                                  (if (= tmode 4)
-                                    (if lmb?
-                                      (when (GeodeScene.pump-gas-ray!
-                                              (TmvApp.scene app)
-                                              (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (tmv-gas-kind))
-                                        (TmvApp.set-brush-cd! app 0.085))
-                                      (when (GeodeScene.pump-gas-ray!
-                                              (TmvApp.scene app)
-                                              (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) -1)
-                                        (TmvApp.set-brush-cd! app 0.12)))
-                                    (if (= tmode 5)
-                                      (when (GeodeScene.zap-electric-ray!
-                                              (TmvApp.scene app)
-                                              (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (not lmb?))
-                                        (TmvApp.set-brush-cd! app (if lmb? 0.105 0.18)))
-                                      (if (= tmode 6)
+                                            (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) -1)
+                                      (TmvApp.set-brush-cd! app 0.12)))
+                                  (if (= tmode 5)
+                                    (when (GeodeScene.zap-electric-ray!
+                                            (TmvApp.scene app)
+                                            (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (not lmb?))
+                                      (TmvApp.set-brush-cd! app (if lmb? 0.105 0.18)))
+                                    (if (= tmode 6)
+                                      (when (and edge?
+                                                 (GeodeScene.detonate-at-ray!
+                                                   (TmvApp.scene app)
+                                                   (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (tmv-brush-rad) (not lmb?)))
+                                        (TmvApp.set-brush-cd! app 0.16))
+                                      (if (= tmode 8)
                                         (when (and edge?
-                                                   (GeodeScene.detonate-at-ray!
+                                                   (GeodeScene.rig-joint-ray!
                                                      (TmvApp.scene app)
-                                                     (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (tmv-brush-rad) (not lmb?)))
-                                          (TmvApp.set-brush-cd! app 0.16))
-                                        (if (= tmode 8)
-                                          (when (and edge?
-                                                     (GeodeScene.rig-joint-ray!
-                                                       (TmvApp.scene app)
-                                                       (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (not lmb?)))
-                                            (TmvApp.set-brush-cd! app 0.08))
-                                          (when (and (= tmode 9) edge?)
+                                                     (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app) (not lmb?)))
+                                          (TmvApp.set-brush-cd! app 0.08))
+                                        (if (= tmode 9)
+                                          (when edge?
                                             (if lmb?
                                               (when (GeodeScene.stamp-blueprint-at-ray!
                                                       (TmvApp.scene app)
@@ -918,10 +1022,16 @@
                                               (when (GeodeScene.capture-blueprint-at-ray!
                                                       (TmvApp.scene app)
                                                       (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app))
-                                                (TmvApp.set-brush-cd! app 0.12))))))))))))))))
+                                                (TmvApp.set-brush-cd! app 0.12))))
+                                          (when (= tmode 11)
+                                            (when (GeodeScene.carve-telescoping-ray!
+                                                    (TmvApp.scene app)
+                                                    (TmvApp.cam-pos app) &rdir (TmvApp.cam-scale app)
+                                                    lmb? (tmv-stamp-mat) (tmv-brush-rad))
+                                              (TmvApp.set-brush-cd! app (if lmb? 0.065 0.13))))))))))))))))
 
                   ;; 5. Sync Dirty `BLAS` / `RingPool` / `HashDag64`, Dispatch `@workgroup_size(4,4,4)` Active-Brick Compute, & Render!
-                  (let [nlbm0 (GeodeScene.total-active-lbm-bricks (TmvApp.scene app))]
+                  (let [nlbm0 (GeodeScene.total-active-fine-bricks (TmvApp.scene app))]
                     (do
                       (sync-scene-to-gpu! app)
                       (let [sc       (TmvApp.scene app)
@@ -982,12 +1092,12 @@
                             @(Vector3.x (TmvApp.cam-up app)) @(Vector3.y (TmvApp.cam-up app)) @(Vector3.z (TmvApp.cam-up app))
                             0.577350269 asp @(TmvApp.sim-time app)
                             cone-t n-dag nbnc nfrc nfld nlbm
-                            log10-s 1.0 (if @(TmvApp.shard-locked app) 1 0)
+                            log10-s 1.0 (GeodeScene.nav-lock-hud-code (TmvApp.nav app))
                             ema (String.cstr &s-txt)
                             (Array.length &vis-p)
                             (RingPool.live-count (GeodeScene.ring-pool sc))
                             @(GeodeScene.folded-total sc)
-                            @(Vector3.x &amb-g) @(Vector3.y &amb-g) @(Vector3.z &amb-g)))))))))))))))
+                            @(Vector3.x &amb-g) @(Vector3.y &amb-g) @(Vector3.z &amb-g)))))))))))))))))))
 
 (defn main []
   (let [ctx (tmv-create-context)]
@@ -1020,7 +1130,8 @@
                                     (InfiniteScale.from-meters 1.0)
                                     (Vector3.init 0.0 0.0 1.0)
                                     (Vector3.init 0.0 1.0 0.0)
-                                    false
+                                    (TmvNavState.default)
+                                    false false
                                     [] [] []
                                     (MlasTree.new)
                                     (MlasTree.new)

@@ -1,0 +1,906 @@
+;; =============================================================================
+;; tmblas_voxels / src/pde_vof.carp
+;; Declarative `carp-pde` Free-Surface VOF (`TmvVofLiquidPde` / `PdeVofGrid`) &
+;; Sparse 8-Channel Multiphase Co-Moving Fluid Parcel Solver (`TmvParcelPde` /
+;; `PdeParcelGrid`: Water + Magma + Steam + Basalt Quench Crust + 19-Pt Acoustics
+;; + Droplet Pinch-Off + Two-Parcel Coalescence + `f16x2` GPU Z-Slab Packing)!
+;;
+;; Compiles simultaneously to `-O3` C99 (`TmvParcelPde.step-cpu!`) and
+;; Dawn/Tint-strict `@workgroup_size(4, 4, 4)` WebGPU (`TmvParcelPde.wgsl`).
+;; =============================================================================
+
+(load-once "pde_solid.carp")
+(relative-include "tmv_pde_vof.h")
+
+(use Double)
+(use Vector3)
+
+;; -----------------------------------------------------------------------------
+;; 1. Single-Phase Sharp `div-vof` + Multigrid Chorin + Zero-Copy ALE (`PdeVofGrid`)
+;; -----------------------------------------------------------------------------
+
+(defpde TmvVofLiquidPde
+  [:channels   [alpha vx vy vz p divscratch]
+   :params     [c-sharp nu gx gy gz]
+   :integrator :rk2]
+  (dt! alpha (neg (div-vof vx vy vz alpha c-sharp)))
+  (dt! vx    (+ (* nu (laplacian vx)) (* gx alpha)))
+  (dt! vy    (+ (* nu (laplacian vy)) (* gy alpha)))
+  (dt! vz    (+ (* nu (laplacian vz)) (* gz alpha)))
+  (clamp-range! alpha 0.0 1.0))
+
+(defpipeline TmvVofLiquidPipe
+  [:channels [alpha vx vy vz p divscratch]
+   :solver   TmvVofLiquidPde]
+  (step-pde! 1)
+  (project-incompressible-mg! vx vy vz p divscratch 2 3)
+  (recenter-ale! alpha 1))
+
+(deftype PdeVofGrid [
+  vgrid   PdeGrid
+  c-sharp Double
+  nu      Double
+])
+
+(defmodule PdeVofGrid
+  (defn new [dim cell-h c-sharp nu]
+    (let [dm  (Int.clamp 16 64 dim)
+          cap (if (<= dm 32) 512 2048)
+          vg  (PdeGrid.new 6 dm cap (max 0.0001 cell-h) 2 0.0004 0.00008)]
+      (PdeVofGrid.init vg (max 0.0 c-sharp) (max 0.0 nu))))
+
+  (defn total-volume [vf]
+    (let [vg (PdeVofGrid.vgrid vf)
+          h  @(PdeGrid.cell-h vg)]
+      (* (PdeGrid.sum-channel vg 0) (* h (* h h)))))
+
+  (defn center-of-mass [vf]
+    (PdeGrid.center-of-mass (PdeVofGrid.vgrid vf) 0))
+
+  (defn max-divergence [vf]
+    (PdeGrid.max-divergence (PdeVofGrid.vgrid vf) 1 2 3))
+
+  (defn origin [vf]
+    @(PdeGrid.origin (PdeVofGrid.vgrid vf)))
+
+  (defn stamp-droplet! [vf cx cy cz rad-vox vel]
+    (let [vg  (PdeVofGrid.vgrid vf)
+          dm  (PdeGrid.dim vg)
+          ext (+ (max 1.0 rad-vox) 3.0)
+          x0  (Int.clamp 1 (- dm 2) (Double.to-int (Double.floor (- cx ext))))
+          x1  (Int.clamp 1 (- dm 2) (Double.to-int (Double.ceil  (+ cx ext))))
+          y0  (Int.clamp 1 (- dm 2) (Double.to-int (Double.floor (- cy ext))))
+          y1  (Int.clamp 1 (- dm 2) (Double.to-int (Double.ceil  (+ cy ext))))
+          z0  (Int.clamp 1 (- dm 2) (Double.to-int (Double.floor (- cz ext))))
+          z1  (Int.clamp 1 (- dm 2) (Double.to-int (Double.ceil  (+ cz ext))))
+          ux  @(Vector3.x vel)
+          uy  @(Vector3.y vel)
+          uz  @(Vector3.z vel)]
+      (do
+        (PdeGrid.wake-box! vg
+          (max 0 (- x0 4)) (min (- dm 1) (+ x1 4))
+          (max 0 (- y0 4)) (min (- dm 1) (+ y1 4))
+          (max 0 (- z0 4)) (min (- dm 1) (+ z1 4)))
+        (for [vz z0 (+ z1 1)]
+          (for [vy y0 (+ y1 1)]
+            (for [vx x0 (+ x1 1)]
+              (let [dx (- (+ (Double.from-int vx) 0.5) cx)
+                    dy (- (+ (Double.from-int vy) 0.5) cy)
+                    dz (- (+ (Double.from-int vz) 0.5) cz)
+                    r  (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz))))
+                    a0 (Double.clamp 0.0 1.0 (+ 0.5 (* 0.85 (- rad-vox r))))]
+                (when (> a0 0.0001)
+                  (let [ac (max a0 (PdeGrid.get-val vg 0 vx vy vz))]
+                    (do
+                      (PdeGrid.set-val! vg 0 vx vy vz ac)
+                      (PdeGrid.set-val! vg 1 vx vy vz ux)
+                      (PdeGrid.set-val! vg 2 vx vy vz uy)
+                      (PdeGrid.set-val! vg 3 vx vy vz uz)))))))))))
+
+  (defn sync-solid-blas-obstacles! [vf vox-blas vox-pool]
+    (PdeGrid.sync-from-voxel-blas! (PdeVofGrid.vgrid vf) vox-blas vox-pool -1 -1 -1 true false))
+
+  (defn step-cpu! [vf grav dt]
+    (let [params [@(PdeVofGrid.c-sharp vf)
+                  @(PdeVofGrid.nu vf)
+                  @(Vector3.x grav)
+                  @(Vector3.y grav)
+                  @(Vector3.z grav)]]
+      (TmvVofLiquidPipe.step-cpu! (PdeVofGrid.vgrid vf) &params dt)))
+)
+
+;; -----------------------------------------------------------------------------
+;; 2. Declarative 8-Channel Multiphase + 19-Pt Acoustic Parcel PDE (`TmvParcelPde`)
+;;    Channels (`0.0f` in unallocated `dir[bi] == 0` void bricks == calm `295 K`!):
+;;      `water`, `magma`, `steam`, `dtemp` (`T - 295`), `vx`, `vy`, `vz`, `ac` (`rho_ac - 1`)
+;; -----------------------------------------------------------------------------
+
+(defpde TmvParcelPde
+  [:channels   [water magma steam dtemp vx vy vz ac]
+   :params     [gx gy gz c-ac nu-liq]
+   :integrator :euler]
+  (let [tot    (+ water (+ magma steam))
+        occ    (if (> tot 0.0001) 1.0 0.0)
+        w-xm   (nbr water -1 0 0)  w-xp  (nbr water 1 0 0)
+        w-ym   (nbr water 0 -1 0)  w-yp  (nbr water 0 1 0)
+        w-zm   (nbr water 0 0 -1)  w-zp  (nbr water 0 0 1)
+        m-xm   (nbr magma -1 0 0)  m-xp  (nbr magma 1 0 0)
+        m-ym   (nbr magma 0 -1 0)  m-yp  (nbr magma 0 1 0)
+        m-zm   (nbr magma 0 0 -1)  m-zp  (nbr magma 0 0 1)
+        s-xm   (nbr steam -1 0 0)  s-xp  (nbr steam 1 0 0)
+        s-ym   (nbr steam 0 -1 0)  s-yp  (nbr steam 0 1 0)
+        s-zm   (nbr steam 0 0 -1)  s-zp  (nbr steam 0 0 1)
+        t-xm   (+ w-xm (+ m-xm s-xm))
+        t-xp   (+ w-xp (+ m-xp s-xp))
+        t-ym   (+ w-ym (+ m-ym s-ym))
+        t-yp   (+ w-yp (+ m-yp s-yp))
+        t-zm   (+ w-zm (+ m-zm s-zm))
+        t-zp   (+ w-zp (+ m-zp s-zp))
+        g-xm   (if (> t-xm 0.02) (* 0.45 t-xm) 0.0)
+        g-xp   (if (> t-xp 0.02) (* 0.45 t-xp) 0.0)
+        g-ym   (if (> t-ym 0.02) (* 0.45 t-ym) 0.0)
+        g-yp   (if (> t-yp 0.02) (* 0.45 t-yp) 0.0)
+        g-zm   (if (> t-zm 0.02) (* 0.45 t-zm) 0.0)
+        g-zp   (if (> t-zp 0.02) (* 0.45 t-zp) 0.0)
+        dt-num (+ (* (* 2.0 tot) dtemp)
+                  (+ (* g-xm (nbr dtemp -1 0 0))
+                  (+ (* g-xp (nbr dtemp 1 0 0))
+                  (+ (* g-ym (nbr dtemp 0 -1 0))
+                  (+ (* g-yp (nbr dtemp 0 1 0))
+                  (+ (* g-zm (nbr dtemp 0 0 -1))
+                     (* g-zp (nbr dtemp 0 0 1))))))))
+        dt-den (max 0.0001 (+ (* 2.0 tot) (+ g-xm (+ g-xp (+ g-ym (+ g-yp (+ g-zm g-zp)))))))
+        tk0    (+ 295.0 (* occ (/ dt-num dt-den)))
+        w-nb   (max (if (> t-xm 0.02) w-xm 0.0)
+               (max (if (> t-xp 0.02) w-xp 0.0)
+               (max (if (> t-ym 0.02) w-ym 0.0)
+               (max (if (> t-yp 0.02) w-yp 0.0)
+               (max (if (> t-zm 0.02) w-zm 0.0)
+                    (if (> t-zp 0.02) w-zp 0.0))))))
+        m-nb   (max (if (> t-xm 0.02) m-xm 0.0)
+               (max (if (> t-xp 0.02) m-xp 0.0)
+               (max (if (> t-ym 0.02) m-ym 0.0)
+               (max (if (> t-yp 0.02) m-yp 0.0)
+               (max (if (> t-zm 0.02) m-zm 0.0)
+                    (if (> t-zp 0.02) m-zp 0.0))))))
+        hit-w  (if (or (> water 0.04) (> w-nb 0.05)) 1.0 0.0)
+        hit-m  (if (or (> magma 0.04) (> m-nb 0.05)) 1.0 0.0)
+        ;; Radiative cooling: dry Magma stays molten >= 1240 K in vacuum (zero rock-spam!)
+        tk1    (if (and (> magma water) (< hit-w 0.5))
+                 (if (> tk0 1240.0) (- tk0 (* (* (- tk0 1240.0) 0.10) dt)) tk0)
+                 (if (> tk0 310.0)  (- tk0 (* (* (- tk0 295.0)  0.22) dt)) tk0))
+        ;; Water flash-boiling (`1x Water -> 4.5x volumetric Steam`)
+        can-b  (if (and (> water 0.01) (or (> tk1 385.0) (> hit-m 0.5))) 1.0 0.0)
+        b-rate (if (> hit-m 0.5) 0.46 (clamp (* (- tk1 373.0) 0.0035) 0.03 0.42))
+        dm-b   (if (> can-b 0.5) (min water b-rate) 0.0)
+        w1     (- water dm-b)
+        s1     (+ steam (* dm-b 4.5))
+        tk2    (if (> can-b 0.5)
+                 (if (> hit-m 0.5) (max 460.0 tk1) (max 375.0 (- tk1 (* dm-b 140.0))))
+                 tk1)
+        ;; Steam gentle condensation below 345 K away from Magma (`4.5 * 0.22 = 0.99` mass-conserving!)
+        can-c  (if (and (> s1 0.01) (and (< tk2 345.0) (< hit-m 0.5))) 1.0 0.0)
+        dm-c   (if (> can-c 0.5) (min s1 (* (* s1 0.35) dt)) 0.0)
+        w2     (+ w1 (* dm-c 0.22))
+        s2     (- s1 dm-c)
+        ;; Buoyant gravity (`+1.0x` on liquids, `-0.55x` upward rise on Steam)
+        buoy   (if (> s2 (+ w2 magma)) -0.55 1.0)
+        ;; Free-surface + cut-cell zero-drag internal shear viscosity (zero vacuum drag, zero wall Velcro!)
+        nu-eff (if (> magma w2) (* 3.5 nu-liq) nu-liq)
+        vis-x  (* nu-eff (+ (if (> t-xm 0.02) (- (nbr vx -1 0 0) vx) 0.0)
+                         (+ (if (> t-xp 0.02) (- (nbr vx  1 0 0) vx) 0.0)
+                         (+ (if (> t-ym 0.02) (- (nbr vx 0 -1 0) vx) 0.0)
+                         (+ (if (> t-yp 0.02) (- (nbr vx 0  1 0) vx) 0.0)
+                         (+ (if (> t-zm 0.02) (- (nbr vx 0 0 -1) vx) 0.0)
+                            (if (> t-zp 0.02) (- (nbr vx 0 0  1) vx) 0.0)))))))
+        vis-y  (* nu-eff (+ (if (> t-xm 0.02) (- (nbr vy -1 0 0) vy) 0.0)
+                         (+ (if (> t-xp 0.02) (- (nbr vy  1 0 0) vy) 0.0)
+                         (+ (if (> t-ym 0.02) (- (nbr vy 0 -1 0) vy) 0.0)
+                         (+ (if (> t-yp 0.02) (- (nbr vy 0  1 0) vy) 0.0)
+                         (+ (if (> t-zm 0.02) (- (nbr vy 0 0 -1) vy) 0.0)
+                            (if (> t-zp 0.02) (- (nbr vy 0 0  1) vy) 0.0)))))))
+        vis-z  (* nu-eff (+ (if (> t-xm 0.02) (- (nbr vz -1 0 0) vz) 0.0)
+                         (+ (if (> t-xp 0.02) (- (nbr vz  1 0 0) vz) 0.0)
+                         (+ (if (> t-ym 0.02) (- (nbr vz 0 -1 0) vz) 0.0)
+                         (+ (if (> t-yp 0.02) (- (nbr vz 0  1 0) vz) 0.0)
+                         (+ (if (> t-zm 0.02) (- (nbr vz 0 0 -1) vz) 0.0)
+                            (if (> t-zp 0.02) (- (nbr vz 0 0  1) vz) 0.0)))))))
+        ;; 19-point O(k^4)-isotropic cut-cell acoustic wave (`0.000` conjured fluid mass, clean puddle-sleep decay!)
+        lap-ac (laplacian19 ac)
+        ac1    (if (> tot 0.018)
+                 (clamp (* (+ ac (* dt (* 6.0 lap-ac))) 0.92) -0.35 0.55)
+                 0.0)
+        ac-on  (if (> (abs ac) 0.015) (neg c-ac) 0.0)
+        ax-ac  (* ac-on (grad-x ac))
+        ay-ac  (* ac-on (grad-y ac))
+        az-ac  (* ac-on (grad-z ac))]
+    (next! water (* occ w2))
+    (next! magma (* occ magma))
+    (next! steam (* occ s2))
+    (next! dtemp (* occ (- tk2 295.0)))
+    (next! vx    (if (> tot 0.0001) (* (+ vx (* dt (+ (* gx buoy) (+ ax-ac vis-x)))) 0.995) (* 0.5 vx)))
+    (next! vy    (if (> tot 0.0001) (* (+ vy (* dt (+ (* gy buoy) (+ ay-ac vis-y)))) 0.995) (* 0.5 vy)))
+    (next! vz    (if (> tot 0.0001) (* (+ vz (* dt (+ (* gz buoy) (+ az-ac vis-z)))) 0.995) (* 0.5 vz)))
+    (next! ac    ac1)
+    (clamp-range! vx -42.0 42.0)
+    (clamp-range! vy -42.0 42.0)
+    (clamp-range! vz -42.0 42.0)))
+
+;; -----------------------------------------------------------------------------
+;; 3. `PdeParcelGrid`: Sparse `PdeGrid`-Backed Multiphase Fluid Parcel API
+;; -----------------------------------------------------------------------------
+
+(def PDE_PARCEL_WATER 0)
+(def PDE_PARCEL_MAGMA 1)
+(def PDE_PARCEL_STEAM 2)
+
+(deftemplate tmv-parcel-meta-sizeof (Fn [] Int)
+  "int $NAME(void)"
+  "$DECL { return (int)sizeof(TmvParcelMeta); }")
+
+(deftemplate tmv-parcel-byte-ptr (Fn [(Ref (Array Byte))] (Ptr Byte))
+  "uint8_t* $NAME(Array* a)"
+  "$DECL { return (uint8_t*)a->data; }")
+
+(deftemplate tmv-parcel-meta-reset-c (Fn [(Ptr Byte)] ())
+  "void $NAME(uint8_t* m)"
+  "$DECL { tmv_parcel_meta_reset((TmvParcelMeta*)m); }")
+
+(deftemplate tmv-parcel-clear-solids-c (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32)] ())
+  "void $NAME(uint8_t* m, uint32_t* dir, uint32_t* hdr)"
+  "$DECL { tmv_parcel_clear_solids((TmvParcelMeta*)m, dir, hdr); }")
+
+(deftemplate tmv-parcel-mark-solid-c (Fn [(Ptr Byte) Int Int Int Int Int Int] ())
+  "void $NAME(uint8_t* m, int x0, int y0, int z0, int x1, int y1, int z1)"
+  "$DECL { tmv_parcel_mark_solid_box((TmvParcelMeta*)m, x0, y0, z0, x1, y1, z1); }")
+
+(deftemplate tmv-parcel-stamp-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+       Double Double Double Double Int Double Double Double Double] ())
+  "void $NAME(uint8_t* m, uint32_t* dir, uint32_t* hdr, float* sb, float* db,
+              double cx, double cy, double cz, double r, int mk, double tk, double ux, double uy, double uz)"
+  "$DECL { tmv_parcel_stamp_sphere((TmvParcelMeta*)m, dir, hdr, sb, db, (float)cx, (float)cy, (float)cz, (float)r, mk, (float)tk, (float)ux, (float)uy, (float)uz); }")
+
+(deftemplate tmv-parcel-heat-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+       Double Double Double Double Double] ())
+  "void $NAME(uint8_t* m, uint32_t* dir, uint32_t* hdr, float* sb, float* db,
+              double cx, double cy, double cz, double r, double dtk)"
+  "$DECL { tmv_parcel_heat_sphere((TmvParcelMeta*)m, dir, hdr, sb, db, (float)cx, (float)cy, (float)cz, (float)r, (float)dtk); }")
+
+(deftemplate tmv-parcel-shockwave-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+       Double Double Double Double Double Double] Int)
+  "int $NAME(uint8_t* m, uint32_t* dir, uint32_t* hdr, float* sb, float* db,
+             double cx, double cy, double cz, double r, double drho, double rvel)"
+  "$DECL { return tmv_parcel_shockwave_pulse((TmvParcelMeta*)m, dir, hdr, sb, db, (float)cx, (float)cy, (float)cz, (float)r, (float)drho, (float)rvel); }")
+
+(deftemplate tmv-parcel-max-ac-dev-c (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float)] Double)
+  "double $NAME(uint8_t* m, uint32_t* dir, float* sb)"
+  "$DECL { return (double)tmv_parcel_max_acoustic_dev((const TmvParcelMeta*)m, dir, sb); }")
+
+(deftemplate tmv-parcel-fine-bricks-c (Fn [(Ptr Byte)] Int)
+  "int $NAME(uint8_t* m)"
+  "$DECL { return ((const TmvParcelMeta*)m)->active_fine_bricks; }")
+
+(deftemplate tmv-parcel-coarse-bricks-c (Fn [(Ptr Byte)] Int)
+  "int $NAME(uint8_t* m)"
+  "$DECL { return ((const TmvParcelMeta*)m)->active_coarse_bricks; }")
+
+(deftemplate tmv-parcel-add-vel-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) Double Double Double] ())
+  "void $NAME(uint8_t* m, uint32_t* dir, uint32_t* hdr, float* sb, float* db, double dux, double duy, double duz)"
+  "$DECL { tmv_parcel_add_velocity((const TmvParcelMeta*)m, dir, hdr, sb, db, (float)dux, (float)duy, (float)duz); }")
+
+(deftemplate tmv-parcel-extract-mean-vel-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Double)] ())
+  "void $NAME(uint8_t* m, uint32_t* dir, uint32_t* hdr, float* sb, float* db, double* out_u)"
+  "$DECL {
+      float u3[3] = {0.0f, 0.0f, 0.0f};
+      tmv_parcel_extract_mean_velocity((const TmvParcelMeta*)m, dir, hdr, sb, db, u3);
+      out_u[0] = (double)u3[0];
+      out_u[1] = (double)u3[1];
+      out_u[2] = (double)u3[2];
+  }")
+
+(deftemplate tmv-parcel-stage-pre-c (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float) (Ptr Int)] Int)
+  "int $NAME(uint8_t* m, uint32_t* dir, float* sb, int* out_w6)"
+  "$DECL { return tmv_parcel_stage_pre_pde((TmvParcelMeta*)m, dir, sb, out_w6); }")
+
+(deftemplate tmv-parcel-commit-pad-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) Int Int Int Int Int Int] ())
+  "void $NAME(uint8_t* m, uint32_t* dir, uint32_t* hdr, float* sb, float* db,
+              int wx0, int wx1, int wy0, int wy1, int wz0, int wz1)"
+  "$DECL { tmv_parcel_commit_pad_to_vgrid((const TmvParcelMeta*)m, dir, hdr, sb, db, wx0, wx1, wy0, wy1, wz0, wz1); }")
+
+(deftemplate tmv-parcel-post-solve-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float) Double Double Double Double Double (Ptr Int) (Ptr Int)] ())
+  "void $NAME(uint8_t* m, uint32_t* dir, float* sb, double dt, double gx, double gy, double gz, double st, int* out_sh, int* out_w6)"
+  "$DECL { tmv_parcel_post_pde_solve((TmvParcelMeta*)m, dir, sb, (float)dt, (float)gx, (float)gy, (float)gz, (float)st, out_sh, out_w6); }")
+
+(deftemplate tmv-parcel-stage-adapt-c (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float) Double (Ptr Int)] Double)
+  "double $NAME(uint8_t* m, uint32_t* dir, float* sb, double cur_vs, int* out_chg)"
+  "$DECL { return tmv_parcel_stage_adapt_scale((TmvParcelMeta*)m, dir, sb, cur_vs, out_chg); }")
+
+(deftemplate tmv-parcel-touch-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float) Double Double Double Double
+       (Ptr Byte) (Ptr Uint32) (Ptr Float) Double Double Double Double Double] Int)
+  "int $NAME(uint8_t* ma, uint32_t* da, float* sa, double pax, double pay, double paz, double vsa,
+             uint8_t* mb, uint32_t* db, float* sb, double pbx, double pby, double pbz, double vsb, double tc)"
+  "$DECL { return tmv_parcel_parcels_touch((const TmvParcelMeta*)ma, da, sa, pax, pay, paz, vsa,
+                                           (const TmvParcelMeta*)mb, db, sb, pbx, pby, pbz, vsb, tc); }")
+
+(deftemplate tmv-parcel-stage-coalesce-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float) (Ptr Double) (Ptr Double) Double
+       (Ptr Byte) (Ptr Uint32) (Ptr Float) (Ptr Double) (Ptr Double) Double
+       (Ptr Byte) (Ptr Double) (Ptr Double) (Ptr Double)] ())
+  "void $NAME(uint8_t* ma, uint32_t* da, float* sa, double* pa, double* va, double vsa,
+              uint8_t* mb, uint32_t* db, float* sb, double* pb, double* vb, double vsb,
+              uint8_t* mdst, double* op, double* ov, double* ovs)"
+  "$DECL { tmv_parcel_stage_coalesce((const TmvParcelMeta*)ma, da, sa, pa, va, vsa,
+                                     (const TmvParcelMeta*)mb, db, sb, pb, vb, vsb,
+                                     (TmvParcelMeta*)mdst, op, ov, ovs); }")
+
+(deftemplate tmv-parcel-stage-pinchoff-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+       (Ptr Byte) (Ptr Double) (Ptr Double)] Int)
+  "int $NAME(uint8_t* mp, uint32_t* dp, uint32_t* hp, float* sp, float* dbp,
+             uint8_t* mc, double* off_c, double* vel_c)"
+  "$DECL { return tmv_parcel_stage_pinchoff((TmvParcelMeta*)mp, dp, hp, sp, dbp, (TmvParcelMeta*)mc, off_c, vel_c); }")
+
+(deftemplate tmv-parcel-packed-vox-c (Fn [(Ptr Uint32) (Ptr Float) Int Int Int] Uint32)
+  "uint32_t $NAME(uint32_t* dir, float* sb, int x, int y, int z)"
+  "$DECL { return tmv_parcel_packed_voxel(dir, sb, x, y, z); }")
+
+(deftemplate tmv-parcel-calm-ready-c (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float)] Int)
+  "int $NAME(uint8_t* m, uint32_t* dir, float* sb)"
+  "$DECL { return tmv_parcel_calm_ready_for_sleep((const TmvParcelMeta*)m, dir, sb); }")
+
+(deftemplate tmv-parcel-freeze-sleep-c (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)] ())
+  "void $NAME(uint8_t* m, uint32_t* dir, uint32_t* hdr, float* sb, float* db)"
+  "$DECL { tmv_parcel_freeze_for_sleep((TmvParcelMeta*)m, dir, hdr, sb, db); }")
+
+(deftemplate tmv-parcel-pack-zslab-c (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float) (Ptr Int) (Ptr Uint32)] Int)
+  "int $NAME(uint8_t* m, uint32_t* dir, float* sb, int* out_z2, uint32_t* dst)"
+  "$DECL { return tmv_parcel_pack_gpu_zslab((const TmvParcelMeta*)m, dir, sb, &out_z2[0], &out_z2[1], dst); }")
+
+(deftemplate tmv-parcel-brick-summary-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float) Int Int Int (Ptr Uint32) (Ptr Uint32)] Int)
+  "int $NAME(uint8_t* m, uint32_t* dir, float* sb, int bx, int by, int bz, uint32_t* out5, uint32_t* proxy64)"
+  "$DECL { return tmv_parcel_brick_halo_summary((const TmvParcelMeta*)m, dir, sb, bx, by, bz, out5, proxy64); }")
+
+(deftemplate tmv-parcel-stats-c (Fn [(Ptr Byte) (Ptr Double) (Ptr Int)] ())
+  "void $NAME(uint8_t* m, double* out_f, int* out_b)"
+  "$DECL {
+      const TmvParcelMeta* s = (const TmvParcelMeta*)m;
+      out_f[0] = (double)s->total_water;
+      out_f[1] = (double)s->total_magma;
+      out_f[2] = (double)s->total_steam;
+      out_f[3] = (double)s->frozen_crust_mass;
+      out_f[4] = (double)s->frozen_crust_cell[0];
+      out_f[5] = (double)s->frozen_crust_cell[1];
+      out_f[6] = (double)s->frozen_crust_cell[2];
+      out_f[7] = (double)s->wall_imp[0];
+      out_f[8] = (double)s->wall_imp[1];
+      out_f[9] = (double)s->wall_imp[2];
+      for (int k = 0; k < 3; k++) {
+          out_b[k]     = s->occ_min[k];
+          out_b[k + 3] = s->occ_max[k];
+      }
+  }")
+
+(deftype PdeParcelGrid [
+  vgrid PdeGrid
+  meta  (Array Byte)
+])
+
+(defmodule PdeParcelGrid
+  (defn- gc-empty-bricks! [vg]
+    (let [blas (PdeGrid.blas vg)
+          dir  (PyramidBlas64.dir blas)
+          hdr  (PyramidBlas64.headers blas)
+          z    (Uint32.from-long 0l)]
+      (for [bi 0 512]
+        (let [sl @(Array.unsafe-nth dir bi)]
+          (when (and (not (Uint32.= sl z)) (not (cblas-fold? sl)))
+            (let [pid (cblas-payload-int sl)
+                  hb  (* pid 8)
+                  olo @(Array.unsafe-nth hdr (+ hb 0))
+                  ohi @(Array.unsafe-nth hdr (+ hb 1))]
+              (when (and (Uint32.= olo z) (Uint32.= ohi z))
+                (PdeGrid.sleep-or-free-brick! vg bi))))))))
+
+  (defn- flush-pad-box! [g wx0 wx1 wy0 wy1 wz0 wz1]
+    (let [vg   (PdeParcelGrid.vgrid g)
+          mptr (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))]
+      (do
+        (PdeGrid.wake-box! vg wx0 wx1 wy0 wy1 wz0 wz1)
+        (tmv-parcel-commit-pad-c
+          mptr
+          (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+          (cslab-arr-ptr (PyramidBlas64.headers (PdeGrid.blas vg)))
+          (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+          (cpde-flt-arr-ptr (PdeGrid.dst-buf vg))
+          wx0 wx1 wy0 wy1 wz0 wz1)
+        (gc-empty-bricks! vg))))
+
+  (defn new []
+    (let [vg   (PdeGrid.new 8 32 512 1.0 1 0.008 0.000001)
+          zb   (Byte.from-int 0)
+          mbuf (Array.replicate (tmv-parcel-meta-sizeof) &zb)]
+      (do
+        (tmv-parcel-meta-reset-c (tmv-parcel-byte-ptr &mbuf))
+        (PdeParcelGrid.init vg mbuf))))
+
+  (defn clear! [g]
+    (do
+      (PdeGrid.clear! (PdeParcelGrid.vgrid g))
+      (tmv-parcel-meta-reset-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g)))))
+
+  (defn clear-solids! [g]
+    (let [vg   (PdeParcelGrid.vgrid g)
+          blas (PdeGrid.blas vg)]
+      (do
+        (tmv-parcel-clear-solids-c
+          (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+          (cslab-arr-ptr (PyramidBlas64.dir blas))
+          (cslab-arr-ptr (PyramidBlas64.headers blas)))
+        (gc-empty-bricks! vg))))
+
+  (defn mark-solid-box! [g x0 y0 z0 x1 y1 z1]
+    (tmv-parcel-mark-solid-c
+      (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+      x0 y0 z0 x1 y1 z1))
+
+  (defn stamp-sphere! [g cx cy cz rad-cells mat-kind temp-k vel-cells]
+    (let [vg  (PdeParcelGrid.vgrid g)
+          ext (+ (max 0.5 rad-cells) 2.0)
+          wx0 (Int.clamp 0 31 (Double.to-int (Double.floor (- cx ext))))
+          wx1 (Int.clamp 0 31 (Double.to-int (Double.ceil  (+ cx ext))))
+          wy0 (Int.clamp 0 31 (Double.to-int (Double.floor (- cy ext))))
+          wy1 (Int.clamp 0 31 (Double.to-int (Double.ceil  (+ cy ext))))
+          wz0 (Int.clamp 0 31 (Double.to-int (Double.floor (- cz ext))))
+          wz1 (Int.clamp 0 31 (Double.to-int (Double.ceil  (+ cz ext))))]
+      (do
+        (PdeGrid.wake-box! vg wx0 wx1 wy0 wy1 wz0 wz1)
+        (tmv-parcel-stamp-c
+          (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+          (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+          (cslab-arr-ptr (PyramidBlas64.headers (PdeGrid.blas vg)))
+          (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+          (cpde-flt-arr-ptr (PdeGrid.dst-buf vg))
+          cx cy cz rad-cells mat-kind temp-k
+          @(Vector3.x vel-cells) @(Vector3.y vel-cells) @(Vector3.z vel-cells)))))
+
+  (defn heat-sphere! [g cx cy cz rad-cells delta-temp-k]
+    (let [vg   (PdeParcelGrid.vgrid g)
+          blas (PdeGrid.blas vg)]
+      (tmv-parcel-heat-c
+        (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+        (cslab-arr-ptr (PyramidBlas64.dir blas))
+        (cslab-arr-ptr (PyramidBlas64.headers blas))
+        (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+        (cpde-flt-arr-ptr (PdeGrid.dst-buf vg))
+        cx cy cz rad-cells delta-temp-k)))
+
+  (defn shockwave-pulse! [g cx cy cz rad-cells drho radial-vel]
+    (let [vg   (PdeParcelGrid.vgrid g)
+          blas (PdeGrid.blas vg)]
+      (tmv-parcel-shockwave-c
+        (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+        (cslab-arr-ptr (PyramidBlas64.dir blas))
+        (cslab-arr-ptr (PyramidBlas64.headers blas))
+        (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+        (cpde-flt-arr-ptr (PdeGrid.dst-buf vg))
+        cx cy cz rad-cells drho radial-vel)))
+
+  (defn max-acoustic-deviation [g]
+    (let [vg (PdeParcelGrid.vgrid g)]
+      (tmv-parcel-max-ac-dev-c
+        (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+        (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+        (cpde-flt-arr-ptr (PdeGrid.src-buf vg)))))
+
+  (defn active-fine-bricks [g]
+    (tmv-parcel-fine-bricks-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))))
+
+  (defn active-coarse-bricks [g]
+    (tmv-parcel-coarse-bricks-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))))
+
+  (defn add-velocity! [g dv-cells]
+    (let [vg   (PdeParcelGrid.vgrid g)
+          blas (PdeGrid.blas vg)]
+      (tmv-parcel-add-vel-c
+        (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+        (cslab-arr-ptr (PyramidBlas64.dir blas))
+        (cslab-arr-ptr (PyramidBlas64.headers blas))
+        (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+        (cpde-flt-arr-ptr (PdeGrid.dst-buf vg))
+        @(Vector3.x dv-cells) @(Vector3.y dv-cells) @(Vector3.z dv-cells))))
+
+  (defn extract-mean-velocity! [g]
+    (let [vg   (PdeParcelGrid.vgrid g)
+          blas (PdeGrid.blas vg)
+          u3   [0.0 0.0 0.0]]
+      (do
+        (tmv-parcel-extract-mean-vel-c
+          (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+          (cslab-arr-ptr (PyramidBlas64.dir blas))
+          (cslab-arr-ptr (PyramidBlas64.headers blas))
+          (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+          (cpde-flt-arr-ptr (PdeGrid.dst-buf vg))
+          (cblas-dbl-arr-ptr &u3))
+        (Vector3.init @(Array.unsafe-nth &u3 0)
+                      @(Array.unsafe-nth &u3 1)
+                      @(Array.unsafe-nth &u3 2)))))
+
+  (defn occupied-bounds [g]
+    (let [st (Array.replicate 10 &0.0)
+          bd (Array.replicate 6 &0)]
+      (do
+        (tmv-parcel-stats-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+                            (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        bd)))
+
+  (defn step! [g dt-raw grav-cells surface-tension]
+    (if (<= dt-raw 0.00001)
+      (Vector3.init 0.0 0.0 0.0)
+      (let [dt    (Double.clamp 0.00002 0.035 dt-raw)
+            vg    (PdeParcelGrid.vgrid g)
+            mptr  (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+            wake6 [0 0 0 0 0 0]
+            sh3   [0 0 0]
+            ok    (tmv-parcel-stage-pre-c
+                    mptr
+                    (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+                    (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+                    (cblas-int-arr-ptr &wake6))]
+        (if (= ok 0)
+          (Vector3.init 0.0 0.0 0.0)
+          (do
+            (flush-pad-box! g
+              @(Array.unsafe-nth &wake6 0) @(Array.unsafe-nth &wake6 1)
+              @(Array.unsafe-nth &wake6 2) @(Array.unsafe-nth &wake6 3)
+              @(Array.unsafe-nth &wake6 4) @(Array.unsafe-nth &wake6 5))
+            ;; Step declarative `carp-pde` 8-channel multiphase + 19-pt acoustic PDE!
+            (let [params [@(Vector3.x grav-cells)
+                          @(Vector3.y grav-cells)
+                          @(Vector3.z grav-cells)
+                          18.0
+                          0.04]]
+              (TmvParcelPde.step-cpu! (PdeParcelGrid.vgrid g) &params dt 1))
+            (tmv-parcel-post-solve-c
+              (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+              (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas (PdeParcelGrid.vgrid g))))
+              (cpde-flt-arr-ptr (PdeGrid.src-buf (PdeParcelGrid.vgrid g)))
+              dt
+              @(Vector3.x grav-cells) @(Vector3.y grav-cells) @(Vector3.z grav-cells)
+              surface-tension
+              (cblas-int-arr-ptr &sh3)
+              (cblas-int-arr-ptr &wake6))
+            (flush-pad-box! g
+              @(Array.unsafe-nth &wake6 0) @(Array.unsafe-nth &wake6 1)
+              @(Array.unsafe-nth &wake6 2) @(Array.unsafe-nth &wake6 3)
+              @(Array.unsafe-nth &wake6 4) @(Array.unsafe-nth &wake6 5))
+            (Vector3.init (Double.from-int @(Array.unsafe-nth &sh3 0))
+                          (Double.from-int @(Array.unsafe-nth &sh3 1))
+                          (Double.from-int @(Array.unsafe-nth &sh3 2))))))))
+
+  (defn adapt-scale! [g cur-vs]
+    (let [vg      (PdeParcelGrid.vgrid g)
+          chg     [0]
+          new-vs  (tmv-parcel-stage-adapt-c
+                    (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+                    (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+                    (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+                    cur-vs
+                    (cblas-int-arr-ptr &chg))]
+      (do
+        (when (/= @(Array.unsafe-nth &chg 0) 0)
+          (let [bds (occupied-bounds g)
+                wx0 (max 0 (- @(Array.unsafe-nth &bds 0) 1))
+                wx1 (min 31 (+ @(Array.unsafe-nth &bds 3) 1))
+                wy0 (max 0 (- @(Array.unsafe-nth &bds 1) 1))
+                wy1 (min 31 (+ @(Array.unsafe-nth &bds 4) 1))
+                wz0 (max 0 (- @(Array.unsafe-nth &bds 2) 1))
+                wz1 (min 31 (+ @(Array.unsafe-nth &bds 5) 1))]
+            (flush-pad-box! g wx0 wx1 wy0 wy1 wz0 wz1)))
+        new-vs)))
+
+  (defn total-mass [g]
+    (let [st (Array.replicate 10 &0.0)
+          bd (Array.replicate 6 &0)]
+      (do
+        (tmv-parcel-stats-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+                            (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (+ @(Array.unsafe-nth &st 0) (+ @(Array.unsafe-nth &st 1) @(Array.unsafe-nth &st 2))))))
+
+  (defn channel-masses [g]
+    (let [st (Array.replicate 10 &0.0)
+          bd (Array.replicate 6 &0)]
+      (do
+        (tmv-parcel-stats-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+                            (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (Vector3.init @(Array.unsafe-nth &st 0)
+                      @(Array.unsafe-nth &st 1)
+                      @(Array.unsafe-nth &st 2)))))
+
+  (defn step-feedback [g]
+    (let [st (Array.replicate 10 &0.0)
+          bd (Array.replicate 6 &0)]
+      (do
+        (tmv-parcel-stats-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+                            (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        [@(Array.unsafe-nth &st 3)
+         @(Array.unsafe-nth &st 4) @(Array.unsafe-nth &st 5) @(Array.unsafe-nth &st 6)
+         @(Array.unsafe-nth &st 7) @(Array.unsafe-nth &st 8) @(Array.unsafe-nth &st 9)])))
+
+  (defn occupied-half-diag [g vs]
+    (let [st (Array.replicate 10 &0.0)
+          bd (Array.replicate 6 &0)]
+      (do
+        (tmv-parcel-stats-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+                            (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (let [dx (Double.from-int (max 2 (+ (- @(Array.unsafe-nth &bd 3) @(Array.unsafe-nth &bd 0)) 2)))
+              dy (Double.from-int (max 2 (+ (- @(Array.unsafe-nth &bd 4) @(Array.unsafe-nth &bd 1)) 2)))
+              dz (Double.from-int (max 2 (+ (- @(Array.unsafe-nth &bd 5) @(Array.unsafe-nth &bd 2)) 2)))]
+          (* (* 0.55 vs) (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz)))))))))
+
+  (defn parcels-touch? [ga pos-a vs-a gb pos-b vs-b touch-cells]
+    (let [vga (PdeParcelGrid.vgrid ga)
+          vgb (PdeParcelGrid.vgrid gb)]
+      (/= (tmv-parcel-touch-c
+            (tmv-parcel-byte-ptr (PdeParcelGrid.meta ga))
+            (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vga)))
+            (cpde-flt-arr-ptr (PdeGrid.src-buf vga))
+            @(Vector3.x pos-a) @(Vector3.y pos-a) @(Vector3.z pos-a) vs-a
+            (tmv-parcel-byte-ptr (PdeParcelGrid.meta gb))
+            (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vgb)))
+            (cpde-flt-arr-ptr (PdeGrid.src-buf vgb))
+            @(Vector3.x pos-b) @(Vector3.y pos-b) @(Vector3.z pos-b) vs-b
+            touch-cells)
+          0)))
+
+  (defn coalesce! [ga pos-a vel-a vs-a gb pos-b vel-b vs-b dst out7]
+    (let [pa  [@(Vector3.x pos-a) @(Vector3.y pos-a) @(Vector3.z pos-a)]
+          va  [@(Vector3.x vel-a) @(Vector3.y vel-a) @(Vector3.z vel-a)]
+          pb  [@(Vector3.x pos-b) @(Vector3.y pos-b) @(Vector3.z pos-b)]
+          vb  [@(Vector3.x vel-b) @(Vector3.y vel-b) @(Vector3.z vel-b)]
+          op  [0.0 0.0 0.0]
+          ov  [0.0 0.0 0.0]
+          ovs [vs-a]
+          vga (PdeParcelGrid.vgrid ga)
+          vgb (PdeParcelGrid.vgrid gb)]
+      (do
+        (PdeGrid.clear! (PdeParcelGrid.vgrid dst))
+        (tmv-parcel-stage-coalesce-c
+          (tmv-parcel-byte-ptr (PdeParcelGrid.meta ga))
+          (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vga)))
+          (cpde-flt-arr-ptr (PdeGrid.src-buf vga))
+          (cblas-dbl-arr-ptr &pa) (cblas-dbl-arr-ptr &va) vs-a
+          (tmv-parcel-byte-ptr (PdeParcelGrid.meta gb))
+          (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vgb)))
+          (cpde-flt-arr-ptr (PdeGrid.src-buf vgb))
+          (cblas-dbl-arr-ptr &pb) (cblas-dbl-arr-ptr &vb) vs-b
+          (tmv-parcel-byte-ptr (PdeParcelGrid.meta dst))
+          (cblas-dbl-arr-ptr &op) (cblas-dbl-arr-ptr &ov) (cblas-dbl-arr-ptr &ovs))
+        (let [bds (occupied-bounds dst)
+              wx0 (max 0 (- @(Array.unsafe-nth &bds 0) 1))
+              wx1 (min 31 (+ @(Array.unsafe-nth &bds 3) 1))
+              wy0 (max 0 (- @(Array.unsafe-nth &bds 1) 1))
+              wy1 (min 31 (+ @(Array.unsafe-nth &bds 4) 1))
+              wz0 (max 0 (- @(Array.unsafe-nth &bds 2) 1))
+              wz1 (min 31 (+ @(Array.unsafe-nth &bds 5) 1))]
+          (flush-pad-box! dst wx0 wx1 wy0 wy1 wz0 wz1))
+        (while (> (Array.length out7) 0) (ignore (Array.pop-back! out7)))
+        (Array.push-back! out7 @(Array.unsafe-nth &op 0))
+        (Array.push-back! out7 @(Array.unsafe-nth &op 1))
+        (Array.push-back! out7 @(Array.unsafe-nth &op 2))
+        (Array.push-back! out7 @(Array.unsafe-nth &ov 0))
+        (Array.push-back! out7 @(Array.unsafe-nth &ov 1))
+        (Array.push-back! out7 @(Array.unsafe-nth &ov 2))
+        (Array.push-back! out7 @(Array.unsafe-nth &ovs 0)))))
+
+  (defn extract-detached-droplet! [parent child-out out6]
+    (let [oc   [0.0 0.0 0.0]
+          vc   [0.0 0.0 0.0]
+          vgp  (PdeParcelGrid.vgrid parent)
+          blsp (PdeGrid.blas vgp)
+          ok   (tmv-parcel-stage-pinchoff-c
+                 (tmv-parcel-byte-ptr (PdeParcelGrid.meta parent))
+                 (cslab-arr-ptr (PyramidBlas64.dir blsp))
+                 (cslab-arr-ptr (PyramidBlas64.headers blsp))
+                 (cpde-flt-arr-ptr (PdeGrid.src-buf vgp))
+                 (cpde-flt-arr-ptr (PdeGrid.dst-buf vgp))
+                 (tmv-parcel-byte-ptr (PdeParcelGrid.meta child-out))
+                 (cblas-dbl-arr-ptr &oc)
+                 (cblas-dbl-arr-ptr &vc))]
+      (if (= ok 0)
+        false
+        (do
+          (gc-empty-bricks! (PdeParcelGrid.vgrid parent))
+          (PdeGrid.clear! (PdeParcelGrid.vgrid child-out))
+          (let [bds (occupied-bounds child-out)
+                wx0 (max 0 (- @(Array.unsafe-nth &bds 0) 1))
+                wx1 (min 31 (+ @(Array.unsafe-nth &bds 3) 1))
+                wy0 (max 0 (- @(Array.unsafe-nth &bds 1) 1))
+                wy1 (min 31 (+ @(Array.unsafe-nth &bds 4) 1))
+                wz0 (max 0 (- @(Array.unsafe-nth &bds 2) 1))
+                wz1 (min 31 (+ @(Array.unsafe-nth &bds 5) 1))]
+            (flush-pad-box! child-out wx0 wx1 wy0 wy1 wz0 wz1))
+          (while (> (Array.length out6) 0) (ignore (Array.pop-back! out6)))
+          (Array.push-back! out6 @(Array.unsafe-nth &oc 0))
+          (Array.push-back! out6 @(Array.unsafe-nth &oc 1))
+          (Array.push-back! out6 @(Array.unsafe-nth &oc 2))
+          (Array.push-back! out6 @(Array.unsafe-nth &vc 0))
+          (Array.push-back! out6 @(Array.unsafe-nth &vc 1))
+          (Array.push-back! out6 @(Array.unsafe-nth &vc 2))
+          true))))
+
+  (defn sync-to-pyramid64! [g blas ring-pool]
+    (let [st   (Array.replicate 10 &0.0)
+          bd   (Array.replicate 6 &0)
+          vg   (PdeParcelGrid.vgrid g)
+          dirp (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+          sbp  (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+          z    (Uint32.from-long 0l)]
+      (do
+        (PyramidBlas64.clear! blas ring-pool)
+        (tmv-parcel-stats-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+                            (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (let [x0 (max 0 (- @(Array.unsafe-nth &bd 0) 1))
+              x1 (min 31 (+ @(Array.unsafe-nth &bd 3) 1))
+              y0 (max 0 (- @(Array.unsafe-nth &bd 1) 1))
+              y1 (min 31 (+ @(Array.unsafe-nth &bd 4) 1))
+              z0 (max 0 (- @(Array.unsafe-nth &bd 2) 1))
+              z1 (min 31 (+ @(Array.unsafe-nth &bd 5) 1))]
+          (when (<= @(Array.unsafe-nth &bd 0) @(Array.unsafe-nth &bd 3))
+            (do
+              (for [az z0 (+ z1 1)]
+                (for [ay y0 (+ y1 1)]
+                  (for [ax x0 (+ x1 1)]
+                    (let [w (tmv-parcel-packed-vox-c dirp sbp ax ay az)]
+                      (when (not (Uint32.= w z))
+                        (PyramidBlas64.set-u32!
+                          blas ring-pool
+                          (+ ax 16) (+ ay 16) (+ az 16)
+                          w (cblas-voxel-inside-sdf? w) false))))))
+              (let [bx0 (/ (+ x0 16) 4) bx1 (/ (+ x1 16) 4)
+                    by0 (/ (+ y0 16) 4) by1 (/ (+ y1 16) 4)
+                    bz0 (/ (+ z0 16) 4) bz1 (/ (+ z1 16) 4)]
+                (for [bz bz0 (+ bz1 1)]
+                  (for [by by0 (+ by1 1)]
+                    (for [bx bx0 (+ bx1 1)]
+                      (ignore (PyramidBlas64.try-fold-or-free-brick! blas ring-pool bx by bz))))))))))))
+
+  (defn calm-ready-for-sleep? [g]
+    (let [vg (PdeParcelGrid.vgrid g)]
+      (/= (tmv-parcel-calm-ready-c
+            (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+            (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+            (cpde-flt-arr-ptr (PdeGrid.src-buf vg)))
+          0)))
+
+  (defn freeze-for-sleep! [g]
+    (let [vg   (PdeParcelGrid.vgrid g)
+          blas (PdeGrid.blas vg)]
+      (tmv-parcel-freeze-sleep-c
+        (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+        (cslab-arr-ptr (PyramidBlas64.dir blas))
+        (cslab-arr-ptr (PyramidBlas64.headers blas))
+        (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+        (cpde-flt-arr-ptr (PdeGrid.dst-buf vg)))))
+
+  (defn pack-gpu-zslab! [g out-z2 out-slab-u32]
+    (let [z32 [0 0]
+          z0u (Uint32.from-long 0l)
+          vg  (PdeParcelGrid.vgrid g)]
+      (do
+        (when (< (Array.length out-slab-u32) 131072)
+          (while (< (Array.length out-slab-u32) 131072)
+            (Array.push-back! out-slab-u32 z0u)))
+        (let [nw (tmv-parcel-pack-zslab-c
+                   (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+                   (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+                   (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+                   (cblas-int-arr-ptr &z32)
+                   (cslab-arr-ptr out-slab-u32))]
+          (do
+            (while (> (Array.length out-z2) 0) (ignore (Array.pop-back! out-z2)))
+            (Array.push-back! out-z2 @(Array.unsafe-nth &z32 0))
+            (Array.push-back! out-z2 @(Array.unsafe-nth &z32 1))
+            nw)))))
+
+  (defn bind-active-bricks-gpu! [g blas ring-pool parcel-gpu-slot out-active-u32]
+    (let [vg       (PdeParcelGrid.vgrid g)
+          mptr     (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+          dirp     (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+          sbp      (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+          z        (Uint32.from-long 0l)
+          info5    (Array.replicate 5 &z)
+          proxy64  (Array.replicate 64 &z)
+          pool-raw (RingPool.raw-ptr ring-pool)
+          changed? false]
+      (do
+        (for [bz 0 8]
+          (for [by 0 8]
+            (for [bx 0 8]
+              (let [pbx  (+ bx 4)
+                    pby  (+ by 4)
+                    pbz  (+ bz 4)
+                    bi   (PyramidBlas64.brick-index blas pbx pby pbz)
+                    slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+                    act  (tmv-parcel-brick-summary-c mptr dirp sbp bx by bz (cslab-arr-ptr &info5) (cslab-arr-ptr &proxy64))]
+                (if (= act 0)
+                  (when (not (Uint32.= slot z))
+                    (do
+                      (if (cblas-fold? slot)
+                        (do
+                          (Array.aset! (PyramidBlas64.dir blas) bi z)
+                          (set! changed? true))
+                        (let [pid (cblas-payload-int slot)
+                              hb  (* pid 8)]
+                          (do
+                            (cslab-zero! (cslab-arr-ptr (PyramidBlas64.headers blas)) hb 8)
+                            (when (PyramidBlas64.try-fold-or-free-brick! blas ring-pool pbx pby pbz)
+                              (set! changed? true)))))))
+                  (let [was-unfolded (and (not (Uint32.= slot z)) (not (cblas-fold? slot)))
+                        pid          (if was-unfolded
+                                       (cblas-payload-int slot)
+                                       (PyramidBlas64.ensure-unfolded-brick! blas ring-pool pbx pby pbz true))]
+                    (when (> pid 0)
+                      (let [hb    (* pid 8)
+                            bmode @(Array.unsafe-nth &info5 0)
+                            olo   @(Array.unsafe-nth &info5 1)
+                            ohi   @(Array.unsafe-nth &info5 2)
+                            slo   @(Array.unsafe-nth &info5 3)
+                            shi   @(Array.unsafe-nth &info5 4)
+                            bxyz  (+ bx (+ (* by 256) (* bz 65536)))]
+                        (do
+                          (when (not was-unfolded)
+                            (set! changed? true))
+                          (Array.aset! (PyramidBlas64.headers blas) (+ hb 0) olo)
+                          (Array.aset! (PyramidBlas64.headers blas) (+ hb 1) ohi)
+                          (Array.aset! (PyramidBlas64.headers blas) (+ hb 2) slo)
+                          (Array.aset! (PyramidBlas64.headers blas) (+ hb 3) shi)
+                          (Array.aset! (PyramidBlas64.headers blas) (+ hb 4) (if (Uint32.= bmode (Uint32.from-long 2l)) olo z))
+                          (Array.aset! (PyramidBlas64.headers blas) (+ hb 5) (if (Uint32.= bmode (Uint32.from-long 2l)) ohi z))
+                          (cblas-write-pool-slot64-c pool-raw pid (cslab-arr-ptr &proxy64))
+                          (Array.push-back! out-active-u32 (cslab-i2u parcel-gpu-slot))
+                          (Array.push-back! out-active-u32 (cslab-i2u bxyz))
+                          (Array.push-back! out-active-u32 (cslab-i2u pid))
+                          (Array.push-back! out-active-u32 bmode))))))))))
+        (when changed?
+          (let [s1d @(PyramidBlas64.s1-dim blas)
+                s2d @(PyramidBlas64.s2-dim blas)]
+            (do
+              (when (> s2d 0)
+                (cslab-zero! (cslab-arr-ptr (PyramidBlas64.s2-occ blas)) 0 (Array.length (PyramidBlas64.s2-occ blas))))
+              (when (> s1d 0)
+                (do
+                  (cslab-zero! (cslab-arr-ptr (PyramidBlas64.s1-occ blas)) 0 (Array.length (PyramidBlas64.s1-occ blas)))
+                  (for [bz 0 16]
+                    (for [by 0 16]
+                      (for [bx 0 16]
+                        (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+                              slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+                          (when (not (Uint32.= slot z))
+                            (let [s1x (/ bx 4) s1y (/ by 4) s1z (/ bz 4)
+                                  s1i (+ (* (+ (* s1z s1d) s1y) s1d) s1x)
+                                  bit (cblas-child-bit bx by bz)
+                                  lo  @(Array.unsafe-nth (PyramidBlas64.s1-occ blas) (* s1i 2))
+                                  hi  @(Array.unsafe-nth (PyramidBlas64.s1-occ blas) (+ (* s1i 2) 1))]
+                              (do
+                                (Array.aset! (PyramidBlas64.s1-occ blas) (* s1i 2)       (cblas-set-lo lo bit))
+                                (Array.aset! (PyramidBlas64.s1-occ blas) (+ (* s1i 2) 1) (cblas-set-hi hi bit))
+                                (when (> s2d 0)
+                                  (let [s2x (/ bx 16) s2y (/ by 16) s2z (/ bz 16)
+                                        s2i (+ (* (+ (* s2z s2d) s2y) s2d) s2x)
+                                        b2  (cblas-child-bit (/ bx 4) (/ by 4) (/ bz 4))
+                                        lo2 @(Array.unsafe-nth (PyramidBlas64.s2-occ blas) (* s2i 2))
+                                        hi2 @(Array.unsafe-nth (PyramidBlas64.s2-occ blas) (+ (* s2i 2) 1))]
+                                    (do
+                                      (Array.aset! (PyramidBlas64.s2-occ blas) (* s2i 2)       (cblas-set-lo lo2 b2))
+                                      (Array.aset! (PyramidBlas64.s2-occ blas) (+ (* s2i 2) 1) (cblas-set-hi hi2 b2)))))))))))))))))
+        changed?)))
+)

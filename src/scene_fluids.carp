@@ -69,7 +69,7 @@
       (for [fi 0 (Array.length fls)]
         (let [fp  (Array.unsafe-nth fls fi)
               bid @(FluidParcel.blas-id fp)]
-          (when (FvmAleGrid.bind-active-bricks-gpu!
+          (when (PdeParcelGrid.bind-active-bricks-gpu!
                   (FluidParcel.grid fp)
                   (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
                   (GeodeScene.ring-pool sc)
@@ -97,7 +97,7 @@
               vmin   1000000000.0]
           (do
             (for [i 0 (Array.length flist)]
-              (let [m (FvmAleGrid.total-mass (FluidParcel.grid (Array.unsafe-nth flist i)))]
+              (let [m (PdeParcelGrid.total-mass (FluidParcel.grid (Array.unsafe-nth flist i)))]
                 (when (< m vmin)
                   (do
                     (set! vmin m)
@@ -112,7 +112,7 @@
                     (Array.push-back! &kept @(Array.unsafe-nth flist k))))
                 (GeodeScene.set-fluids! sc kept))))))))
 
-  ;; Spawn a `FluidParcel` from an already-populated `FvmAleGrid` at pocket-local `(loc-pos, loc-vel, f-vs)`!
+  ;; Spawn a `FluidParcel` from an already-populated `PdeParcelGrid` at pocket-local `(loc-pos, loc-vel, f-vs)`!
   ;; Uses `bind-active-bricks-gpu!` + `slab-dirty = true` -> ZERO `9.44 MB` CPU `RingPool` upload!
   (defn spawn-fluid-parcel-from-grid! [sc pid loc-pos loc-vel f-vs grid]
     (do
@@ -122,7 +122,7 @@
         (let [fblas (PyramidBlas64.new (GeodeScene.ring-pool sc) 64 1)
               gslot (alloc-fluid-gpu-slot sc)]
           (do
-            (ignore (FvmAleGrid.bind-active-bricks-gpu!
+            (ignore (PdeParcelGrid.bind-active-bricks-gpu!
                       &grid &fblas (GeodeScene.ring-pool sc) gslot (GeodeScene.gpu-active-bricks sc)))
             (let [bid (alloc-dynamic-blas-slot! sc fblas)]
               (if (< bid 0)
@@ -130,7 +130,7 @@
                 (let [seq    @(GeodeScene.launch-seq sc)
                       q0     (Quaternion.identity)
                       z3     (Vector3.init 0.0 0.0 0.0)
-                      cmass  (FvmAleGrid.channel-masses &grid)
+                      cmass  (PdeParcelGrid.channel-masses &grid)
                       is-mag (> @(Vector3.y &cmass) @(Vector3.x &cmass))
                       pock   (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
                       s-1m   (InfiniteScale.from-meters 1.0)
@@ -162,9 +162,9 @@
           (if (Uint32.= slot z)
             1.25
             (if (cblas-fold? slot)
-              (cfvm-get-voxel-sdf (cblas-payload30 slot))
+              (cblas-get-voxel-sdf (cblas-payload30 slot))
               (let [raw (PyramidBlas64.get-u32 sblas pool ix iy iz)]
-                (if (Uint32.= raw z) 1.25 (cfvm-get-voxel-sdf raw)))))))))
+                (if (Uint32.= raw z) 1.25 (cblas-get-voxel-sdf raw)))))))))
 
   (defn sample-solid-sdf-trilinear [sblas pool px py pz]
     (let [dm  @(PyramidBlas64.dim sblas)
@@ -244,7 +244,7 @@
           inv-sv (/ 1.0 (max tiny svs))
           bd     @(PyramidBlas64.bdim sblas)
           dm-f   (* 0.5 (Double.from-int @(PyramidBlas64.dim sblas)))
-          occ-b  (FvmAleGrid.occupied-bounds (FluidParcel.grid fp))
+          occ-b  (PdeParcelGrid.occupied-bounds (FluidParcel.grid fp))
           ox0    (- @(Array.unsafe-nth &occ-b 0) 2)
           oy0    (- @(Array.unsafe-nth &occ-b 1) 2)
           oz0    (- @(Array.unsafe-nth &occ-b 2) 2)
@@ -281,7 +281,7 @@
                                       ey (min 30 (+ ay 1))
                                       ez (min 30 (+ az 1))]
                                   (do
-                                    (FvmAleGrid.mark-solid-box! (FluidParcel.grid fp) ax ay az ex ey ez)
+                                    (PdeParcelGrid.mark-solid-box! (FluidParcel.grid fp) ax ay az ex ey ez)
                                     (when (and (>= ex ox0) (and (<= ax ox1)
                                                (and (>= ey oy0) (and (<= ay oy1)
                                                     (and (>= ez oz0) (<= az oz1))))))
@@ -325,7 +325,7 @@
                                           (and (>= (+ cz hr-b) 1) (<= (- cz hr-b) 30))))))
                             (if (or (not fine?) (cblas-fold? slot))
                               (do
-                                (FvmAleGrid.mark-solid-box! (FluidParcel.grid fp)
+                                (PdeParcelGrid.mark-solid-box! (FluidParcel.grid fp)
                                   (- cx hr-b) (- cy hr-b) (- cz hr-b)
                                   (+ cx hr-b) (+ cy hr-b) (+ cz hr-b))
                                 (when (and (>= (+ cx hr-b) ox0) (and (<= (- cx hr-b) ox1)
@@ -352,7 +352,7 @@
                                                  (and (>= (+ vcy hr-v) 1) (and (<= (- vcy hr-v) 30)
                                                       (and (>= (+ vcz hr-v) 1) (<= (- vcz hr-v) 30))))))
                                         (do
-                                          (FvmAleGrid.mark-solid-box! (FluidParcel.grid fp)
+                                          (PdeParcelGrid.mark-solid-box! (FluidParcel.grid fp)
                                             (- vcx hr-v) (- vcy hr-v) (- vcz hr-v)
                                             (+ vcx hr-v) (+ vcy hr-v) (+ vcz hr-v))
                                           (when (and (>= (+ vcx hr-v) ox0) (and (<= (- vcx hr-v) ox1)
@@ -375,7 +375,7 @@
             dpool (GeodeScene.dag-pool sc)
             ddim  (HashDag64.dim dag)
             dfdim (Double.from-int ddim)
-            occ-b (FvmAleGrid.occupied-bounds (FluidParcel.grid fp))
+            occ-b (PdeParcelGrid.occupied-bounds (FluidParcel.grid fp))
             ox0   (- @(Array.unsafe-nth &occ-b 0) 2)
             oy0   (- @(Array.unsafe-nth &occ-b 1) 2)
             oz0   (- @(Array.unsafe-nth &occ-b 2) 2)
@@ -404,7 +404,7 @@
                             iz (Int.clamp 0 (- ddim 1) (Double.to-int (* uz dfdim)))]
                         (when (not (Uint32.= (HashDag64.get-voxel dag dpool ix iy iz) z))
                           (do
-                            (FvmAleGrid.mark-solid-box! (FluidParcel.grid fp) ax ay az ax (+ ay 1) az)
+                            (PdeParcelGrid.mark-solid-box! (FluidParcel.grid fp) ax ay az ax (+ ay 1) az)
                             (when (and (>= ax ox0) (and (<= ax ox1)
                                        (and (>= (+ ay 1) oy0) (and (<= ay oy1)
                                             (and (>= az oz0) (<= az oz1))))))
@@ -424,7 +424,7 @@
           dyn-hit    -1
           dyn-hc     0]
       (do
-        (FvmAleGrid.clear-solids! (FluidParcel.grid fp))
+        (PdeParcelGrid.clear-solids! (FluidParcel.grid fp))
         (while (> (Array.length out-info) 4)
           (ignore (Array.pop-back! out-info)))
         (for [s 0 (Array.length slist)]
@@ -446,7 +446,7 @@
                               fvs  @(FluidParcel.voxel-size fp)]
                           (when (and (= (Int.mod @(FluidParcel.step-counter fp) 8) 0)
                                      (and @(Array.unsafe-nth (GeodeScene.blas-therm sc) sbid)
-                                          (> @(Vector3.x &(FvmAleGrid.channel-masses (FluidParcel.grid fp))) 0.35)))
+                                          (> @(Vector3.x &(PdeParcelGrid.channel-masses (FluidParcel.grid fp))) 0.35)))
                             (let [svs   (max 0.0000001 @(BlasRigidBody.voxel-size sbody))
                                   isrot (Quaternion.conjugate (BlasRigidBody.rot sbody))
                                   f2s   (Vector3.sub &sgpos (FluidParcel.pos fp))
@@ -469,7 +469,7 @@
                                                 (Double.to-int (Double.floor svx))
                                                 (Double.to-int (Double.floor svy))
                                                 (Double.to-int (Double.floor svz)))
-                                        stk   (cfvm-get-voxel-temp-k sraw)]
+                                        stk   (cblas-get-voxel-temp-k sraw)]
                                     (when (> stk btk)
                                       (do (set! btk stk) (set! bvx svx) (set! bvy svy) (set! bvz svz)))))
                                 (when (> btk 650.0)
@@ -498,7 +498,7 @@
                               dvs  (max 0.0000001 @(BlasRigidBody.voxel-size dbody))]
                           (when (and @(Array.unsafe-nth (GeodeScene.blas-therm sc) dbid)
                                      (and (> @(DynBody.half-diag db) (* 6.0 dvs))
-                                          (> @(Vector3.x &(FvmAleGrid.channel-masses (FluidParcel.grid fp))) 0.35)))
+                                          (> @(Vector3.x &(PdeParcelGrid.channel-masses (FluidParcel.grid fp))) 0.35)))
                             (let [idrot (Quaternion.conjugate (BlasRigidBody.rot dbody))
                                   sloc  (Quaternion.rotate &idrot &(Vector3.sub (FluidParcel.pos fp) &dgpos))
                                   svx   (Double.clamp 2.0 61.5 (+ (/ @(Vector3.x &sloc) dvs) 32.0))
@@ -509,7 +509,7 @@
                                   ivz   (Double.to-int (Double.floor svz))
                                   draw  (PyramidBlas64.get-u32 (Array.unsafe-nth blst dbid) (GeodeScene.ring-pool sc) ivx ivy ivz)]
                               (when (and (= (Int.mod @(FluidParcel.step-counter fp) 5) 0)
-                                         (> (cfvm-get-voxel-temp-k draw) 650.0))
+                                         (> (cblas-get-voxel-temp-k draw) 650.0))
                                 (ignore (thermal-quench-at-voxel!
                                           sc pid @(BlasRigidBody.inst-id dbody) dbid svx svy svz 4.6 300.0))))))))))))))
         (when (and (= pid pmac) (sphere-overlaps-menger-pillars? sc (FluidParcel.pos fp) fhd))
@@ -525,11 +525,11 @@
         wall-cnt)))
 
   ;; Step all active 3D ALE Fluid Parcels:
-  ;;   1. Pairwise Fluid <-> Fluid BONK -> CoM Coalescence (`FvmAleGrid.coalesce!`) -> Pancake/Vortex Splash!
+  ;;   1. Pairwise Fluid <-> Fluid BONK -> CoM Coalescence (`PdeParcelGrid.coalesce!`) -> Pancake/Vortex Splash!
   ;;   2. Solid Rigid/Static/Menger Cut-Cell Obstacle Projection + Archimedes Buoyancy & Splash Impulse!
   ;;   3. Equivalence-Principle Free-Fall vs Wall-Contact Hydrostatic Gravity + CoM Recentering!
   ;;   4. Quenched 6-DOF Volcanic Basalt Rock Spawning (when Water freezes Magma)!
-  ;;   5. Splash Pinch-Off (`FvmAleGrid.extract-detached-droplet!` -> child flying `FluidParcel`!)
+  ;;   5. Splash Pinch-Off (`PdeParcelGrid.extract-detached-droplet!` -> child flying `FluidParcel`!)
   (defn step-fluids! [sc dt]
     (let [ab-out (GeodeScene.gpu-active-bricks sc)]
       (do
@@ -556,11 +556,11 @@
                                        (or @(FluidParcel.awake fi) @(FluidParcel.awake fj)))
                               (let [vsi @(FluidParcel.voxel-size fi)
                                     vsj @(FluidParcel.voxel-size fj)
-                                    hdi (FvmAleGrid.occupied-half-diag (FluidParcel.grid fi) vsi)
-                                    hdj (FvmAleGrid.occupied-half-diag (FluidParcel.grid fj) vsj)
+                                    hdi (PdeParcelGrid.occupied-half-diag (FluidParcel.grid fi) vsi)
+                                    hdj (PdeParcelGrid.occupied-half-diag (FluidParcel.grid fj) vsj)
                                     sep (Vector3.mag &(Vector3.sub (FluidParcel.pos fi) (FluidParcel.pos fj)))]
                                 (when (and (< sep (+ (+ hdi hdj) (* 2.2 (max vsi vsj))))
-                                           (FvmAleGrid.parcels-touch?
+                                           (PdeParcelGrid.parcels-touch?
                                              (FluidParcel.grid fi) (FluidParcel.pos fi) vsi
                                              (FluidParcel.grid fj) (FluidParcel.pos fj) vsj
                                              1.85))
@@ -568,7 +568,7 @@
                                     (set! hit-i i)
                                     (set! hit-j j)))))))))
                     (when (>= hit-i 0)
-                      (let [mgrid (FvmAleGrid.new)
+                      (let [mgrid (PdeParcelGrid.new)
                             out7  (the (Array Double) [])
                             pid   @(FluidParcel.pocket-id (Array.unsafe-nth (GeodeScene.fluids sc) hit-i))
                             j-iid @(FluidParcel.inst-id   (Array.unsafe-nth (GeodeScene.fluids sc) hit-j))
@@ -577,7 +577,7 @@
                         (do
                           (let [fi (Array.unsafe-nth (GeodeScene.fluids sc) hit-i)
                                 fj (Array.unsafe-nth (GeodeScene.fluids sc) hit-j)]
-                            (FvmAleGrid.coalesce!
+                            (PdeParcelGrid.coalesce!
                               (FluidParcel.grid fi) (FluidParcel.pos fi) (FluidParcel.vel fi) @(FluidParcel.voxel-size fi)
                               (FluidParcel.grid fj) (FluidParcel.pos fj) (FluidParcel.vel fj) @(FluidParcel.voxel-size fj)
                               &mgrid &out7))
@@ -638,7 +638,7 @@
                                      @(MlasFieldEval.grav &fev))
                             u-ind  (MlasFieldEval.vel-induced &fev)
                             u-mag  (Vector3.mag u-ind)
-                            fhd    (+ (FvmAleGrid.occupied-half-diag (FluidParcel.grid fp) fvs) (* 3.0 fvs))]
+                            fhd    (+ (PdeParcelGrid.occupied-half-diag (FluidParcel.grid fp) fvs) (* 3.0 fvs))]
                         (do
                           ;; Check wake triggers on sleeping crater puddles (`0` voxel/FVM cost if undisturbed!)
                           (when (not @(FluidParcel.awake fp))
@@ -672,7 +672,7 @@
                                   eff-inv   (* inv-fv t-rat)
                                   eff-fvs   (/ fvs (max tiny t-rat))
                                   g-inv     (* inv-fv (* t-rat t-rat))
-                                  cm-m      (FvmAleGrid.channel-masses (FluidParcel.grid fp))
+                                  cm-m      (PdeParcelGrid.channel-masses (FluidParcel.grid fp))
                                   m-fluid   (max (* 0.5 (* fvs (* fvs fvs)))
                                                  (* (+ (* 1000.0 @(Vector3.x &cm-m))
                                                        (+ (* 2650.0 @(Vector3.y &cm-m))
@@ -695,7 +695,7 @@
                   ;; When a 3D Kelvin Vortex Ring core or Blast Pulse tears through this FluidParcel, ripple its D3Q19 LBM surface!
                   (when (and (> u-mag (* 3.5 fvs)) (= (Int.mod @(FluidParcel.step-counter fp) 3) 0))
                     (let [uh (Vector3.mul u-ind (/ 1.0 (max tiny u-mag)))]
-                      (ignore (FvmAleGrid.shockwave-pulse!
+                      (ignore (PdeParcelGrid.shockwave-pulse!
                                 (FluidParcel.grid fp)
                                 (Double.clamp 4.0 27.0 (- 16.0 (* 3.5 @(Vector3.x &uh))))
                                 (Double.clamp 4.0 27.0 (- 16.0 (* 3.5 @(Vector3.y &uh))))
@@ -714,7 +714,7 @@
                         (let [dv-int (Vector3.mul &v-pre eff-inv)]
                           (do
                             (when (> (Vector3.mag &dv-int) 0.01)
-                              (FvmAleGrid.add-velocity! (FluidParcel.grid fp) &dv-int))
+                              (PdeParcelGrid.add-velocity! (FluidParcel.grid fp) &dv-int))
                             (set! v-next (Vector3.copy &zero3))
                             (set! g-int  (Vector3.mul &g-pock g-inv))))
                         (let [dbody  (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) dh0))
@@ -728,7 +728,7 @@
                               dp-b   (Vector3.mul &dv-f (* (* 0.55 m-fluid) @(BlasRigidBody.inv-mass dbody)))]
                           (do
                             (when (> (Vector3.mag &dv-int) 0.01)
-                              (FvmAleGrid.add-velocity! (FluidParcel.grid fp) &dv-int))
+                              (PdeParcelGrid.add-velocity! (FluidParcel.grid fp) &dv-int))
                             (BlasRigidBody.set-vel! dbody (Vector3.add &v-body &dp-b))
                             (when (< w-obs 0.25)
                               (FluidParcel.set-pos! fp
@@ -765,7 +765,7 @@
                             (if (or (> st-cnt 0) (< dh1 0))
                               (let [dv-int (Vector3.mul &v-free eff-inv)]
                                 (do
-                                  (FvmAleGrid.add-velocity! (FluidParcel.grid fp) &dv-int)
+                                  (PdeParcelGrid.add-velocity! (FluidParcel.grid fp) &dv-int)
                                   (set! v-next (Vector3.copy &zero3))
                                   (set! g-int  (Vector3.mul &g-pock g-inv))))
                               (let [dbody  (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) dh1))
@@ -779,12 +779,12 @@
                                     dp-b   (Vector3.mul &dv-f (* (* 0.55 m-fluid) @(BlasRigidBody.inv-mass dbody)))]
                                 (do
                                   (when (> (Vector3.mag &dv-int) 0.01)
-                                    (FvmAleGrid.add-velocity! (FluidParcel.grid fp) &dv-int))
+                                    (PdeParcelGrid.add-velocity! (FluidParcel.grid fp) &dv-int))
                                   (BlasRigidBody.set-vel! dbody (Vector3.add &v-body &dp-b))
                                   (set! v-next v-targ)
                                   (set! g-int  (Vector3.mul &g-pock (* w-obs g-inv)))))))
                           ;; Pure weightless free flight: keep CoM rest frame centered by absorbing mean `(u,v,w)`!
-                          (let [u-mean (FvmAleGrid.extract-mean-velocity! (FluidParcel.grid fp))]
+                          (let [u-mean (PdeParcelGrid.extract-mean-velocity! (FluidParcel.grid fp))]
                             (do
                               (set! v-next (Vector3.add &v-free &(Vector3.mul &u-mean eff-fvs)))
                               (set! g-int  (Vector3.copy &zero3))))))))
@@ -796,7 +796,7 @@
                   (let [dyn-hit @(Array.unsafe-nth &obs-info 2)
                         n-oinfo (Array.length &obs-info)
                         n-dpair (/ (max 0 (- n-oinfo 4)) 2)
-                        cm-fl   (FvmAleGrid.channel-masses (FluidParcel.grid fp))
+                        cm-fl   (PdeParcelGrid.channel-masses (FluidParcel.grid fp))
                         mw-fl   @(Vector3.x &cm-fl)
                         mm-fl   @(Vector3.y &cm-fl)
                         rho-fl  (/ (+ (* 1000.0 mw-fl) (* 2650.0 mm-fl))
@@ -859,9 +859,9 @@
                               (for [fst 0 n-fst]
                                 (when @(FluidParcel.awake fp)
                                   (let [cur-fvs @(FluidParcel.voxel-size fp)
-                                        sh-cell (FvmAleGrid.step! (FluidParcel.grid fp) sub-fdt &g-int 24.0)
+                                        sh-cell (PdeParcelGrid.step! (FluidParcel.grid fp) sub-fdt &g-int 24.0)
                                         p2      (Vector3.add (FluidParcel.pos fp) &(Vector3.mul &sh-cell cur-fvs))
-                                        fb      (FvmAleGrid.step-feedback (FluidParcel.grid fp))
+                                        fb      (PdeParcelGrid.step-feedback (FluidParcel.grid fp))
                                         dm-cr   @(Array.unsafe-nth &fb 0)
                                         wx-imp  @(Array.unsafe-nth &fb 4)
                                         wy-imp  @(Array.unsafe-nth &fb 5)
@@ -927,9 +927,9 @@
                                       (when (and (>= n-step 20)
                                                  (and (= (Int.mod n-step 10) 0)
                                                       (< (+ (Array.length (GeodeScene.fluids sc)) (Array.length &pinched)) TMV_MAX_FLUID_PARCELS)))
-                                        (let [cgrid (FvmAleGrid.new)
+                                        (let [cgrid (PdeParcelGrid.new)
                                               out6  (the (Array Double) [])]
-                                          (when (FvmAleGrid.extract-detached-droplet! (FluidParcel.grid fp) &cgrid &out6)
+                                          (when (PdeParcelGrid.extract-detached-droplet! (FluidParcel.grid fp) &cgrid &out6)
                                             (let [coff (Vector3.init (* @(Array.unsafe-nth &out6 0) cur-fvs)
                                                                      (* @(Array.unsafe-nth &out6 1) cur-fvs)
                                                                      (* @(Array.unsafe-nth &out6 2) cur-fvs))
@@ -941,7 +941,7 @@
                                                 (FluidParcel.init pid -1 -1 0 true true 0 cpos cvel (Vector3.copy &zero3) cur-fvs 0.0 0.0 0 cgrid))))))
 
                                       ;; Adaptive Parcel Scale Expansion + Wakefulness Sleep Transition!
-                                      (let [fvs-ad (FvmAleGrid.adapt-scale! (FluidParcel.grid fp) cur-fvs)
+                                      (let [fvs-ad (PdeParcelGrid.adapt-scale! (FluidParcel.grid fp) cur-fvs)
                                             st-cnt @(Array.unsafe-nth &obs-info 1)]
                                         (do
                                           (FluidParcel.set-voxel-size! fp fvs-ad)
@@ -950,11 +950,11 @@
                                                         (and (< dyn-hit 0)
                                                              (and (< (Vector3.mag (FluidParcel.vel fp)) (* 0.06 eff-fvs))
                                                                   (and (< (Vector3.mag &sh-cell) 0.5)
-                                                                       (FvmAleGrid.calm-ready-for-sleep? (FluidParcel.grid fp)))))))
+                                                                       (PdeParcelGrid.calm-ready-for-sleep? (FluidParcel.grid fp)))))))
                                             (let [ct1 (+ @(FluidParcel.calm-ticks fp) 1)]
                                               (if (>= ct1 22)
                                                 (do
-                                                  (FvmAleGrid.freeze-for-sleep! (FluidParcel.grid fp))
+                                                  (PdeParcelGrid.freeze-for-sleep! (FluidParcel.grid fp))
                                                   (FluidParcel.set-vel! fp (Vector3.copy &zero3))
                                                   (FluidParcel.set-sleep-grav! fp (Vector3.copy &g-base))
                                                   (FluidParcel.set-calm-ticks! fp ct1)
@@ -962,7 +962,7 @@
                                                 (FluidParcel.set-calm-ticks! fp ct1)))
                                             (FluidParcel.set-calm-ticks! fp 0))))))))
 
-                              (let [t-chg (FvmAleGrid.bind-active-bricks-gpu!
+                              (let [t-chg (PdeParcelGrid.bind-active-bricks-gpu!
                                             (FluidParcel.grid fp)
                                             (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
                                             (GeodeScene.ring-pool sc)
@@ -992,7 +992,7 @@
               (do
                 (for [k 0 (Array.length all-f)]
                   (let [fp (Array.unsafe-nth all-f k)]
-                    (if (< (FvmAleGrid.total-mass (FluidParcel.grid fp)) 0.25)
+                    (if (< (PdeParcelGrid.total-mass (FluidParcel.grid fp)) 0.25)
                       (do
                         (deactivate-fluid-tlas-and-blas!
                           sc @(FluidParcel.pocket-id fp) @(FluidParcel.inst-id fp) @(FluidParcel.blas-id fp))
@@ -1022,7 +1022,7 @@
 
   ;; Live active `@workgroup_size(4, 4, 4)` GPU fluid brick workgroups + `WaveSparseCA` + Kelvin vortex count
   ;; (`drops cleanly to 0 fluid bricks once all crater lakes fall asleep!`)
-  (defn total-active-lbm-bricks [sc]
+  (defn total-active-fine-bricks [sc]
     (+ (/ (Array.length (GeodeScene.gpu-active-bricks sc)) 4)
        (+ (PdeGrid.active-brick-count (GeodeScene.pde-grid sc))
           (TmblasWorld.total-vortex-particles (GeodeScene.world sc)))))

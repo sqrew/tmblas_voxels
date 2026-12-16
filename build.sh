@@ -31,9 +31,8 @@ emcc -O3 -c "$SCRIPT_DIR/src/main.c" \
   -I"$SCRIPT_DIR/../carp-tlas" \
   -I"$SCRIPT_DIR/../carp-coords" \
   -I"$SCRIPT_DIR/../carp-mlas" \
+  -I"$SCRIPT_DIR/../carp-physics-3d" \
   -I"$SCRIPT_DIR/../carp-blas-physics" \
-  -I"$SCRIPT_DIR/../carp-fvm" \
-  -I"$SCRIPT_DIR/../carp-lbm" \
   -I"$SCRIPT_DIR/../carp-sdf-blas" \
   -I"$SCRIPT_DIR/../carp-pde" \
   -I"$SCRIPT_DIR/../carp-tmblas" \

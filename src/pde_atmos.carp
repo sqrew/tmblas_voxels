@@ -18,6 +18,12 @@
 (use Double)
 (use Vector3)
 
+;; Canonical Gas Species IDs (`0 = N2`, `1 = O2`, `2 = Steam`, `3 = SS13 Purple Plasma`)
+(def TMV_ATMOS_N2     0)
+(def TMV_ATMOS_O2     1)
+(def TMV_ATMOS_STEAM  2)
+(def TMV_ATMOS_PLASMA 3)
+
 ;; 8-Channel Compressible Multi-Species Gas & SS13 Plasma Fire PDE (`0` stored pressure bytes!)
 (defpde TmvAtmosPde
   [:channels [rho o2 steam plasma temp vx vy vz]
@@ -105,6 +111,28 @@
     (dt! vz (- az (advect vz ux uy uz)))
     (clamp-range! vz -355.0 355.0)))
 
+;; Declarative `carp-pde` v8 Inhomogeneous 3D Cut-Cell Dielectric Breakdown Eikonal PDE (`|grad T| = 1 / spd`)!
+;; Compiles simultaneously to `-O3` C99 (`TmvDielectricEikonal.step-cpu!`) and `@workgroup_size(4,4,4)` WGSL!
+(defpde TmvDielectricEikonal
+  [:channels [t-arr spd-ch q-ch]]
+  (next! t-arr (eikonal-solve t-arr (/ 1.0 (max 0.05 spd-ch)))))
+
+;; Declarative `carp-pde` v8 Conjugate Solid-Voxel `:solid-channels` Ohm's Law + `I^2*R` Joule Heating +
+;; Fourier Thermal Conduction Pipeline (paired with `PdeGrid.sync-from-voxel-blas!` & `writeback-to-voxel-blas!`)!
+(defpde TmvElectroFusePde
+  [:channels       [volt temp sdf]
+   :solid-channels [volt temp sdf]
+   :params         [k-therm k-joule]]
+  (dt! temp (+ (* k-therm (div-thermal temp))
+               (* k-joule (joule-heat temp volt))))
+  (clamp-range! temp 0.0 5000.0))
+
+(defpipeline TmvElectroFusePipe
+  [:channels [volt temp sdf]
+   :solver   TmvElectroFusePde]
+  (solve-poisson-mg! volt :none temp true 3 3 1.48)
+  (step-pde! 1))
+
 (deftemplate tmv-patm-i2u32 (Fn [Int] Uint32)
   "uint32_t $NAME(int x)" "$DECL { return (uint32_t)x; }")
 
@@ -172,6 +200,26 @@
        (Ptr Double)] Int)
   "int $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* sol, double cs, int x0, int x1, int y0, int y1, int z0, int z1, double g0x, double g0y, double g0z, double g1x, double g1y, double g1z, double rs, double ak, double ts, double vx, double vy, double vz, double ss, double* pk2)"
   "$DECL { return tmv_patm_shed_streamer_c(dir, hdr, bf, sol, cs, x0, x1, y0, y1, z0, z1, g0x, g0y, g0z, g1x, g1y, g1z, rs, ak, ts, vx, vy, vz, ss, pk2); }")
+
+(deftemplate tmv-patm-vortex-ring-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte)
+       Double Int Int Int Int Int Int
+       Double Double Double Double Double Double
+       Double Double Double Double Double
+       (Ptr Double) Int (Ptr Double)] Int)
+  "int $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* sol, double cs, int x0, int x1, int y0, int y1, int z0, int z1, double c0x, double c0y, double c0z, double c1x, double c1y, double c1z, double nax, double nay, double naz, double rr, double uj, double* fil7, int nfil, double* out4)"
+  "$DECL { return tmv_patm_impart_vortex_ring_c(dir, hdr, bf, sol, cs, x0, x1, y0, y1, z0, z1, c0x, c0y, c0z, c1x, c1y, c1z, nax, nay, naz, rr, uj, fil7, nfil, out4); }")
+
+(deftemplate tmv-patm-shed-torus-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte)
+       Double Int Int Int Int Int Int
+       Double Double Double Double Double Double
+       Double Double Double
+       Double Double
+       Double Double Double Double
+       Double (Ptr Double)] Int)
+  "int $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* sol, double cs, int x0, int x1, int y0, int y1, int z0, int z1, double g0x, double g0y, double g0z, double g1x, double g1y, double g1z, double nax, double nay, double naz, double rmaj, double rtub, double ak, double ts, double ss, double pf, double uj, double* pk2)"
+  "$DECL { return tmv_patm_shed_vortex_torus_c(dir, hdr, bf, sol, cs, x0, x1, y0, y1, z0, z1, g0x, g0y, g0z, g1x, g1y, g1z, nax, nay, naz, rmaj, rtub, ak, ts, ss, pf, uj, pk2); }")
 
 (deftemplate tmv-patm-pack-gpu-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) Double (Ptr Uint32)] ())
@@ -946,6 +994,121 @@
   (defn shed-wake-streamer! [atm cx cy cz rad add-kpa temp-k vel-rel spin-seed]
     (shed-swept-wake-streamer! atm cx cy cz cx cy cz rad add-kpa temp-k vel-rel spin-seed))
 
+  ;; 3D Biot-Savart + 100%-Mole-Conserving Kelvin Vortex Ring <-> `PdeAtmosGrid` Coupling!
+  ;; Punches a circular central jet bore along `[c0 -> c1]`, wraps 100% of displaced moles onto the 3D toroidal
+  ;; vortex tube, injects regularized 3D Rosenhead-Moore Biot-Savart curl across `[fil7, n-fil]`, wakes downstream
+  ;; `AwakeBrick64` bricks, and writes `[max_pkpa, max_temp_k, signed_soot_or_neg_vapor, max_plasma_frac]` into `out-cloud4`!
+  (defn impart-vortex-ring! [atm c-rel n-rel r-ring-phys u-jet-phys dt fil7 n-fil out-cloud4]
+    (do
+      (while (< (Array.length out-cloud4) 4)
+        (Array.push-back! out-cloud4 0.0))
+      (Array.aset! out-cloud4 0 0.0)
+      (Array.aset! out-cloud4 1 0.0)
+      (Array.aset! out-cloud4 2 0.0)
+      (Array.aset! out-cloud4 3 0.0)
+      (if (or (not @(PdeAtmosGrid.has-gas atm)) (or (<= dt 0.00001) (<= n-fil 0)))
+        0
+        (let [cs      @(PdeAtmosGrid.cs atm)
+              tiny    (Double.pow 10.0 -295.0)
+              invc    (/ 1.0 (max tiny cs))
+              nrm-n   (Vector3.normalize n-rel)
+              u-spd   (max 0.0 u-jet-phys)
+              sw-dt   (min (* dt 1.40) (/ (* 6.5 cs) (max tiny (max (* 0.25 cs) u-spd))))
+              c0      (Vector3.sub c-rel &(Vector3.mul &nrm-n (* (* 0.60 u-spd) sw-dt)))
+              r-eff-c (Double.clamp 1.70 6.5 (* r-ring-phys invc))
+              pad-c   (+ (* 1.92 r-eff-c) 0.90)
+              mid     (Vector3.mul &(Vector3.add &c0 c-rel) 0.5)
+              h-cor   (+ (* 0.5 (Vector3.mag &(Vector3.sub c-rel &c0))) (* pad-c cs))]
+          (if (not (box-has-gas? atm @(Vector3.x &mid) @(Vector3.y &mid) @(Vector3.z &mid) h-cor))
+            0
+            (let [x0   (Int.clamp 1 30 (Double.to-int (Double.floor (- (+ (* (min @(Vector3.x &c0) @(Vector3.x c-rel)) invc) 16.0) pad-c))))
+                  x1   (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ (* (max @(Vector3.x &c0) @(Vector3.x c-rel)) invc) 16.0) pad-c))))
+                  y0   (Int.clamp 1 30 (Double.to-int (Double.floor (- (+ (* (min @(Vector3.y &c0) @(Vector3.y c-rel)) invc) 16.0) pad-c))))
+                  y1   (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ (* (max @(Vector3.y &c0) @(Vector3.y c-rel)) invc) 16.0) pad-c))))
+                  z0   (Int.clamp 1 30 (Double.to-int (Double.floor (- (+ (* (min @(Vector3.z &c0) @(Vector3.z c-rel)) invc) 16.0) pad-c))))
+                  z1   (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (+ (* (max @(Vector3.z &c0) @(Vector3.z c-rel)) invc) 16.0) pad-c))))
+                  pg   (PdeAtmosGrid.pgrid atm)
+                  blas (PdeGrid.blas pg)]
+              (do
+                ;; Wake box + downstream halo (`+/- 3` cells) so blown-out toroidal plumes have unfolded bricks ahead!
+                (PdeGrid.wake-box! pg
+                  (max 1 (- x0 3)) (min 30 (+ x1 3))
+                  (max 1 (- y0 3)) (min 30 (+ y1 3))
+                  (max 1 (- z0 3)) (min 30 (+ z1 3)))
+                (let [nt (tmv-patm-vortex-ring-c
+                           (cslab-arr-ptr (PyramidBlas64.dir blas))
+                           (cslab-arr-ptr (PyramidBlas64.headers blas))
+                           (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+                           (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+                           cs x0 x1 y0 y1 z0 z1
+                           @(Vector3.x &c0)   @(Vector3.y &c0)   @(Vector3.z &c0)
+                           @(Vector3.x c-rel) @(Vector3.y c-rel) @(Vector3.z c-rel)
+                           @(Vector3.x &nrm-n) @(Vector3.y &nrm-n) @(Vector3.z &nrm-n)
+                           r-ring-phys u-spd
+                           (cblas-dbl-arr-ptr fil7) n-fil
+                           (cblas-dbl-arr-ptr out-cloud4))]
+                  (do
+                    (when (> nt 0)
+                      (do
+                        (PdeGrid.mark-box-slots-dirty! pg
+                          (max 1 (- x0 3)) (min 30 (+ x1 3))
+                          (max 1 (- y0 3)) (min 30 (+ y1 3))
+                          (max 1 (- z0 3)) (min 30 (+ z1 3)))
+                        (PdeAtmosGrid.set-awake! atm true)
+                        (PdeAtmosGrid.set-calm-ticks! atm 0)
+                        (PdeAtmosGrid.set-gpu-dirty! atm true)
+                        (PdeAtmosGrid.set-cpu-dirty! atm true)))
+                    nt)))))))))
+
+  ;; Swept Hollow 3D Toroidal Smoke / Flame / Purple-Plasma / Venturi-Steam Ring Shedder!
+  (defn shed-vortex-torus! [atm g0x g0y g0z g1x g1y g1z axis-rel r-major r-tube add-kpa temp-k soot-signed plasma-frac u-jet-phys]
+    (let [pg    (PdeAtmosGrid.pgrid atm)
+          blas  (PdeGrid.blas pg)
+          sol   (PdeAtmosGrid.prev-solid atm)
+          cs    (max (Double.pow 10.0 -295.0) @(PdeAtmosGrid.cs atm))
+          nrm-n (Vector3.normalize axis-rel)
+          rmaj  (Double.clamp 1.55 6.0 r-major)
+          rtub  (Double.clamp 0.88 2.8 r-tube)
+          r-pad (+ (+ rmaj rtub) 0.55)
+          x0    (Int.clamp 1 30 (Double.to-int (Double.floor (- (min g0x g1x) r-pad))))
+          x1    (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (max g0x g1x) r-pad))))
+          y0    (Int.clamp 1 30 (Double.to-int (Double.floor (- (min g0y g1y) r-pad))))
+          y1    (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (max g0y g1y) r-pad))))
+          z0    (Int.clamp 1 30 (Double.to-int (Double.floor (- (min g0z g1z) r-pad))))
+          z1    (Int.clamp 1 30 (Double.to-int (Double.ceil  (+ (max g0z g1z) r-pad))))
+          pk2   [0.0 0.0]]
+      (do
+        (PdeGrid.wake-box! pg x0 x1 y0 y1 z0 z1)
+        (let [touched (tmv-patm-shed-torus-c
+                        (cslab-arr-ptr (PyramidBlas64.dir blas))
+                        (cslab-arr-ptr (PyramidBlas64.headers blas))
+                        (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+                        (cpde-u8-arr-ptr sol)
+                        cs x0 x1 y0 y1 z0 z1
+                        g0x g0y g0z g1x g1y g1z
+                        @(Vector3.x &nrm-n) @(Vector3.y &nrm-n) @(Vector3.z &nrm-n)
+                        rmaj rtub add-kpa temp-k soot-signed plasma-frac u-jet-phys
+                        (cblas-dbl-arr-ptr &pk2))]
+          (do
+            (when (> touched 0)
+              (do
+                (PdeGrid.mark-box-slots-dirty! pg x0 x1 y0 y1 z0 z1)
+                (PdeGrid.wake-box! pg
+                  (max 1 (- x0 3)) (min 30 (+ x1 3))
+                  (max 1 (- y0 3)) (min 30 (+ y1 3))
+                  (max 1 (- z0 3)) (min 30 (+ z1 3)))
+                (if (not @(PdeAtmosGrid.has-gas atm))
+                  (refresh-telemetry! atm)
+                  (do
+                    (PdeAtmosGrid.set-peak-pres! atm (max @(PdeAtmosGrid.peak-pres atm) @(Array.unsafe-nth &pk2 0)))
+                    (PdeAtmosGrid.set-peak-temp! atm (max @(PdeAtmosGrid.peak-temp atm) @(Array.unsafe-nth &pk2 1)))))
+                (PdeAtmosGrid.set-has-gas! atm true)
+                (PdeAtmosGrid.set-awake! atm true)
+                (PdeAtmosGrid.set-calm-ticks! atm 0)
+                (PdeAtmosGrid.set-gpu-dirty! atm true)
+                (PdeAtmosGrid.set-cpu-dirty! atm true)))
+            touched)))))
+
   ;; 3D Dielectric Breakdown Lightning & Variable-Conductivity Ohm/Joule Circuit Discharge!
   ;;   1. Syncs solid conductors (`Gold=1.0`, `Obsidian=0.14`, `Crystal=0.18..0.32`), Basalt insulators (`0.0`),
   ;;      and turbulent dielectric streamer speed `F(x)` into `carp-pde` `egrid`.
@@ -987,7 +1150,10 @@
           (cblas-int-arr-ptr &pins7))
 
         (when (> @(Array.unsafe-nth &pins7 6) 0)
-          (ignore (PdeGrid.solve-eikonal! eg 0 1 16 true)))
+          (let [eik-par (the (Array Double) [])]
+            (do
+              (TmvDielectricEikonal.step-cpu! eg &eik-par 1.0 36)
+              (ignore (PdeGrid.solve-eikonal! eg 0 1 4 false)))))
 
         (ignore (tmv-patm-trace-streamer-c
                   (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))

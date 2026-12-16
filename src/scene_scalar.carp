@@ -76,6 +76,31 @@
                     (AtmosVolume.set-local-pos! av
                       (Vector3.add pivot-pos &(Vector3.mul &off eff-s))))))))))))
 
+  ;; Recursively co-scale any `TelescopingPlug` children anchored to `(pid, par-iid)` in lockstep!
+  (defn- scale-attached-plugs! [sc pid par-iid eff-s]
+    (let [plgs (GeodeScene.plugs sc)
+          nplg (Array.length plgs)]
+      (for [pi 0 nplg]
+        (let [plg (Array.unsafe-nth plgs pi)]
+          (when (and (= @(TelescopingPlug.pocket-id plg) pid)
+                     (= @(TelescopingPlug.parent-iid plg) par-iid))
+            (let [piid   @(TelescopingPlug.plug-iid plg)
+                  nrel   (Vector3.mul (TelescopingPlug.rel-pos plg) eff-s)
+                  npvs   (* @(TelescopingPlug.plug-vs plg) eff-s)
+                  pock   (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                  ents   (TlasIndex.entries (TmblasPocket.tlas pock))]
+              (do
+                (TelescopingPlug.set-rel-pos! plg nrel)
+                (TelescopingPlug.set-plug-vs! plg npvs)
+                (when (and (>= par-iid 0) (and (< par-iid (Array.length ents))
+                           (and (>= piid 0) (< piid (Array.length ents)))))
+                  (let [pent  @(Array.unsafe-nth ents par-iid)
+                        ppos  @(TlasEntry.pos &pent)
+                        prot  @(TlasEntry.rot &pent)
+                        ngpos (Vector3.add &ppos &(Quaternion.rotate &prot (TelescopingPlug.rel-pos plg)))]
+                    (TlasIndex.update-pose! (TmblasPocket.tlas pock) piid &ngpos &prot npvs)))
+                (scale-attached-plugs! sc pid piid eff-s))))))))
+
   ;; Scale the `HashDag64` Menger Megastructure by `factor` in `O(1)` (`0` VRAM allocations!)
   (defn scale-menger! [sc factor]
     (if (not @(GeodeScene.dag-active sc))
@@ -169,6 +194,7 @@
                                         (when (and @(TmblasPocket.active cp) (= @(TmblasPocket.host-inst-id cp) iid))
                                           (cascade-pocket-scale! w cid &host-wpos d-oct))))
                                     (scale-attached-atmos! sc pid TMV_ATMOS_ANCHOR_BLAS iid &new-gpos eff-s)
+                                    (scale-attached-plugs! sc pid iid eff-s)
                                     (scale-attached-joints-ex! sc pid iid eff-s skip-joint-iids)
                                     (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS iid &new-gpos (* 2.0 @(DynBody.half-diag db)))))
                                 (TmblasWorld.propagate-fields! w)
@@ -196,6 +222,7 @@
                                       (TmblasPocket.tlas pock) iid &gpos (BlasRigidBody.rot sbody) new-vs)
                                     (scale-pocket-inst-mlas! pock iid eff-s true)
                                     (scale-attached-atmos! sc pid TMV_ATMOS_ANCHOR_BLAS iid &gpos eff-s)
+                                    (scale-attached-plugs! sc pid iid eff-s)
                                     (scale-attached-joints-ex! sc pid iid eff-s skip-joint-iids)
                                     (mark-atmos-dirty-target! sc pid TMV_ATMOS_ANCHOR_BLAS iid &gpos (* 1.5 @(StaticBody.half-diag sb)))
                                     (wake-fluids-and-bodies-near! sc pid &gpos (* 1.5 @(StaticBody.half-diag sb)))
@@ -296,8 +323,9 @@
       (if (> t-mng 0.0)
         (scale-menger! sc factor)
         (if @(TmblasMultiscaleHit.hit &mhit)
-          (scale-contraption-or-instance!
-            sc @(TmblasMultiscaleHit.pocket-id &mhit) @(TmblasMultiscaleHit.inst-id &mhit) factor)
+          (let [hpid @(TmblasMultiscaleHit.pocket-id &mhit)
+                hiid (resolve-root-rigid-inst sc hpid @(TmblasMultiscaleHit.inst-id &mhit))]
+            (scale-contraption-or-instance! sc hpid hiid factor))
           (let [winfo [-1 -1 -1]
                 wloc  (Vector3.zero)
                 t-win (find-hollow-window-blas-on-ray sc ray-origin &nfwd cam-scale 2000000.0 &winfo &wloc)]

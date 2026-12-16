@@ -523,7 +523,7 @@
                 (when (<= dsph 1.80)
                   (let [curw (PyramidBlas64.get-u32 blas pool vx vy vz)]
                     (when (not (Uint32.= curw z-u32))
-                      (let [d-old (cfvm-get-voxel-sdf curw)
+                      (let [d-old (cblas-get-voxel-sdf curw)
                             neg-s (- 0.0 dsph)
                             d-new (max d-old neg-s)]
                         (when (> d-new (+ d-old 0.002))
@@ -546,10 +546,10 @@
                                       (Array.aset! (PyramidBlas64.headers blas) (+ hb 2) (cblas-clr-lo slo bit))
                                       (Array.aset! (PyramidBlas64.headers blas) (+ hb 3) (cblas-clr-hi shi bit))))))
                               (let [c-mat (Int.bit-and (cslab-u2i curw) 255)
-                                    c-tk  (cfvm-get-voxel-temp-k curw)]
+                                    c-tk  (cblas-get-voxel-temp-k curw)]
                                 (PyramidBlas64.set-u32!
                                   blas pool vx vy vz
-                                  (cfvm-pack-solid-sdf-word c-mat (max -1.25 d-new) c-tk)
+                                  (cblas-pack-solid-sdf-word c-mat (max -1.25 d-new) c-tk)
                                   (<= d-new 0.0) false)))))))))))))
         (when hit?
           (let [frc0 @(GeodeScene.fracture-count sc)]
@@ -708,11 +708,11 @@
                               (max (- rad 27.4) (- 24.2 rad)))))]
                 (when (<= d-b 1.18)
                   (let [curw  (PyramidBlas64.get-u32 blas pool vx vy vz)
-                        d-old (if (Uint32.= curw z-u32) 1.25 (cfvm-get-voxel-sdf curw))]
+                        d-old (if (Uint32.= curw z-u32) 1.25 (cblas-get-voxel-sdf curw))]
                     (when (< d-b (- d-old 0.02))
                       (PyramidBlas64.set-u32!
                         blas pool vx vy vz
-                        (cfvm-pack-solid-sdf-word smat (max -1.25 d-b) 295.0)
+                        (cblas-pack-solid-sdf-word smat (max -1.25 d-b) 295.0)
                         (<= d-b 0.0) false))))))))
         (for [bz 0 bd]
           (for [by 0 bd]
@@ -736,7 +736,7 @@
             (do
               (sync-atmos-vol-solids! sc vi)
               (let [atm  (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
-                    mk   (if plasma? FVM_ATMOS_PLASMA FVM_ATMOS_N2)
+                    mk   (if plasma? TMV_ATMOS_PLASMA TMV_ATMOS_N2)
                     mrad (if is-orb? 7.8 11.8)
                     nc   (PdeAtmosGrid.flood-pressurize! atm 16 16 16 mrad mk 460.0 298.0)]
                 (> nc 0))))))))
@@ -757,7 +757,7 @@
           mloc  (Vector3.init 0.0 0.0 0.0)
           mnrm  (Vector3.init 0.0 0.0 0.0)
           t-mng (raycast-menger-for-atmos sc ray-origin ray-dir cam-scale t-b1 &mloc &mnrm)
-          mk    (if plasma? FVM_ATMOS_PLASMA FVM_ATMOS_N2)]
+          mk    (if plasma? TMV_ATMOS_PLASMA TMV_ATMOS_N2)]
       (if (> t-mng 0.0)
         ;; 1. Targeted the `1,024^3` `HashDag64` Menger Sponge: pressurize its targeted fractal corridors!
         (let [vi (find-or-create-atmos-for-menger! sc &mloc cam-scale)]
@@ -1071,6 +1071,306 @@
               (set! tot (+ tot (PdeAtmosGrid.active-leaf-bricks atm))))))
         tot)))
 
+  ;; Latch or refresh an entrained 3D toroidal gas puff (`<= 8` live slots) when a Kelvin Vortex Ring traverses gas!
+  (defn latch-vortex-ring-puff! [sc pid c-loc ax-loc r-loc u-jet-loc ctk csoot cplf]
+    (let [puffs   (GeodeScene.vortex-puffs sc)
+          npf     (Array.length puffs)
+          eff-st  (if (and (<= (Double.abs csoot) 0.020) (and (<= cplf 0.08) (< ctk 440.0)))
+                    -0.48
+                    (if (and (>= csoot 0.0) (> ctk 470.0))
+                      (max 0.55 csoot)
+                      csoot))
+          eff-tk  (Double.clamp 290.0 2350.0 (max 295.0 ctk))
+          eff-pl  (Double.clamp 0.0 1.0 cplf)
+          hit-idx -1
+          best-d  (* 3.2 (max 0.000001 r-loc))]
+      (do
+        (for [pi 0 npf]
+          (let [pf (Array.unsafe-nth puffs pi)]
+            (when (= @(TmvVortexPuff.pocket-id pf) pid)
+              (let [d (Vector3.mag &(Vector3.sub (TmvVortexPuff.pos pf) c-loc))]
+                (when (and (< d best-d) (> (Vector3.dot (TmvVortexPuff.axis pf) ax-loc) 0.20))
+                  (do
+                    (set! best-d d)
+                    (set! hit-idx pi)))))))
+        (if (>= hit-idx 0)
+          (let [pf (Array.unsafe-nth puffs hit-idx)]
+            (do
+              (TmvVortexPuff.set-pos!         pf @c-loc)
+              (TmvVortexPuff.set-axis!        pf @ax-loc)
+              (TmvVortexPuff.set-radius!      pf r-loc)
+              (TmvVortexPuff.set-speed!       pf u-jet-loc)
+              (TmvVortexPuff.set-timer!       pf 1.45)
+              (TmvVortexPuff.set-temp-k!      pf (max eff-tk (* 0.90 @(TmvVortexPuff.temp-k pf))))
+              (TmvVortexPuff.set-soot-val!    pf eff-st)
+              (TmvVortexPuff.set-plasma-frac! pf (max eff-pl (* 0.85 @(TmvVortexPuff.plasma-frac pf))))))
+          (let [new-pf (TmvVortexPuff.init pid @c-loc @c-loc @ax-loc r-loc u-jet-loc 1.45 eff-tk eff-st eff-pl)]
+            (if (< npf 8)
+              (Array.push-back! puffs new-pf)
+              (Array.aset! puffs 0 new-pf)))))))
+
+  ;; Couple all live 3D Kelvin Vortex Rings in `pock` (`MlasVortexCloud`) into `atm-w`:
+  ;;   - Mole-conserving central jet bore evacuation + 3D toroidal vortex-tube rollup
+  ;;   - Exact regularized 3D Rosenhead-Moore Biot-Savart velocity curl
+  ;;   - Automatic entrainment into `vortex-puffs` when traversing dense gas/fire/plasma/steam!
+  (defn couple-vortex-rings-into-atmos-vol! [sc pid pock atm-w is-trail? cs vpos ivrot t-rat-a sub-adt]
+    (let [vc (TmblasPocket.vortex-cloud pock)
+          ps (MlasVortexCloud.particles vc)
+          np (Array.length ps)]
+      (when (> np 0)
+        (let [tiny   (Double.pow 10.0 -295.0)
+              pi-val 3.141592653589793
+              fil7   (the (Array Double) [])
+              cloud4 [0.0 0.0 0.0 0.0]
+              idx    0]
+          (while (< idx np)
+            (let [vp0  (Array.unsafe-nth ps idx)
+                  ag0  @(MlasVortexParticle.age vp0)
+                  am0  (Vector3.mag (MlasVortexParticle.strength vp0))]
+              (if (<= am0 tiny)
+                (set! idx (+ idx 1))
+                (let [end-i (+ idx 1)
+                      go-c? true]
+                  (do
+                    (while (and go-c? (and (< end-i np) (< (- end-i idx) 24)))
+                      (let [vpk (Array.unsafe-nth ps end-i)]
+                        (if (and (> (Vector3.mag (MlasVortexParticle.strength vpk)) tiny)
+                                 (<= (Double.abs (- @(MlasVortexParticle.age vpk) ag0)) 0.002))
+                          (set! end-i (+ end-i 1))
+                          (set! go-c? false))))
+                    (let [n-seg (- end-i idx)]
+                      (when (>= n-seg 6)
+                        (let [c-acc (Vector3.zero)
+                              w-sum 0.0]
+                          (do
+                            (for [k idx end-i]
+                              (let [vpk (Array.unsafe-nth ps k)
+                                    w   (Vector3.mag (MlasVortexParticle.strength vpk))]
+                                (do
+                                  (set! c-acc (Vector3.add &c-acc &(Vector3.mul (MlasVortexParticle.pos vpk) w)))
+                                  (set! w-sum (+ w-sum w)))))
+                            (when (> w-sum tiny)
+                              (let [c-loc (Vector3.mul &c-acc (/ 1.0 w-sum))
+                                    r-sum 0.0
+                                    imp   (Vector3.zero)]
+                                (do
+                                  (for [k idx end-i]
+                                    (let [vpk   (Array.unsafe-nth ps k)
+                                          max-a @(MlasVortexParticle.max-age vpk)
+                                          fade  (if (<= max-a 0.0) 1.0 (Double.clamp 0.0 1.0 (- 1.0 (/ @(MlasVortexParticle.age vpk) max-a))))
+                                          rel-p (Vector3.sub (MlasVortexParticle.pos vpk) &c-loc)
+                                          alp-f (Vector3.mul (MlasVortexParticle.strength vpk) fade)]
+                                      (do
+                                        (set! r-sum (+ r-sum (Vector3.mag &rel-p)))
+                                        (set! imp (Vector3.add &imp &(Vector3.cross &rel-p &alp-f))))))
+                                  (let [r-loc (max tiny (/ r-sum (Double.from-int n-seg)))
+                                        imp-v (Vector3.mul &imp 0.5)
+                                        imp-m (Vector3.mag &imp-v)]
+                                    (when (> imp-m tiny)
+                                      (let [ax-loc (Vector3.mul &imp-v (/ 1.0 imp-m))
+                                            r3     (* r-loc (* r-loc r-loc))
+                                            u-jet  (/ imp-m (max tiny (* (* 2.0 pi-val) r3)))
+                                            c-rel  (Quaternion.rotate ivrot &(Vector3.sub &c-loc vpos))]
+                                        (when (< (Vector3.mag &c-rel) (+ (* 18.0 cs) (* 2.4 r-loc)))
+                                          (do
+                                            (while (> (Array.length &fil7) 0)
+                                              (ignore (Array.pop-back! &fil7)))
+                                            (for [k idx end-i]
+                                              (let [vpk   (Array.unsafe-nth ps k)
+                                                    max-a @(MlasVortexParticle.max-age vpk)
+                                                    fade  (if (<= max-a 0.0) 1.0 (Double.clamp 0.0 1.0 (- 1.0 (/ @(MlasVortexParticle.age vpk) max-a))))
+                                                    p-rel (Quaternion.rotate ivrot &(Vector3.sub (MlasVortexParticle.pos vpk) vpos))
+                                                    a-rel (Vector3.mul &(Quaternion.rotate ivrot (MlasVortexParticle.strength vpk))
+                                                                       (* fade t-rat-a))]
+                                                (do
+                                                  (Array.push-back! &fil7 @(Vector3.x &p-rel))
+                                                  (Array.push-back! &fil7 @(Vector3.y &p-rel))
+                                                  (Array.push-back! &fil7 @(Vector3.z &p-rel))
+                                                  (Array.push-back! &fil7 @(Vector3.x &a-rel))
+                                                  (Array.push-back! &fil7 @(Vector3.y &a-rel))
+                                                  (Array.push-back! &fil7 @(Vector3.z &a-rel))
+                                                  (Array.push-back! &fil7 @(MlasVortexParticle.core-radius vpk)))))
+                                            (let [ax-rel (Quaternion.rotate ivrot &ax-loc)
+                                                  n-vr   (PdeAtmosGrid.impart-vortex-ring!
+                                                           atm-w &c-rel &ax-rel r-loc (* u-jet t-rat-a)
+                                                           sub-adt &fil7 n-seg &cloud4)
+                                                  cpkpa  @(Array.unsafe-nth &cloud4 0)
+                                                  ctk    @(Array.unsafe-nth &cloud4 1)
+                                                  csoot  @(Array.unsafe-nth &cloud4 2)
+                                                  cplf   @(Array.unsafe-nth &cloud4 3)]
+                                              (when (and (not is-trail?)
+                                                         (and (> n-vr 0)
+                                                              (or (> cpkpa 1.2)
+                                                                  (or (> (Double.abs csoot) 0.020)
+                                                                      (> cplf 0.05)))))
+                                                (latch-vortex-ring-puff!
+                                                  sc pid &c-loc &ax-loc r-loc u-jet ctk csoot cplf)))))))))))))))
+                    (set! idx end-i))))))))))
+
+  ;; Advance entrained `TmvVortexPuff`s along their live `MlasVortexCloud` rings & shed hollow 3D toroidal
+  ;; smoke / fire / SS13-purple-plasma / Venturi-steam rings when emerging from clouds into open space!
+  (defn step-vortex-ring-puffs! [sc dt]
+    (let [np0 (Array.length (GeodeScene.vortex-puffs sc))]
+      (when (> np0 0)
+        (let [w        (GeodeScene.world sc)
+              tiny     (Double.pow 10.0 -290.0)
+              pi-val   3.141592653589793
+              kept     (the (Array TmvVortexPuff) [])
+              shed-cnt 0]
+          (do
+            (for [pi 0 np0]
+              (let [pf0   @(Array.unsafe-nth (GeodeScene.vortex-puffs sc) pi)
+                    pid   @(TmvVortexPuff.pocket-id &pf0)
+                    n-tmr (- @(TmvVortexPuff.timer &pf0) dt)]
+                (when (and (> n-tmr 0.005) (not (pocket-hibernating? sc pid)))
+                  (let [pock     (Array.unsafe-nth (TmblasWorld.pockets w) pid)
+                        vc       (TmblasPocket.vortex-cloud pock)
+                        ps       (MlasVortexCloud.particles vc)
+                        np       (Array.length ps)
+                        pts-w    (pocket-time-scale sc pid)
+                        prev-p   @(TmvVortexPuff.pos &pf0)
+                        old-ax   @(TmvVortexPuff.axis &pf0)
+                        old-r    @(TmvVortexPuff.radius &pf0)
+                        old-spd  @(TmvVortexPuff.speed &pf0)
+                        matched? false
+                        best-d   (+ (* 3.2 old-r) (* (* 2.5 old-spd) (* dt (max 1.0 pts-w))))
+                        new-p    @&prev-p
+                        new-ax   @&old-ax
+                        new-r    old-r
+                        new-spd  old-spd
+                        idx      0]
+                    (do
+                      (while (< idx np)
+                        (let [vp0 (Array.unsafe-nth ps idx)
+                              ag0 @(MlasVortexParticle.age vp0)
+                              am0 (Vector3.mag (MlasVortexParticle.strength vp0))]
+                          (if (<= am0 tiny)
+                            (set! idx (+ idx 1))
+                            (let [end-i (+ idx 1)
+                                  go-c? true]
+                              (do
+                                (while (and go-c? (and (< end-i np) (< (- end-i idx) 24)))
+                                  (let [vpk (Array.unsafe-nth ps end-i)]
+                                    (if (and (> (Vector3.mag (MlasVortexParticle.strength vpk)) tiny)
+                                             (<= (Double.abs (- @(MlasVortexParticle.age vpk) ag0)) 0.002))
+                                      (set! end-i (+ end-i 1))
+                                      (set! go-c? false))))
+                                (let [n-seg (- end-i idx)]
+                                  (when (>= n-seg 6)
+                                    (let [c-acc (Vector3.zero)
+                                          w-sum 0.0]
+                                      (do
+                                        (for [k idx end-i]
+                                          (let [vpk (Array.unsafe-nth ps k)
+                                                wv  (Vector3.mag (MlasVortexParticle.strength vpk))]
+                                            (do
+                                              (set! c-acc (Vector3.add &c-acc &(Vector3.mul (MlasVortexParticle.pos vpk) wv)))
+                                              (set! w-sum (+ w-sum wv)))))
+                                        (when (> w-sum tiny)
+                                          (let [c-loc (Vector3.mul &c-acc (/ 1.0 w-sum))
+                                                d-c   (Vector3.mag &(Vector3.sub &c-loc &prev-p))]
+                                            (when (< d-c best-d)
+                                              (let [r-sum 0.0
+                                                    imp   (Vector3.zero)]
+                                                (do
+                                                  (for [k idx end-i]
+                                                    (let [vpk   (Array.unsafe-nth ps k)
+                                                          max-a @(MlasVortexParticle.max-age vpk)
+                                                          fade  (if (<= max-a 0.0) 1.0 (Double.clamp 0.0 1.0 (- 1.0 (/ @(MlasVortexParticle.age vpk) max-a))))
+                                                          rel-p (Vector3.sub (MlasVortexParticle.pos vpk) &c-loc)
+                                                          alp-f (Vector3.mul (MlasVortexParticle.strength vpk) fade)]
+                                                      (do
+                                                        (set! r-sum (+ r-sum (Vector3.mag &rel-p)))
+                                                        (set! imp (Vector3.add &imp &(Vector3.cross &rel-p &alp-f))))))
+                                                  (let [r-loc (max tiny (/ r-sum (Double.from-int n-seg)))
+                                                        imp-v (Vector3.mul &imp 0.5)
+                                                        imp-m (Vector3.mag &imp-v)]
+                                                    (when (> imp-m tiny)
+                                                      (let [ax-loc (Vector3.mul &imp-v (/ 1.0 imp-m))]
+                                                        (when (> (Vector3.dot &ax-loc &old-ax) 0.15)
+                                                          (let [r3    (* r-loc (* r-loc r-loc))
+                                                                u-jet (/ imp-m (max tiny (* (* 2.0 pi-val) r3)))]
+                                                            (do
+                                                              (set! best-d d-c)
+                                                              (set! matched? true)
+                                                              (set! new-p c-loc)
+                                                              (set! new-ax ax-loc)
+                                                              (set! new-r r-loc)
+                                                              (set! new-spd u-jet))))))))))))))))
+                                (set! idx end-i))))))
+                      (when matched?
+                        (let [deep-core? false
+                              avols0     (GeodeScene.atmos-vols sc)]
+                          (do
+                            (for [ai 0 (Array.length avols0)]
+                              (let [av (Array.unsafe-nth avols0 ai)]
+                                (when (and (not deep-core?)
+                                           (and (= @(AtmosVolume.pocket-id av) pid)
+                                                (not @(AtmosVolume.is-wake-trail av))))
+                                  (let [atm  (AtmosVolume.grid av)
+                                        vcs  (PdeAtmosGrid.cell-size atm)
+                                        irot (Quaternion.conjugate (AtmosVolume.local-rot av))
+                                        rel  (Quaternion.rotate &irot &(Vector3.sub &new-p (AtmosVolume.local-pos av)))
+                                        pr   (PdeAtmosGrid.sample-pres-at-local
+                                               atm @(Vector3.x &rel) @(Vector3.y &rel) @(Vector3.z &rel))]
+                                    (when (and (> pr 28.0) (<= (Vector3.mag &rel) (* 8.0 vcs)))
+                                      (set! deep-core? true))))))
+                            (when (and (not deep-core?) (< shed-cnt 4))
+                              (let [w-cs    (max tiny (* 0.56 new-r))
+                                    lead-pt (Vector3.add &new-p &(Vector3.mul &new-ax (* 5.5 w-cs)))
+                                    wvi     (find-or-create-wake-trail-atmos! sc pid &new-p &lead-pt w-cs)]
+                                (when (>= wvi 0)
+                                  (do
+                                    (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) wvi))
+                                      (sync-atmos-vol-solids! sc wvi))
+                                    (let [wav    (Array.unsafe-nth (GeodeScene.atmos-vols sc) wvi)
+                                          watm   (AtmosVolume.grid wav)
+                                          wcs    (PdeAtmosGrid.cell-size watm)
+                                          wakind @(AtmosVolume.anchor-kind wav)
+                                          wirot  (Quaternion.conjugate (AtmosVolume.local-rot wav))
+                                          wrel0  (Quaternion.rotate &wirot &(Vector3.sub &prev-p (AtmosVolume.local-pos wav)))
+                                          wrel1  (Quaternion.rotate &wirot &(Vector3.sub &new-p  (AtmosVolume.local-pos wav)))
+                                          wg0x   (Double.clamp 3.0 29.0 (+ (/ @(Vector3.x &wrel0) wcs) 16.0))
+                                          wg0y   (Double.clamp 3.0 29.0 (+ (/ @(Vector3.y &wrel0) wcs) 16.0))
+                                          wg0z   (Double.clamp 3.0 29.0 (+ (/ @(Vector3.z &wrel0) wcs) 16.0))
+                                          wg1x   (+ (/ @(Vector3.x &wrel1) wcs) 16.0)
+                                          wg1y   (+ (/ @(Vector3.y &wrel1) wcs) 16.0)
+                                          wg1z   (+ (/ @(Vector3.z &wrel1) wcs) 16.0)]
+                                      (when (and (or (not @(GeodeScene.gpu-pde-on sc))
+                                                     (not @(AtmosVolume.gpu-in-flight wav)))
+                                                 (and (>= wg1x 3.0) (and (<= wg1x 29.0)
+                                                      (and (>= wg1y 3.0) (and (<= wg1y 29.0)
+                                                           (and (>= wg1z 3.0) (<= wg1z 29.0)))))))
+                                        (let [td-w    @(GeodeScene.time-dilation-on sc)
+                                              ats-w   (atmos-vol-time-scale sc pid wakind wcs)
+                                              t-rat-w (if td-w (/ (max 0.000000000001 pts-w) (max 0.000001 ats-w)) 1.0)
+                                              ax-rel  (Quaternion.rotate &wirot &new-ax)
+                                              frac    (Double.clamp 0.0 1.0 (/ n-tmr 1.45))
+                                              r-maj   (Double.clamp 1.60 5.6 (/ new-r wcs))
+                                              r-tub   (Double.clamp 0.92 2.4 (* r-maj (+ 0.44 (* 0.16 frac))))
+                                              p-tor   (+ 36.0 (* 78.0 frac))
+                                              tk-p    @(TmvVortexPuff.temp-k &pf0)
+                                              t-tor   (if (> tk-p 460.0)
+                                                        (+ 445.0 (* (- tk-p 445.0) (* frac 0.88)))
+                                                        tk-p)]
+                                          (do
+                                            (set! shed-cnt (+ shed-cnt 1))
+                                            (AtmosVolume.set-last-touch! wav (next-atmos-touch! sc))
+                                            (ignore (PdeAtmosGrid.shed-vortex-torus!
+                                                      watm wg0x wg0y wg0z wg1x wg1y wg1z
+                                                      &ax-rel r-maj r-tub p-tor t-tor
+                                                      @(TmvVortexPuff.soot-val &pf0)
+                                                      @(TmvVortexPuff.plasma-frac &pf0)
+                                                      (* new-spd t-rat-w)))))))))))
+                            (TmvVortexPuff.set-prev-pos! &pf0 prev-p)
+                            (TmvVortexPuff.set-pos!      &pf0 new-p)
+                            (TmvVortexPuff.set-axis!     &pf0 new-ax)
+                            (TmvVortexPuff.set-radius!   &pf0 new-r)
+                            (TmvVortexPuff.set-speed!    &pf0 new-spd)
+                            (TmvVortexPuff.set-timer!    &pf0 n-tmr)
+                            (Array.push-back! &kept pf0)))))))))
+            (GeodeScene.set-vortex-puffs! sc kept))))))
+
   ;; Step all active target-attached & free-space `AtmosVolume`s: two-way Water+Magma steam boiling,
   ;; Griffith overpressure blowouts, 6-DOF cut-face cold-gas rocket recoil (in full 6-DOF body frame!),
   ;; and Venturi aerodynamic boulder/fluid suction!
@@ -1087,7 +1387,7 @@
         (for [fi 0 (Array.length fls)]
           (let [fp (Array.unsafe-nth fls fi)]
             (when @(FluidParcel.awake fp)
-              (let [cmass (FvmAleGrid.channel-masses (FluidParcel.grid fp))
+              (let [cmass (PdeParcelGrid.channel-masses (FluidParcel.grid fp))
                     st-m  @(Vector3.z &cmass)
                     mg-m  @(Vector3.y &cmass)
                     pid   @(FluidParcel.pocket-id fp)
@@ -1113,7 +1413,7 @@
                                     gy   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.y &rel) cs) 16.0))
                                     gz   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.z &rel) cs) 16.0))]
                                 (ignore (PdeAtmosGrid.inject-sphere!
-                                          atm gx gy gz 2.2 FVM_ATMOS_STEAM (min 42.0 (* 1.6 st-m)) 640.0)))))))))
+                                          atm gx gy gz 2.2 TMV_ATMOS_STEAM (min 42.0 (* 1.6 st-m)) 640.0)))))))))
                   (when (> mg-m 1.0)
                     (let [avols (GeodeScene.atmos-vols sc)]
                       (for [vi 0 (Array.length avols)]
@@ -1341,13 +1641,17 @@
                                                             v-rel (Vector3.mul &(Quaternion.rotate &ivrot (FluidParcel.vel fp)) t-rat-a)
                                                             r-phy (* 4.8 @(FluidParcel.voxel-size fp))]
                                                         (when (< (Vector3.mag &f-rel) (+ (* 17.5 cs) (+ r-phy (* (Vector3.mag &v-rel) sub-adt))))
-                                                          (let [cmass (FvmAleGrid.channel-masses (FluidParcel.grid fp))
+                                                          (let [cmass (PdeParcelGrid.channel-masses (FluidParcel.grid fp))
                                                                 fmode (if (> @(Vector3.y &cmass) @(Vector3.x &cmass))
                                                                         2
                                                                         (if (> @(Vector3.x &cmass) 0.2) 1 0))
                                                                 zvec  (Vector3.zero)]
                                                             (ignore (PdeAtmosGrid.impart-swept-wake!
-                                                                      atm-w 0 &f-rel &v-rel &zvec r-phy sub-adt fmode))))))))))))
+                                                                      atm-w 0 &f-rel &v-rel &zvec r-phy sub-adt fmode))))))))
+                                                  ;; 2B-3. 3D Kelvin Vortex Ring Biot-Savart Curl + Mole-Conserving Central Jet Bore & Toroidal Rollup!
+                                                  (let [is-tr-vr? @(AtmosVolume.is-wake-trail (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))]
+                                                    (couple-vortex-rings-into-atmos-vol!
+                                                      sc pid pock atm-w is-tr-vr? cs &vpos &ivrot t-rat-a sub-adt))))))
 
                                           (when (PdeAtmosGrid.awake? (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi)))
                                             (let [is-tr-v? @(AtmosVolume.is-wake-trail (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
@@ -1516,7 +1820,7 @@
                                                                     &aero6)
                                                                   (let [t-gas  @(Array.unsafe-nth &aero6 4)
                                                                         wspd   @(Array.unsafe-nth &aero6 5)
-                                                                        cm-af  (FvmAleGrid.channel-masses (FluidParcel.grid fp))
+                                                                        cm-af  (PdeParcelGrid.channel-masses (FluidParcel.grid fp))
                                                                         f-m    (max 0.01 (* (+ (* 1000.0 @(Vector3.x &cm-af))
                                                                                                (+ (* 2650.0 @(Vector3.y &cm-af))
                                                                                                   (* 1.5 @(Vector3.z &cm-af))))
@@ -1537,7 +1841,7 @@
                                                                             (FluidParcel.set-vel! fp (Vector3.add (FluidParcel.vel fp) &dva-cl)))))
                                                                       (when (> t-gas 760.0)
                                                                         (do
-                                                                          (FvmAleGrid.heat-sphere! (FluidParcel.grid fp) 16.0 16.0 16.0 9.0 (* 280.0 sub-adt))
+                                                                          (PdeParcelGrid.heat-sphere! (FluidParcel.grid fp) 16.0 16.0 16.0 9.0 (* 280.0 sub-adt))
                                                                           (FluidParcel.set-awake! fp true)
                                                                           (FluidParcel.set-calm-ticks! fp 0)
                                                                           (FluidParcel.set-slab-dirty! fp true))))))))))))
@@ -1630,7 +1934,9 @@
                                                   (set! shed-cnt (+ shed-cnt 1))
                                                   (AtmosVolume.set-last-touch! wav (next-atmos-touch! sc))
                                                   (ignore (PdeAtmosGrid.shed-swept-wake-streamer!
-                                                            watm wg0x wg0y wg0z wg1x wg1y wg1z r-puff p-puff t-puff &v-rel-w s-seed))))))))))))))))))))))))))
+                                                            watm wg0x wg0y wg0z wg1x wg1y wg1z r-puff p-puff t-puff &v-rel-w s-seed)))))))))))))))))))))))
+        ;; 3B. Shed hollow 3D toroidal smoke / fire / SS13-purple-plasma / Venturi-steam rings emerging from gas clouds!
+        (step-vortex-ring-puffs! sc dt))))
 
   ;; Peak pressure (`kPa`) across all visible `AtmosVolume`s near `(cam-pos, cam-scale)` (for HUD telemetry!)
   (defn active-pocket-max-pres-kpa [sc cam-pos cam-scale]
@@ -1829,8 +2135,8 @@
                                                          (and (>= vy 0) (and (< vy dm)
                                                               (and (>= vz 0) (< vz dm))))))
                                                 (let [rw (PyramidBlas64.get-u32 blas pool vx vy vz)]
-                                                  (when (cfvm-voxel-inside-sdf? rw)
-                                                    (let [t0   (cfvm-get-voxel-temp-k rw)
+                                                  (when (cblas-voxel-inside-sdf? rw)
+                                                    (let [t0   (cblas-get-voxel-temp-k rw)
                                                           tnew (min t-src (+ t0 dT))]
                                                       (do
                                                         (set! found-face true)
@@ -1838,7 +2144,7 @@
                                                           (do
                                                             (set-thermal-voxel-word!
                                                               sc blas ubid pool vx vy vz
-                                                              (cfvm-set-solid-temp-word rw tnew))
+                                                              (cblas-set-solid-temp-word rw tnew))
                                                             (set! heated-b true))))))))))))))
                                   (when heated-b
                                     (do
@@ -1861,7 +2167,7 @@
                       (let [dT (min 540.0 (* dt (* 55.0 (* t4 (/ r0-sq (max r0-sq (* dist dist)))))))]
                         (when (> dT 2.0)
                           (do
-                            (FvmAleGrid.heat-sphere! (FluidParcel.grid fp) 16.0 16.0 16.0 7.5 dT)
+                            (PdeParcelGrid.heat-sphere! (FluidParcel.grid fp) 16.0 16.0 16.0 7.5 dT)
                             (FluidParcel.set-awake! fp true)
                             (FluidParcel.set-calm-ticks! fp 0)
                             (FluidParcel.set-slab-dirty! fp true)
@@ -1889,7 +2195,7 @@
         (for [fi 0 (Array.length fls)]
           (let [fp (Array.unsafe-nth fls fi)]
             (when (and @(FluidParcel.awake fp) (not (pocket-hibernating? sc @(FluidParcel.pocket-id fp))))
-              (let [cmass (FvmAleGrid.channel-masses (FluidParcel.grid fp))]
+              (let [cmass (PdeParcelGrid.channel-masses (FluidParcel.grid fp))]
                 (when (> @(Vector3.y &cmass) 2.0)
                   (let [pid  @(FluidParcel.pocket-id fp)
                         fpos @(FluidParcel.pos fp)

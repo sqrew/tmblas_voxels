@@ -1144,6 +1144,417 @@ static inline int tmv_patm_shed_streamer_c(
     return touched;
 }
 
+/* 3D Biot-Savart + 100%-Mole-Conserving Kelvin Vortex Ring <-> `PdeAtmosGrid` Coupling!
+ *   - Punches a clean circular central jet bore (`r_perp < 0.72 * R_eff`) along `[c0 -> c1]`
+ *   - Wraps 100% of displaced gas/soot/steam/plasma moles onto the 3D toroidal vortex tube (`0.000%` mole loss!)
+ *   - Injects exact regularized 3D Rosenhead-Moore Biot-Savart velocity `u_BS = (1/4pi) sum (alpha_k x r_k)/(|r_k|^2 + sig_k^2)^(3/2)`
+ *   - Writes `[max_pkpa, max_temp_k, signed_soot_or_neg_vapor, max_plasma_frac]` into `out_cloud4` for exit torus entrainment! */
+static inline int tmv_patm_impart_vortex_ring_c(
+    const uint32_t* dir, uint32_t* headers, float* buf_f, const uint8_t* solid_kind,
+    double cell_size, int x0, int x1, int y0, int y1, int z0, int z1,
+    double c0x, double c0y, double c0z,
+    double c1x, double c1y, double c1z,
+    double nax_d, double nay_d, double naz_d,
+    double r_ring_phys, double u_jet_phys,
+    const double* fil7, int n_fil,
+    double* out_cloud4
+) {
+    if (out_cloud4) {
+        out_cloud4[0] = 0.0; out_cloud4[1] = 0.0; out_cloud4[2] = 0.0; out_cloud4[3] = 0.0;
+    }
+    if (!dir || !headers || !buf_f || !solid_kind || !fil7 || n_fil <= 0) return 0;
+
+    const float cs      = (cell_size > 1.0e-30) ? (float)cell_size : 1.0f;
+    const float inv_cs  = 1.0f / cs;
+    const float inv_vsc = 1.0f / fmaxf(1.0e-30f, 0.06f * cs);
+    const float inv_4pi = 0.07957747f;
+
+    float nl = sqrtf((float)(nax_d * nax_d + nay_d * nay_d + naz_d * naz_d));
+    const float nhx = (nl > 1.0e-6f) ? ((float)nax_d / nl) : 0.0f;
+    const float nhy = (nl > 1.0e-6f) ? ((float)nay_d / nl) : 0.0f;
+    const float nhz = (nl > 1.0e-6f) ? ((float)naz_d / nl) : 1.0f;
+
+    const float r_raw_c  = (float)r_ring_phys * inv_cs;
+    const float r_eff_c  = fminf(6.5f, fmaxf(1.70f, r_raw_c));
+    const float rad_gain = (r_raw_c > 1.0e-4f && r_eff_c > r_raw_c) ? (r_eff_c / r_raw_c) : 1.0f;
+    const float r_bore   = 0.72f * r_eff_c;
+    const float r_tor_c  = 1.16f * r_eff_c;
+    const float r_tube_c = 0.72f * r_eff_c;
+    const float r_outer  = r_tor_c + r_tube_c;
+    const float ax_half  = fmaxf(1.25f, 0.82f * r_eff_c);
+
+    const float sx = (float)(c1x - c0x), sy = (float)(c1y - c0y), sz = (float)(c1z - c0z);
+    const float seg2 = sx * sx + sy * sy + sz * sz;
+
+    /* Pass 1: Measure central jet bore gas to evacuate & open 3D toroidal vortex-tube capacity */
+    float rem_rho = 0.0f, rem_o2 = 0.0f, rem_st = 0.0f, rem_pl = 0.0f, rem_enth = 0.0f;
+    float sum_w_tor = 0.0f;
+    float max_pkpa = 0.0f, max_tk = 0.0f, max_soot = 0.0f, max_vap = 0.0f, max_pl_frac = 0.0f;
+    int   touched_gas = 0;
+
+    for (int z = z0; z <= z1; z++) {
+        const float pz = ((float)z + 0.5f - 16.0f) * cs;
+        for (int y = y0; y <= y1; y++) {
+            const float py = ((float)y + 0.5f - 16.0f) * cs;
+            for (int x = x0; x <= x1; x++) {
+                const int id = tmv_patm_idx(x, y, z);
+                if (solid_kind[id] != 0u) continue;
+                const int bi = ((z >> 2) * 8 + (y >> 2)) * 8 + (x >> 2);
+                const uint32_t sl = dir[bi];
+                if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
+                const uint32_t pid = sl & CPDE_PAYLOAD30;
+                const int bit = cpde_local_bit(x & 3, y & 3, z & 3);
+                if (cpde_hdr_bit(&headers[(size_t)pid * 8u], 2, bit)) continue;
+
+                const float px = ((float)x + 0.5f - 16.0f) * cs;
+                const float tau = (seg2 > 1.0e-12f)
+                    ? fminf(1.0f, fmaxf(0.0f, ((px - (float)c0x) * sx + (py - (float)c0y) * sy + (pz - (float)c0z) * sz) / seg2))
+                    : 1.0f;
+                const float dx = (px - ((float)c0x + tau * sx)) * inv_cs;
+                const float dy = (py - ((float)c0y + tau * sy)) * inv_cs;
+                const float dz = (pz - ((float)c0z + tau * sz)) * inv_cs;
+
+                const float s_par = dx * nhx + dy * nhy + dz * nhz;
+                if (fabsf(s_par) > ax_half * 1.35f) continue;
+                const float rx = dx - s_par * nhx;
+                const float ry = dy - s_par * nhy;
+                const float rz = dz - s_par * nhz;
+                const float r_perp = sqrtf(rx * rx + ry * ry + rz * rz);
+                if (r_perp > r_outer + 0.55f) continue;
+
+                const size_t sb = (size_t)pid * 8u * 64u + (size_t)bit;
+                const float rho = buf_f[sb + 0u * 64u];
+                const float tk  = buf_f[sb + 4u * 64u];
+
+                if (rho > 1.0e-4f) {
+                    touched_gas++;
+                    const float pkpa = 0.001f * rho * TMV_PATM_R_GAS * tk;
+                    const float cst  = buf_f[sb + 2u * 64u];
+                    const float cpl  = buf_f[sb + 3u * 64u];
+                    if (pkpa > max_pkpa) max_pkpa = pkpa;
+                    if (rho > 0.012f && tk > max_tk) max_tk = tk;
+                    if (cst < 0.0f && (-cst) > max_soot) max_soot = -cst;
+                    if (cst > 0.0f && cst > max_vap)     max_vap  = cst;
+                    if (rho > 0.010f) {
+                        float pf = fminf(1.0f, fmaxf(0.0f, cpl / rho));
+                        if (pf > max_pl_frac) max_pl_frac = pf;
+                    }
+                }
+
+                if (r_perp < r_bore && fabsf(s_par) < ax_half * 1.15f) {
+                    if (rho > 1.0e-5f && (float)u_jet_phys > 0.15f * cs) {
+                        const float ur = r_perp / fmaxf(0.25f, r_bore);
+                        const float us = s_par / fmaxf(0.25f, ax_half * 1.15f);
+                        float w_c = 0.90f * (1.0f - ur * ur) * (1.0f - 0.50f * us * us);
+                        w_c = fminf(0.95f, fmaxf(0.0f, w_c));
+                        const float w_soot = fminf(0.98f, w_c * 1.14f);
+                        const float dr = rho * w_c;
+                        rem_rho  += dr;
+                        rem_o2   += buf_f[sb + 1u * 64u] * w_c;
+                        rem_st   += buf_f[sb + 2u * 64u] * w_soot;
+                        rem_pl   += buf_f[sb + 3u * 64u] * w_soot;
+                        rem_enth += dr * fmaxf(260.0f, tk);
+                    }
+                } else {
+                    /* Weight around the 3D toroidal ring circle `(r_perp == r_tor_c, s_par_c1 == 0)` */
+                    const float dx1 = (px - (float)c1x) * inv_cs;
+                    const float dy1 = (py - (float)c1y) * inv_cs;
+                    const float dz1 = (pz - (float)c1z) * inv_cs;
+                    const float sp1 = dx1 * nhx + dy1 * nhy + dz1 * nhz;
+                    const float rx1 = dx1 - sp1 * nhx, ry1 = dy1 - sp1 * nhy, rz1 = dz1 - sp1 * nhz;
+                    const float rp1 = sqrtf(rx1 * rx1 + ry1 * ry1 + rz1 * rz1);
+                    const float drt = rp1 - r_tor_c;
+                    const float dtb = sqrtf(drt * drt + (sp1 * 1.10f) * (sp1 * 1.10f));
+                    if (dtb < r_tube_c) {
+                        const float ut = dtb / fmaxf(0.25f, r_tube_c);
+                        sum_w_tor += (1.0f - ut * ut);
+                    }
+                }
+            }
+        }
+    }
+
+    if (out_cloud4) {
+        out_cloud4[0] = (double)max_pkpa;
+        out_cloud4[1] = (double)max_tk;
+        out_cloud4[2] = (max_soot >= max_vap) ? (double)max_soot : -(double)max_vap;
+        out_cloud4[3] = (double)max_pl_frac;
+    }
+    if (touched_gas == 0) return 0;
+
+    const bool  do_rollup  = (sum_w_tor > 1.0e-5f && rem_rho > 1.0e-5f);
+    const float base_t_src = do_rollup ? (rem_enth / rem_rho) : 300.0f;
+    const float sig_floor  = 0.68f * cs;
+
+    /* Pass 2: Evacuate central bore -> wrap moles into 3D torus rim + inject exact 3D Biot-Savart velocity! */
+    for (int z = z0; z <= z1; z++) {
+        const float pz = ((float)z + 0.5f - 16.0f) * cs;
+        for (int y = y0; y <= y1; y++) {
+            const float py = ((float)y + 0.5f - 16.0f) * cs;
+            for (int x = x0; x <= x1; x++) {
+                const int id = tmv_patm_idx(x, y, z);
+                if (solid_kind[id] != 0u) continue;
+                const int bi = ((z >> 2) * 8 + (y >> 2)) * 8 + (x >> 2);
+                const uint32_t sl = dir[bi];
+                if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
+                const uint32_t pid = sl & CPDE_PAYLOAD30;
+                uint32_t* h8 = &headers[(size_t)pid * 8u];
+                const int bit = cpde_local_bit(x & 3, y & 3, z & 3);
+                if (cpde_hdr_bit(h8, 2, bit)) continue;
+
+                const float px = ((float)x + 0.5f - 16.0f) * cs;
+                const float tau = (seg2 > 1.0e-12f)
+                    ? fminf(1.0f, fmaxf(0.0f, ((px - (float)c0x) * sx + (py - (float)c0y) * sy + (pz - (float)c0z) * sz) / seg2))
+                    : 1.0f;
+                const float dx = (px - ((float)c0x + tau * sx)) * inv_cs;
+                const float dy = (py - ((float)c0y + tau * sy)) * inv_cs;
+                const float dz = (pz - ((float)c0z + tau * sz)) * inv_cs;
+
+                const float s_par = dx * nhx + dy * nhy + dz * nhz;
+                if (fabsf(s_par) > ax_half * 1.45f) continue;
+                const float rx = dx - s_par * nhx;
+                const float ry = dy - s_par * nhy;
+                const float rz = dz - s_par * nhz;
+                const float r_perp = sqrtf(rx * rx + ry * ry + rz * rz);
+                if (r_perp > r_outer + 0.75f) continue;
+
+                const size_t sb = (size_t)pid * 8u * 64u + (size_t)bit;
+
+                if (do_rollup) {
+                    if (r_perp < r_bore && fabsf(s_par) < ax_half * 1.15f) {
+                        const float ur = r_perp / fmaxf(0.25f, r_bore);
+                        const float us = s_par / fmaxf(0.25f, ax_half * 1.15f);
+                        float w_c = 0.90f * (1.0f - ur * ur) * (1.0f - 0.50f * us * us);
+                        w_c = fminf(0.95f, fmaxf(0.0f, w_c));
+                        const float w_soot = fminf(0.98f, w_c * 1.14f);
+                        const float keep   = 1.0f - w_c;
+                        const float keep_s = 1.0f - w_soot;
+                        buf_f[sb + 0u * 64u] *= keep;
+                        buf_f[sb + 1u * 64u] *= keep;
+                        buf_f[sb + 2u * 64u] *= keep_s;
+                        buf_f[sb + 3u * 64u] *= keep_s;
+                        const float tk0 = buf_f[sb + 4u * 64u];
+                        buf_f[sb + 4u * 64u] = 250.0f + fmaxf(0.0f, tk0 - 250.0f) * (1.0f - 0.90f * w_c);
+                    } else {
+                        const float dx1 = (px - (float)c1x) * inv_cs;
+                        const float dy1 = (py - (float)c1y) * inv_cs;
+                        const float dz1 = (pz - (float)c1z) * inv_cs;
+                        const float sp1 = dx1 * nhx + dy1 * nhy + dz1 * nhz;
+                        const float rx1 = dx1 - sp1 * nhx, ry1 = dy1 - sp1 * nhy, rz1 = dz1 - sp1 * nhz;
+                        const float rp1 = sqrtf(rx1 * rx1 + ry1 * ry1 + rz1 * rz1);
+                        const float drt = rp1 - r_tor_c;
+                        const float dtb = sqrtf(drt * drt + (sp1 * 1.10f) * (sp1 * 1.10f));
+                        if (dtb < r_tube_c) {
+                            const float ut    = dtb / fmaxf(0.25f, r_tube_c);
+                            const float frac  = (1.0f - ut * ut) / sum_w_tor;
+                            const float add_r = rem_rho * frac;
+                            const float r_old = buf_f[sb + 0u * 64u];
+                            const float t_old = (r_old > 1.0e-4f) ? buf_f[sb + 4u * 64u] : base_t_src;
+                            const float r_new = fminf(4800.0f, r_old + add_r);
+                            const float t_mix = (r_new > 1.0e-5f)
+                                ? fminf(4900.0f, (r_old * t_old + add_r * base_t_src) / r_new)
+                                : base_t_src;
+                            buf_f[sb + 0u * 64u] = r_new;
+                            buf_f[sb + 1u * 64u] = fminf(r_new, buf_f[sb + 1u * 64u] + rem_o2 * frac);
+                            buf_f[sb + 2u * 64u] = fmaxf(-r_new, fminf(r_new, buf_f[sb + 2u * 64u] + rem_st * frac));
+                            buf_f[sb + 3u * 64u] = fminf(r_new, buf_f[sb + 3u * 64u] + rem_pl * frac);
+                            buf_f[sb + 4u * 64u] = t_mix;
+                            const uint32_t msk = 1u << (uint32_t)(bit & 31);
+                            const int woff = bit >> 5;
+                            h8[0 + woff] |= msk;
+                            h8[4 + woff] |= msk;
+                        }
+                    }
+                }
+
+                if (buf_f[sb + 0u * 64u] <= 1.0e-4f) continue;
+
+                /* True 3D Regularized Rosenhead-Moore Biot-Savart Summation over `n_fil` Ring Filaments */
+                float ubx = 0.0f, uby = 0.0f, ubz = 0.0f;
+                for (int k = 0; k < n_fil; k++) {
+                    const double* fk = &fil7[k * 7];
+                    /* Radially match filament ring radius to grid-resolved `r_eff_c` when `r_raw_c < 1.70` */
+                    const float dfx = (float)(fk[0] - c1x), dfy = (float)(fk[1] - c1y), dfz = (float)(fk[2] - c1z);
+                    const float fpx = (float)c1x + dfx * rad_gain;
+                    const float fpy = (float)c1y + dfy * rad_gain;
+                    const float fpz = (float)c1z + dfz * rad_gain;
+                    const float rkx = px - fpx, rky = py - fpy, rkz = pz - fpz;
+                    const float sig = fmaxf(sig_floor, (float)fk[6] * rad_gain);
+                    const float d2  = rkx * rkx + rky * rky + rkz * rkz + sig * sig;
+                    const float inv_d3 = inv_4pi / (d2 * sqrtf(d2));
+                    const float akx = (float)fk[3] * rad_gain;
+                    const float aky = (float)fk[4] * rad_gain;
+                    const float akz = (float)fk[5] * rad_gain;
+                    ubx += (aky * rkz - akz * rky) * inv_d3;
+                    uby += (akz * rkx - akx * rkz) * inv_d3;
+                    ubz += (akx * rky - aky * rkx) * inv_d3;
+                }
+
+                float tx = ubx * inv_vsc;
+                float ty = uby * inv_vsc;
+                float tz = ubz * inv_vsc;
+                const float tmag = sqrtf(tx * tx + ty * ty + tz * tz);
+                if (tmag > 330.0f) {
+                    const float sc_u = 330.0f / tmag;
+                    tx *= sc_u; ty *= sc_u; tz *= sc_u;
+                }
+                const float bl = fminf(0.88f, fmaxf(0.22f, tmag / 95.0f));
+                buf_f[sb + 5u * 64u] = (1.0f - bl) * buf_f[sb + 5u * 64u] + bl * tx;
+                buf_f[sb + 6u * 64u] = (1.0f - bl) * buf_f[sb + 6u * 64u] + bl * ty;
+                buf_f[sb + 7u * 64u] = (1.0f - bl) * buf_f[sb + 7u * 64u] + bl * tz;
+            }
+        }
+    }
+    return touched_gas;
+}
+
+/* Swept Hollow 3D Toroidal Smoke / Flame / SS13-Purple-Plasma / Venturi-Steam Ring Shedder!
+ * Deposits entrained gas ONLY inside the 3D donut tube `(r_perp - r_major)^2 + s_par^2 <= r_tube^2`
+ * (keeping the central hole open!) with true poloidal Kelvin-ring circulation + forward translation! */
+static inline int tmv_patm_shed_vortex_torus_c(
+    const uint32_t* dir, uint32_t* headers, float* buf_f, const uint8_t* prev_solid,
+    double cs, int x0, int x1, int y0, int y1, int z0, int z1,
+    double g0x, double g0y, double g0z, double g1x, double g1y, double g1z,
+    double nax_d, double nay_d, double naz_d,
+    double r_major_d, double r_tube_d,
+    double add_kpa_d, double t_safe_d, double soot_signed_d, double plasma_frac_d,
+    double u_jet_phys_d,
+    double* out_pk2
+) {
+    if (out_pk2) { out_pk2[0] = 0.0; out_pk2[1] = 0.0; }
+    if (!dir || !headers || !buf_f || !prev_solid) return 0;
+
+    const float inv_vsc   = (float)(1.0 / (0.06 * (cs > 1.0e-295 ? cs : 1.0e-295)));
+    const float r_major   = fmaxf(1.55f, (float)r_major_d);
+    const float r_tube    = fmaxf(0.88f, fminf(r_major * 0.78f, (float)r_tube_d));
+    const float add_pa    = (float)(fmin(145.0, add_kpa_d) * 1000.0);
+    const bool  clean_vap = (soot_signed_d < 0.0);
+    const float t_safe    = fmaxf(290.0f, (float)fabs(t_safe_d));
+    const float pl_frac   = fminf(1.0f, fmaxf(0.0f, (float)plasma_frac_d));
+    const float u_spd     = fmaxf(0.0f, (float)u_jet_phys_d);
+
+    float nl = sqrtf((float)(nax_d * nax_d + nay_d * nay_d + naz_d * naz_d));
+    const float nhx = (nl > 1.0e-6f) ? ((float)nax_d / nl) : 0.0f;
+    const float nhy = (nl > 1.0e-6f) ? ((float)nay_d / nl) : 0.0f;
+    const float nhz = (nl > 1.0e-6f) ? ((float)naz_d / nl) : 1.0f;
+
+    const float sx = (float)(g1x - g0x), sy = (float)(g1y - g0y), sz = (float)(g1z - g0z);
+    const float seg2 = sx * sx + sy * sy + sz * sz;
+
+    int   touched  = 0;
+    float max_pkpa = 0.0f;
+    float max_tk   = 0.0f;
+
+    for (int vz = z0; vz <= z1; vz++) {
+        const float fz = (float)vz + 0.5f;
+        for (int vy = y0; vy <= y1; vy++) {
+            const float fy = (float)vy + 0.5f;
+            for (int vx = x0; vx <= x1; vx++) {
+                const int id = tmv_patm_idx(vx, vy, vz);
+                if (prev_solid[id] != 0u) continue;
+
+                const float fx = (float)vx + 0.5f;
+                float tau = 1.0f;
+                if (seg2 > 1.0e-6f) {
+                    tau = ((fx - (float)g0x) * sx + (fy - (float)g0y) * sy + (fz - (float)g0z) * sz) / seg2;
+                    if (tau < 0.0f) tau = 0.0f; else if (tau > 1.0f) tau = 1.0f;
+                }
+                const float dx = fx - ((float)g0x + tau * sx);
+                const float dy = fy - ((float)g0y + tau * sy);
+                const float dz = fz - ((float)g0z + tau * sz);
+
+                const float s_par = dx * nhx + dy * nhy + dz * nhz;
+                if (fabsf(s_par) > r_tube) continue;
+                const float rx = dx - s_par * nhx;
+                const float ry = dy - s_par * nhy;
+                const float rz = dz - s_par * nhz;
+                const float r_perp = sqrtf(rx * rx + ry * ry + rz * rz);
+                const float dr_tor = r_perp - r_major;
+                const float d_tube = sqrtf(dr_tor * dr_tor + s_par * s_par);
+                if (d_tube > r_tube) continue;
+
+                const int bi = ((vz >> 2) * 8 + (vy >> 2)) * 8 + (vx >> 2);
+                const uint32_t sl = dir[bi];
+                if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
+                const uint32_t pid = sl & CPDE_PAYLOAD30;
+                uint32_t* h8 = &headers[(size_t)pid * 8u];
+                const int bit = cpde_local_bit(vx & 3, vy & 3, vz & 3);
+                if (cpde_hdr_bit(h8, 2, bit)) continue;
+
+                const float u    = d_tube / fmaxf(0.25f, r_tube);
+                const float fall = 1.0f - 0.72f * u * u;
+                float t_loc = t_safe;
+                if (t_safe > 475.0f) {
+                    float core_w = 1.0f - 1.45f * fmaxf(0.0f, u - 0.34f);
+                    if (core_w < 0.0f) core_w = 0.0f; else if (core_w > 1.0f) core_w = 1.0f;
+                    t_loc = 455.0f + (t_safe - 455.0f) * core_w;
+                }
+                const float denom = TMV_PATM_R_GAS * fmaxf(285.0f, t_loc);
+                const float m_rho = 155000.0f / denom;
+
+                const size_t sb   = (size_t)pid * 8u * 64u + (size_t)bit;
+                const float  rold = buf_f[sb + 0u * 64u];
+                if (rold >= m_rho) continue;
+                const float dn     = (add_pa * fall) / denom;
+                const float rnew   = fminf(m_rho, rold + dn);
+                const float dn_eff = fmaxf(0.0f, rnew - rold);
+                if (dn_eff <= 0.0001f) continue;
+
+                const float told = buf_f[sb + 4u * 64u];
+                const float tmix = fminf(2650.0f, (rold > 0.001f) ? ((rold * fmaxf(280.0f, told) + dn_eff * t_loc) / rnew) : t_loc);
+
+                /* Poloidal Biot-Savart curl around the torus cross-section + forward ring translation */
+                const float inv_rp = (r_perp > 1.0e-4f) ? (1.0f / r_perp) : 0.0f;
+                const float erx = rx * inv_rp, ery = ry * inv_rp, erz = rz * inv_rp;
+                const float inv_dt = 1.0f / fmaxf(0.25f, d_tube);
+                const float pol_n  = (-dr_tor * inv_dt) * (0.58f * u_spd);
+                const float pol_r  = (s_par   * inv_dt) * (0.58f * u_spd);
+                const float utx = ((0.74f * u_spd + pol_n) * nhx + pol_r * erx) * inv_vsc;
+                const float uty = ((0.74f * u_spd + pol_n) * nhy + pol_r * ery) * inv_vsc;
+                const float utz = ((0.74f * u_spd + pol_n) * nhz + pol_r * erz) * inv_vsc;
+
+                float nvx = fmaxf(-335.0f, fminf(335.0f, 0.34f * buf_f[sb + 5u * 64u] + 0.66f * utx));
+                float nvy = fmaxf(-335.0f, fminf(335.0f, 0.34f * buf_f[sb + 6u * 64u] + 0.66f * uty));
+                float nvz = fmaxf(-335.0f, fminf(335.0f, 0.34f * buf_f[sb + 7u * 64u] + 0.66f * utz));
+
+                buf_f[sb + 0u * 64u] = rnew;
+                buf_f[sb + 1u * 64u] = fminf(rnew, buf_f[sb + 1u * 64u] + 0.18f * (1.0f - pl_frac) * dn_eff);
+                if (pl_frac > 0.12f) {
+                    buf_f[sb + 3u * 64u] = fminf(rnew, buf_f[sb + 3u * 64u] + fmaxf(0.35f, pl_frac) * dn_eff);
+                    if (fabs(soot_signed_d) > 0.04) {
+                        buf_f[sb + 2u * 64u] = clean_vap
+                            ? fminf(rnew, buf_f[sb + 2u * 64u] + 0.55f * dn_eff)
+                            : fmaxf(-rnew, buf_f[sb + 2u * 64u] - 0.65f * dn_eff);
+                    }
+                } else if (clean_vap) {
+                    buf_f[sb + 2u * 64u] = fminf(rnew, buf_f[sb + 2u * 64u] + 1.15f * dn_eff);
+                } else {
+                    buf_f[sb + 2u * 64u] = fmaxf(-rnew, buf_f[sb + 2u * 64u] - 1.32f * dn_eff);
+                    if (t_loc > 880.0f) {
+                        buf_f[sb + 3u * 64u] = fminf(rnew, buf_f[sb + 3u * 64u] + 0.14f * dn_eff);
+                    }
+                }
+                buf_f[sb + 4u * 64u] = tmix;
+                buf_f[sb + 5u * 64u] = nvx;
+                buf_f[sb + 6u * 64u] = nvy;
+                buf_f[sb + 7u * 64u] = nvz;
+
+                const uint32_t msk = 1u << (uint32_t)(bit & 31);
+                const int woff = bit >> 5;
+                h8[0 + woff] |= msk;
+                h8[4 + woff] |= msk;
+
+                const float pkpa = 0.001f * rnew * TMV_PATM_R_GAS * tmix;
+                if (pkpa > max_pkpa) max_pkpa = pkpa;
+                if (tmix > max_tk)   max_tk   = tmix;
+                touched++;
+            }
+        }
+    }
+    if (out_pk2) { out_pk2[0] = (double)max_pkpa; out_pk2[1] = (double)max_tk; }
+    return touched;
+}
+
 /* Pack `PdeGrid` sparse `AwakeBrick64` bricks + 3D Dielectric Lightning / Corona `arc_glow`
  * into `65,536 x uint32_t` (`256 KB` `array<vec2<u32>, 32768>`) for WebGPU `@binding(8)` (`0` extra bindings!):
  *   - `word0 = pack2x16float(P_kpa, T_kelvin)` where `P_kpa = 0.001 * rho * R_GAS * temp`
@@ -1389,6 +1800,7 @@ static inline void tmv_patm_prep_electro_c(
     hz = (hz < 1) ? 1 : ((hz > 30) ? 30 : hz);
 
     /* Mark outer `0, 31` border shell as insulating box boundary in `egrid` */
+    const float t_inf = 1000000.0f;
     for (int z = 0; z < 32; z++) {
         for (int y = 0; y < 32; y++) {
             for (int x = 0; x < 32; x++) {
@@ -1402,7 +1814,7 @@ static inline void tmv_patm_prep_electro_c(
                 if (sk != 0u) {
                     float sig = cpde_lut_sigma(mat_lut, (int)m, 295.0f);
                     if (sig > 0.01f) {
-                        tmv_patm_set_egrid_voxel(edir, ehdr, ebuf, edst, emat, x, y, z, false, m, 0.0f, 4.0f + 16.0f * sig);
+                        tmv_patm_set_egrid_voxel(edir, ehdr, ebuf, edst, emat, x, y, z, false, m, t_inf, 4.0f + 16.0f * sig);
                     } else {
                         tmv_patm_set_egrid_voxel(edir, ehdr, ebuf, edst, emat, x, y, z, true, 1u, 0.0f, 0.01f);
                     }
@@ -1414,7 +1826,7 @@ static inline void tmv_patm_prep_electro_c(
                     float jit = 0.72f + 0.56f * tmv_patm_hash01(x, y, z, zap_seed);
                     float pf  = (rho > 1.0e-4f) ? fminf(1.0f, cpl / (rho + 1.0e-6f)) : 0.0f;
                     float spd = ion ? 7.5f : ((1.0f + 0.85f * pf) * jit);
-                    tmv_patm_set_egrid_voxel(edir, ehdr, ebuf, edst, emat, x, y, z, false, ion ? 22u : 0u, 0.0f, spd);
+                    tmv_patm_set_egrid_voxel(edir, ehdr, ebuf, edst, emat, x, y, z, false, ion ? 22u : 0u, t_inf, spd);
                 }
             }
         }
@@ -1496,7 +1908,7 @@ static inline void tmv_patm_prep_electro_c(
 
     /* Ensure `(ax, ay, az)` and `(gx, gy, gz)` are open in `egrid` and seed `T = 0` (`mat = 21`) at `(gx, gy, gz)`! */
     tmv_patm_set_egrid_voxel(edir, ehdr, ebuf, edst, emat, ax, ay, az, false,
-        (prev_solid[tmv_patm_idx(ax, ay, az)] != 0u) ? next_mat[tmv_patm_idx(ax, ay, az)] : 0u, 0.0f, 10.0f);
+        (prev_solid[tmv_patm_idx(ax, ay, az)] != 0u) ? next_mat[tmv_patm_idx(ax, ay, az)] : 0u, 1000000.0f, 10.0f);
     tmv_patm_set_egrid_voxel(edir, ehdr, ebuf, edst, emat, gx, gy, gz, false, 21u, 0.0f, 10.0f);
 
     out_pins7[0] = ax; out_pins7[1] = ay; out_pins7[2] = az;

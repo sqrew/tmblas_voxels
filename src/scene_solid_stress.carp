@@ -26,7 +26,7 @@
           slot-pre @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
           was-fld? (cblas-fold? slot-pre)]
       (do
-        (PyramidBlas64.set-u32! blas pool vx vy vz new-word (cfvm-voxel-inside-sdf? new-word) false)
+        (PyramidBlas64.set-u32! blas pool vx vy vz new-word (cblas-voxel-inside-sdf? new-word) false)
         (let [slot-post @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
           (when (not (cblas-fold? slot-post))
             (let [pid (cblas-payload-int slot-post)]
@@ -87,31 +87,31 @@
             (for [vx lx0 (+ lx1 1)]
               (let [rw (PyramidBlas64.get-u32 blas pool vx vy vz)]
                 (when (not (Uint32.= rw z))
-                  (if (cfvm-voxel-inside-sdf? rw)
-                    (when (< (cfvm-get-voxel-sdf rw) -0.46)
+                  (if (cblas-voxel-inside-sdf? rw)
+                    (when (< (cblas-get-voxel-sdf rw) -0.46)
                       (let [nx0 (if (> vx 0)        (PyramidBlas64.get-u32 blas pool (- vx 1) vy vz) z)
                             nx1 (if (< (+ vx 1) dm) (PyramidBlas64.get-u32 blas pool (+ vx 1) vy vz) z)
                             ny0 (if (> vy 0)        (PyramidBlas64.get-u32 blas pool vx (- vy 1) vz) z)
                             ny1 (if (< (+ vy 1) dm) (PyramidBlas64.get-u32 blas pool vx (+ vy 1) vz) z)
                             nz0 (if (> vz 0)        (PyramidBlas64.get-u32 blas pool vx vy (- vz 1)) z)
                             nz1 (if (< (+ vz 1) dm) (PyramidBlas64.get-u32 blas pool vx vy (+ vz 1)) z)]
-                        (when (or (not (cfvm-voxel-inside-sdf? nx0))
-                              (or (not (cfvm-voxel-inside-sdf? nx1))
-                              (or (not (cfvm-voxel-inside-sdf? ny0))
-                              (or (not (cfvm-voxel-inside-sdf? ny1))
-                              (or (not (cfvm-voxel-inside-sdf? nz0))
-                                  (not (cfvm-voxel-inside-sdf? nz1)))))))
+                        (when (or (not (cblas-voxel-inside-sdf? nx0))
+                              (or (not (cblas-voxel-inside-sdf? nx1))
+                              (or (not (cblas-voxel-inside-sdf? ny0))
+                              (or (not (cblas-voxel-inside-sdf? ny1))
+                              (or (not (cblas-voxel-inside-sdf? nz0))
+                                  (not (cblas-voxel-inside-sdf? nz1)))))))
                           (let [m8  (Int.bit-and (cslab-u2i rw) 255)
-                                tk  (cfvm-get-voxel-temp-k rw)
+                                tk  (cblas-get-voxel-temp-k rw)
                                 dq5 (tmv-blas-raw-damage-q5 rw)
-                                nw  (tmv-blas-raw-set-damage-q5 (cfvm-pack-solid-sdf-word m8 -0.36 tk) dq5)]
+                                nw  (tmv-blas-raw-set-damage-q5 (cblas-pack-solid-sdf-word m8 -0.36 tk) dq5)]
                             (write-solid-damage-word! sc blas bid pool vx vy vz nw)))))
                     (let [has-s false]
                       (do
                         (for [nz (max 0 (- vz 1)) (min dm (+ vz 2))]
                           (for [ny (max 0 (- vy 1)) (min dm (+ vy 2))]
                             (for [nx (max 0 (- vx 1)) (min dm (+ vx 2))]
-                              (when (and (not has-s) (cfvm-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool nx ny nz)))
+                              (when (and (not has-s) (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool nx ny nz)))
                                 (set! has-s true)))))
                         (when (not has-s)
                           (clear-severed-solid-voxel! sc blas bid pool vx vy vz))))))))))
@@ -120,10 +120,10 @@
           (for [vy ly0 (+ ly1 1)]
             (for [vx lx0 (+ lx1 1)]
               (let [rw (PyramidBlas64.get-u32 blas pool vx vy vz)]
-                (when (cfvm-voxel-inside-sdf? rw)
-                  (let [d0 (max -0.45 (cfvm-get-voxel-sdf rw))
+                (when (cblas-voxel-inside-sdf? rw)
+                  (let [d0 (max -0.45 (cblas-get-voxel-sdf rw))
                         m8 (Int.bit-and (cslab-u2i rw) 255)
-                        tk (cfvm-get-voxel-temp-k rw)]
+                        tk (cblas-get-voxel-temp-k rw)]
                     (for [dz -1 2]
                       (let [nz (+ vz dz)]
                         (when (and (>= nz 0) (< nz dm))
@@ -141,7 +141,7 @@
                                           (when (<= dh 1.18)
                                             (write-solid-damage-word!
                                               sc blas bid pool nx ny nz
-                                              (cfvm-pack-solid-sdf-word m8 (Double.clamp 0.16 1.18 dh) tk))))))))))))))))))))
+                                              (cblas-pack-solid-sdf-word m8 (Double.clamp 0.16 1.18 dh) tk))))))))))))))))))))
         ;; Pass 3: Fold/free ONLY touched local bricks & upload their surgical `288 B` slots!
         (let [bx0 (max 0 (/ (- lx0 1) 4)) bx1 (min bd (+ (/ (+ lx1 1) 4) 1))
               by0 (max 0 (/ (- ly0 1) 4)) by1 (min bd (+ (/ (+ ly1 1) 4) 1))
@@ -285,7 +285,7 @@
             icz  (Int.clamp 1 62 (Double.to-int (Double.floor svz)))
             r0   (PyramidBlas64.get-u32 (Array.unsafe-nth (GeodeScene.blas-list sc) raw-bid) (GeodeScene.ring-pool sc) icx icy icz)
             hot? (or (and (not (Uint32.= r0 (Uint32.from-long 0l)))
-                          (>= (Double.abs (- t-quench-k (cfvm-get-voxel-temp-k r0))) 340.0))
+                          (>= (Double.abs (- t-quench-k (cblas-get-voxel-temp-k r0))) 340.0))
                      @(Array.unsafe-nth (GeodeScene.blas-therm sc) raw-bid))
             ubid (if hot? (ensure-unique-blas! sc pid iid raw-bid) raw-bid)
             si   (find-or-attach-solid-vol! sc pid iid ubid icx icy icz)]
@@ -527,10 +527,10 @@
   (defn exchange-solid-thermal-face! [sc blas b pool lut ax ay az bxv byv bzv nb-folded?]
     (let [wa (PyramidBlas64.get-u32 blas pool ax ay az)
           wb (PyramidBlas64.get-u32 blas pool bxv byv bzv)]
-      (if (not (and (cfvm-voxel-inside-sdf? wa) (cfvm-voxel-inside-sdf? wb)))
+      (if (not (and (cblas-voxel-inside-sdf? wa) (cblas-voxel-inside-sdf? wb)))
         false
-        (let [ta (cfvm-get-voxel-temp-k wa)
-              tb (cfvm-get-voxel-temp-k wb)]
+        (let [ta (cblas-get-voxel-temp-k wa)
+              tb (cblas-get-voxel-temp-k wb)]
           (if (and (<= ta 315.0) (<= tb 315.0))
             false
             (let [ka    (pde-mat-thermal-k lut wa)
@@ -542,8 +542,8 @@
                       (and nb-folded? (<= (Double.abs dq) 6.0)))
                 (> (max ta tb) 320.0)
                 (do
-                  (set-thermal-voxel-word! sc blas b pool ax ay az (cfvm-set-solid-temp-word wa (- ta dq)))
-                  (set-thermal-voxel-word! sc blas b pool bxv byv bzv (cfvm-set-solid-temp-word wb (+ tb dq)))
+                  (set-thermal-voxel-word! sc blas b pool ax ay az (cblas-set-solid-temp-word wa (- ta dq)))
+                  (set-thermal-voxel-word! sc blas b pool bxv byv bzv (cblas-set-solid-temp-word wb (+ tb dq)))
                   true))))))))
 
   ;; Sparse Material-Aware Thermal Conduction (`carp-pde` `mat-lut` `thermal_k`) & Radiative Cooling across
@@ -694,11 +694,11 @@
                                                                 rad2 (Double.clamp 0.75 3.4 (* 0.58 (Double.pow ncel 0.3333)))
                                                                 fb2  @(FluidParcel.blas-id fp2)]
                                                             (do
-                                                              (FvmAleGrid.stamp-sphere! (FluidParcel.grid fp2) gx gy gz rad2 FVM_ALE_MAGMA 1780.0 &z3)
+                                                              (PdeParcelGrid.stamp-sphere! (FluidParcel.grid fp2) gx gy gz rad2 PDE_PARCEL_MAGMA 1780.0 &z3)
                                                               (FluidParcel.set-awake! fp2 true)
                                                               (FluidParcel.set-calm-ticks! fp2 0)
                                                               (FluidParcel.set-slab-dirty! fp2 true)
-                                                              (when (FvmAleGrid.bind-active-bricks-gpu!
+                                                              (when (PdeParcelGrid.bind-active-bricks-gpu!
                                                                       (FluidParcel.grid fp2)
                                                                       (Array.unsafe-nth (GeodeScene.blas-list sc) fb2)
                                                                       (GeodeScene.ring-pool sc)
@@ -722,11 +722,11 @@
                                                         (let [f-vs  (* 0.35 evs)
                                                               ncel  (/ (Double.from-int nmelt) 0.042875)
                                                               rad2  (Double.clamp 1.6 4.2 (* 0.60 (Double.pow ncel 0.3333)))
-                                                              ng    (FvmAleGrid.new)
+                                                              ng    (PdeParcelGrid.new)
                                                               fblas (PyramidBlas64.new (GeodeScene.ring-pool sc) 64 1)]
                                                           (do
-                                                            (FvmAleGrid.stamp-sphere! &ng 16.0 16.0 16.0 rad2 FVM_ALE_MAGMA 1780.0 &z3)
-                                                            (ignore (FvmAleGrid.bind-active-bricks-gpu!
+                                                            (PdeParcelGrid.stamp-sphere! &ng 16.0 16.0 16.0 rad2 PDE_PARCEL_MAGMA 1780.0 &z3)
+                                                            (ignore (PdeParcelGrid.bind-active-bricks-gpu!
                                                                       &ng &fblas (GeodeScene.ring-pool sc) gslot (GeodeScene.gpu-active-bricks sc)))
                                                             (let [fbid (alloc-dynamic-blas-slot! sc fblas)]
                                                               (when (>= fbid 0)

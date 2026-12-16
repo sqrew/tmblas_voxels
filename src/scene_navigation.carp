@@ -1,0 +1,834 @@
+;; =============================================================================
+;; tmblas_voxels / src/scene_navigation.carp
+;; Constituent Module of `GeodeScene`:
+;;   1. Target & SOI-Aware Velocity-Matching Auto-Lock (`(frame-pid, frame-inst)`):
+;;      - Pure CoM translational velocity matching in EVA (`0.0` unwanted camera spin!)
+;;      - Full 6-DOF co-rotation in Mag-Boots or inside co-moving child micro-pockets
+;;      - Automatic proximity SOI latch/release with hysteresis + `0.0 m` post-fracture remap!
+;;   2. Mag-Boots Planetary / Cavern / Hull / `HashDag64` Menger Walk (`Tab` / `Shift+F`):
+;;      - Pole-free parallel-transported tangent `WASD` stride, smooth `sdf_q8` curvature glide,
+;;        `Space` jump, local gravity fall & ground clamp, and 6-DOF host co-rotation!
+;;   3. Scale-Invariant 6-DOF Tractor / Smoosh Beam (`Tool 10` / Hold `;` / Middle-Mouse):
+;;      - Grab, carry, scroll-wheel reel, mid-air `[`/`]` Scalar resize, RMB Gravity-Gun Punt,
+;;        and critically-damped cursor/camera whip sling across any `InfiniteScale`!
+;; =============================================================================
+
+(defmodule GeodeScene
+
+  (defn copy-inf-pos! [dst src]
+    (do
+      (InfinitePos.set-ks!  dst @(InfinitePos.ks src))
+      (InfinitePos.set-xyz! dst @(InfinitePos.xyz src))))
+
+  ;; Orthonormalize `(fwd-io, up-io)` in-place (`0` roll drift) and return normalized `right` vector
+  (defn orthonormalize-nav-cam! [fwd-io up-io]
+    (let [f0 (Vector3.normalize fwd-io)
+          u0 (Vector3.normalize up-io)
+          rc (Vector3.cross &f0 &u0)
+          rm (Vector3.mag &rc)
+          rg (if (> rm 0.0001)
+               (Vector3.mul &rc (/ 1.0 rm))
+               (Vector3.normalize &(Vector3.cross &f0 &(Vector3.init 0.0 0.0 1.0))))
+          up (Vector3.normalize &(Vector3.cross &rg &f0))]
+      (do
+        (Vector3.set-x! fwd-io @(Vector3.x &f0))
+        (Vector3.set-y! fwd-io @(Vector3.y &f0))
+        (Vector3.set-z! fwd-io @(Vector3.z &f0))
+        (Vector3.set-x! up-io  @(Vector3.x &up))
+        (Vector3.set-y! up-io  @(Vector3.y &up))
+        (Vector3.set-z! up-io  @(Vector3.z &up))
+        rg)))
+
+  ;; HUD lock indicator code: `0 = OFF`, `1 = VEL LOCK (manual)`, `2 = AUTO-SOI`, `3 = MAG-BOOTS`
+  (defn nav-lock-hud-code [nav]
+    (if @(TmvNavState.mag-boots nav)
+      3
+      (if (< @(TmvNavState.frame-pid nav) 0)
+        0
+        (if @(TmvNavState.manual-lock nav)
+          1
+          2))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Velocity-Matching Auto-Lock (`(frame-pid, frame-inst)`)
+  ;; ---------------------------------------------------------------------------
+
+  ;; If `frame-inst >= 0` was fractured, despawned, or points to a child `TelescopingPlug`,
+  ;; remap seamlessly to the closest active rigid body in `frame-pid` (`0.0 m` camera jump!)
+  (defn remap-broken-frame-lock! [sc nav cam-pos]
+    (let [fpid  @(TmvNavState.frame-pid nav)
+          fiid0 @(TmvNavState.frame-inst nav)
+          pocks (TmblasWorld.pockets (GeodeScene.world sc))]
+      (if (or (< fpid 0) (>= fpid (Array.length pocks)))
+        (do
+          (TmvNavState.set-frame-pid! nav -1)
+          (TmvNavState.set-frame-inst! nav -1)
+          (TmvNavState.set-mag-boots! nav false))
+        (let [pock (Array.unsafe-nth pocks fpid)]
+          (if (not @(TmblasPocket.active pock))
+            (do
+              (TmvNavState.set-frame-pid! nav -1)
+              (TmvNavState.set-frame-inst! nav -1)
+              (TmvNavState.set-mag-boots! nav false))
+            (if (= fiid0 -2)
+              (when (not @(GeodeScene.dag-active sc))
+                (do
+                  (TmvNavState.set-frame-inst! nav -1)
+                  (TmvNavState.set-mag-boots! nav false)))
+              (when (>= fiid0 0)
+                (let [riid  (resolve-root-rigid-inst sc fpid fiid0)
+                      ents  (TlasIndex.entries (TmblasPocket.tlas pock))
+                      ne    (Array.length ents)
+                      idag  (if (= fpid @(GeodeScene.pock-macro sc)) @(GeodeScene.dag-inst-id sc) -99)
+                      ok?   (and (>= riid 0)
+                                 (and (< riid ne)
+                                      (and (/= riid idag)
+                                           (and @(TlasEntry.active (Array.unsafe-nth ents riid))
+                                                (< (find-fluid-parcel-idx sc fpid riid) 0)))))]
+                  (if ok?
+                    (when (/= riid fiid0)
+                      (do
+                        (TmvNavState.set-frame-inst! nav riid)
+                        (when (and @(TmvNavState.mag-boots nav) (= @(TmvNavState.mag-pid nav) fpid))
+                          (TmvNavState.set-mag-inst! nav riid))))
+                    ;; Locked instance despawned -> pick nearest surviving solid rigid body in `fpid`!
+                    (let [cam-loc   (TmblasWorld.world-pos->pocket-local pock cam-pos)
+                          best-iid  -1
+                          best-d2   (Double.pow 10.0 60.0)]
+                      (do
+                        (for [i 0 ne]
+                          (let [ent (Array.unsafe-nth ents i)]
+                            (when (and @(TlasEntry.active ent)
+                                       (and (/= i idag)
+                                            (and (not (is-plug-inst? sc fpid i))
+                                                 (and (< (find-fluid-parcel-idx sc fpid i) 0)
+                                                      (not (and (= @(TmvNavState.grab-pid nav) fpid)
+                                                                (= @(TmvNavState.grab-inst nav) i)))))))
+                              (let [di   (find-dyn-body-idx sc fpid i)
+                                    cpos (if (>= di 0)
+                                           @(BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di)))
+                                           @(TlasEntry.pos ent))
+                                    dv   (Vector3.sub &cpos &cam-loc)
+                                    d2   (Vector3.dot &dv &dv)]
+                                (when (< d2 best-d2)
+                                  (do
+                                    (set! best-d2 d2)
+                                    (set! best-iid i)))))))
+                        (TmvNavState.set-frame-inst! nav best-iid)
+                        (when @(TmvNavState.mag-boots nav)
+                          (if (>= best-iid 0)
+                            (TmvNavState.set-mag-inst! nav best-iid)
+                            (TmvNavState.set-mag-boots! nav false))))))))))))))
+
+  ;; Evaluate world-space `(InfinitePos, Quaternion)` of `(nav.frame-pid, nav.frame-inst)`.
+  ;; Uses `BlasRigidBody.com-pos` for `DynBody`s so tumbling induces `0.0` translational wobble in EVA!
+  (defn eval-frame-anchor! [sc nav cam-pos out-wpos out-wrot]
+    (do
+      (remap-broken-frame-lock! sc nav cam-pos)
+      (let [fpid  @(TmvNavState.frame-pid nav)
+            fiid  @(TmvNavState.frame-inst nav)
+            pocks (TmblasWorld.pockets (GeodeScene.world sc))]
+        (if (or (< fpid 0) (>= fpid (Array.length pocks)))
+          false
+          (let [pock (Array.unsafe-nth pocks fpid)]
+            (if (not @(TmblasPocket.active pock))
+              false
+              (let [prot @(TmblasPocket.rot pock)]
+                (if (= fiid -1)
+                  (let [anc @(TmblasPocket.anchor pock)]
+                    (do
+                      (copy-inf-pos! out-wpos &anc)
+                      (Quaternion.set-x! out-wrot @(Quaternion.x &prot))
+                      (Quaternion.set-y! out-wrot @(Quaternion.y &prot))
+                      (Quaternion.set-z! out-wrot @(Quaternion.z &prot))
+                      (Quaternion.set-w! out-wrot @(Quaternion.w &prot))
+                      true))
+                  (if (= fiid -2)
+                    (let [wpos (TmblasWorld.pocket-local->world-pos pock (GeodeScene.dag-pos sc))
+                          wrot (Quaternion.mul &prot (GeodeScene.dag-rot sc))]
+                      (do
+                        (copy-inf-pos! out-wpos &wpos)
+                        (Quaternion.set-x! out-wrot @(Quaternion.x &wrot))
+                        (Quaternion.set-y! out-wrot @(Quaternion.y &wrot))
+                        (Quaternion.set-z! out-wrot @(Quaternion.z &wrot))
+                        (Quaternion.set-w! out-wrot @(Quaternion.w &wrot))
+                        true))
+                    (let [ents (TlasIndex.entries (TmblasPocket.tlas pock))]
+                      (if (or (< fiid 0) (or (>= fiid (Array.length ents))
+                                             (not @(TlasEntry.active (Array.unsafe-nth ents fiid)))))
+                        false
+                        (let [di   (find-dyn-body-idx sc fpid fiid)
+                              lpos (if (>= di 0)
+                                     @(BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di)))
+                                     @(TlasEntry.pos (Array.unsafe-nth ents fiid)))
+                              lrot (if (>= di 0)
+                                     @(BlasRigidBody.rot (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di)))
+                                     @(TlasEntry.rot (Array.unsafe-nth ents fiid)))
+                              wpos (TmblasWorld.pocket-local->world-pos pock &lpos)
+                              wrot (Quaternion.mul &prot &lrot)]
+                          (do
+                            (copy-inf-pos! out-wpos &wpos)
+                            (Quaternion.set-x! out-wrot @(Quaternion.x &wrot))
+                            (Quaternion.set-y! out-wrot @(Quaternion.y &wrot))
+                            (Quaternion.set-z! out-wrot @(Quaternion.z &wrot))
+                            (Quaternion.set-w! out-wrot @(Quaternion.w &wrot))
+                            true)))))))))))))
+
+  ;; Automatic proximity Sphere-of-Influence (`SOI`) velocity-match latch & hysteresis release:
+  ;;   - Auto-latches onto nested co-moving child micro-pockets (`Vault`, `Astrolabe`) when zoomed inside them
+  ;;   - Auto-latches onto nearby moving `DynBody`s within `2.85 * half-diag` and releases cleanly past `5.60 * half-diag`
+  ;;   - Never auto-locks onto a body held by the Tractor Beam!
+  (defn update-auto-soi-lock! [sc nav cam-pos cam-scale]
+    (when (and @(TmvNavState.auto-lock-on nav)
+               (and (not @(TmvNavState.manual-lock nav))
+                    (not @(TmvNavState.mag-boots nav))))
+      (let [w        (GeodeScene.world sc)
+            pocks    (TmblasWorld.pockets w)
+            best-pid (best-pocket-for-pos-and-scale w cam-pos cam-scale)
+            bpock    (Array.unsafe-nth pocks best-pid)
+            gpid     @(TmvNavState.grab-pid nav)
+            giid     @(TmvNavState.grab-inst nav)]
+        (if (>= @(TmblasPocket.host-inst-id bpock) 0)
+          ;; Inside a co-moving nested child micro-pocket (`Vault` or `Astrolabe`): match the pocket frame!
+          (let [dlist    (GeodeScene.shards sc)
+                cam-loc  (TmblasWorld.world-pos->pocket-local bpock cam-pos)
+                near-iid -1
+                near-rat 1.0]
+            (do
+              (for [i 0 (Array.length dlist)]
+                (let [db (Array.unsafe-nth dlist i)]
+                  (when (= @(DynBody.pocket-id db) best-pid)
+                    (let [body (DynBody.body db)
+                          diid @(BlasRigidBody.inst-id body)]
+                      (when (not (and (= gpid best-pid) (= giid diid)))
+                        (let [hd   (max (* 4.0 @(BlasRigidBody.voxel-size body)) @(DynBody.half-diag db))
+                              dist (Vector3.mag &(Vector3.sub &cam-loc (BlasRigidBody.com-pos body)))
+                              rat  (/ dist (* 2.85 hd))]
+                          (when (< rat near-rat)
+                            (do
+                              (set! near-rat rat)
+                              (set! near-iid diid)))))))))
+              (TmvNavState.set-frame-pid! nav best-pid)
+              (TmvNavState.set-frame-inst! nav (if (>= near-iid 0) near-iid -1))))
+          ;; Macro / Grotto static pocket: check hysteresis on existing auto-locked `DynBody`, then scan nearby `DynBody`s!
+          (let [dlist    (GeodeScene.shards sc)
+                cam-loc  (TmblasWorld.world-pos->pocket-local bpock cam-pos)
+                cur-fpid @(TmvNavState.frame-pid nav)
+                cur-fiid @(TmvNavState.frame-inst nav)
+                keep-cur false
+                cur-rat  999.0]
+            (do
+              (when (and (= cur-fpid best-pid)
+                         (and (>= cur-fiid 0)
+                              (not (and (= gpid cur-fpid) (= giid cur-fiid)))))
+                (let [di (find-dyn-body-idx sc cur-fpid cur-fiid)]
+                  (when (>= di 0)
+                    (let [db   (Array.unsafe-nth dlist di)
+                          body (DynBody.body db)
+                          hd   (max (* 4.0 @(BlasRigidBody.voxel-size body)) @(DynBody.half-diag db))
+                          dist (Vector3.mag &(Vector3.sub &cam-loc (BlasRigidBody.com-pos body)))]
+                      (when (<= dist (* 5.60 hd))
+                        (do
+                          (set! keep-cur true)
+                          (set! cur-rat (/ dist (* 2.85 hd)))))))))
+              (let [best-iid (if keep-cur cur-fiid -1)
+                    best-rat (if keep-cur (min 1.0 cur-rat) 1.0)]
+                (do
+                  (for [i 0 (Array.length dlist)]
+                    (let [db (Array.unsafe-nth dlist i)]
+                      (when (and (= @(DynBody.pocket-id db) best-pid) @(DynBody.awake db))
+                        (let [body (DynBody.body db)
+                              diid @(BlasRigidBody.inst-id body)]
+                          (when (not (and (= gpid best-pid) (= giid diid)))
+                            (let [hd   (max (* 4.0 @(BlasRigidBody.voxel-size body)) @(DynBody.half-diag db))
+                                  dist (Vector3.mag &(Vector3.sub &cam-loc (BlasRigidBody.com-pos body)))
+                                  rat  (/ dist (* 2.85 hd))]
+                              (when (< rat (* 0.85 best-rat))
+                                (do
+                                  (set! best-rat rat)
+                                  (set! best-iid diid)))))))))
+                  (if (>= best-iid 0)
+                    (do
+                      (TmvNavState.set-frame-pid! nav best-pid)
+                      (TmvNavState.set-frame-inst! nav best-iid))
+                    (do
+                      (TmvNavState.set-frame-pid! nav -1)
+                      (TmvNavState.set-frame-inst! nav -1)))))))))))
+
+  ;; Apply post-`step-orbits!` reference frame transport to camera:
+  ;;   - Mag-Boots (or co-moving child pocket frame): Full 6-DOF translation + rotation (`cam-pos`, `cam-fwd`, `cam-up`, `mag-heading`)
+  ;;   - EVA Velocity Match (`mag-boots == false` on a rigid body): Pure CoM translation (`0.0` camera spin!)
+  (defn apply-frame-transport! [sc nav old-ok? old-wpos old-wrot cam-pos-io cam-fwd-io cam-up-io cam-scale]
+    (when old-ok?
+      (let [new-wpos (InfinitePos.zero)
+            new-wrot (Quaternion.identity)]
+        (when (eval-frame-anchor! sc nav cam-pos-io &new-wpos &new-wrot)
+          (let [fpid      @(TmvNavState.frame-pid nav)
+                fiid      @(TmvNavState.frame-inst nav)
+                pock      (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) fpid)
+                full-rot? (or @(TmvNavState.mag-boots nav)
+                              (and (= fiid -1) (>= @(TmblasPocket.host-inst-id pock) 0)))]
+            (if full-rot?
+              (let [old-inv (Quaternion.conjugate old-wrot)
+                    d-wrot  (Quaternion.normalize &(Quaternion.mul &new-wrot &old-inv))
+                    rel-cam (InfinitePos.rebase-delta cam-pos-io old-wpos cam-scale)
+                    rot-cam (Quaternion.rotate &d-wrot &rel-cam)
+                    new-cam (InfinitePos.add-scaled &new-wpos &rot-cam cam-scale)
+                    nfwd    (Quaternion.rotate &d-wrot cam-fwd-io)
+                    nup     (Quaternion.rotate &d-wrot cam-up-io)
+                    nmup    (Vector3.normalize &(Quaternion.rotate &d-wrot (TmvNavState.mag-up nav)))
+                    nhead   (Quaternion.rotate &d-wrot (TmvNavState.mag-heading nav))]
+                (do
+                  (copy-inf-pos! cam-pos-io &new-cam)
+                  (Vector3.set-x! cam-fwd-io @(Vector3.x &nfwd))
+                  (Vector3.set-y! cam-fwd-io @(Vector3.y &nfwd))
+                  (Vector3.set-z! cam-fwd-io @(Vector3.z &nfwd))
+                  (Vector3.set-x! cam-up-io  @(Vector3.x &nup))
+                  (Vector3.set-y! cam-up-io  @(Vector3.y &nup))
+                  (Vector3.set-z! cam-up-io  @(Vector3.z &nup))
+                  (ignore (orthonormalize-nav-cam! cam-fwd-io cam-up-io))
+                  (TmvNavState.set-mag-up! nav nmup)
+                  (TmvNavState.set-mag-heading! nav nhead)))
+              ;; EVA Velocity Matching: Pure CoM translational co-movement (`0.0` tumbling camera spin!)
+              (let [d-pos   (InfinitePos.rebase-delta &new-wpos old-wpos cam-scale)
+                    new-cam (InfinitePos.add-scaled cam-pos-io &d-pos cam-scale)]
+                (copy-inf-pos! cam-pos-io &new-cam))))))))
+
+  ;; `F` Key / `cmd 6`: Target-aware Velocity-Matching Lock / SOI Pop-Up / Toggle Auto-SOI!
+  (defn toggle-velocity-lock-ray! [sc nav cam-pos ray-dir cam-scale]
+    (let [nrd   (Vector3.normalize ray-dir)
+          shit  (TmblasWorld.raycast-pyramids
+                  (GeodeScene.world sc) (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
+                  cam-pos &nrd cam-scale 2000000.0 -14.0 20.0 TLAS_LAYER_MATTER)
+          t-sol (if @(TmblasMultiscaleHit.hit &shit) @(TmblasMultiscaleHit.t-ray-scale &shit) 2000000.0)
+          mloc  (Vector3.zero)
+          mnrm  (Vector3.init 0.0 1.0 0.0)
+          t-mng (raycast-menger-for-atmos sc cam-pos &nrd cam-scale t-sol &mloc &mnrm)
+          hpid  (if (> t-mng 0.0)
+                  @(GeodeScene.pock-macro sc)
+                  (if @(TmblasMultiscaleHit.hit &shit) @(TmblasMultiscaleHit.pocket-id &shit) -1))
+          hiid  (if (> t-mng 0.0)
+                  -2
+                  (if @(TmblasMultiscaleHit.hit &shit)
+                    (resolve-root-rigid-inst sc hpid @(TmblasMultiscaleHit.inst-id &shit))
+                    -1))
+          held? (and (>= hpid 0) (and (= hpid @(TmvNavState.grab-pid nav)) (= hiid @(TmvNavState.grab-inst nav))))]
+      (if (and (>= hpid 0)
+               (and (not held?)
+                    (or (not @(TmvNavState.manual-lock nav))
+                        (or (/= hpid @(TmvNavState.frame-pid nav))
+                            (/= hiid @(TmvNavState.frame-inst nav))))))
+        (do
+          (TmvNavState.set-frame-pid! nav hpid)
+          (TmvNavState.set-frame-inst! nav hiid)
+          (TmvNavState.set-manual-lock! nav true)
+          (TmvNavState.set-auto-lock-on! nav true)
+          true)
+        ;; Pressed `F` again on same target or open sky -> pop up 1 SOI pocket tier or toggle off/auto-SOI!
+        (let [cur-fpid @(TmvNavState.frame-pid nav)
+              cur-fiid @(TmvNavState.frame-inst nav)
+              pocks    (TmblasWorld.pockets (GeodeScene.world sc))]
+          (do
+            (TmvNavState.set-mag-boots! nav false)
+            (TmvNavState.set-mag-grounded! nav false)
+            (if (and (>= cur-fpid 0) (< cur-fpid (Array.length pocks)))
+              (let [pock    (Array.unsafe-nth pocks cur-fpid)
+                    par-pid @(TmblasPocket.parent-pocket pock)
+                    hst-iid @(TmblasPocket.host-inst-id pock)]
+                (if (and (>= par-pid 0) (/= cur-fiid -1))
+                  ;; Tier pop 1: Body inside nested child pocket -> Child pocket frame
+                  (do
+                    (TmvNavState.set-frame-inst! nav -1)
+                    (TmvNavState.set-manual-lock! nav true)
+                    true)
+                  (if (and (>= par-pid 0) (>= hst-iid 0))
+                    ;; Tier pop 2: Child pocket frame -> Parent host body (`Vault -> Shard #0`, `Astrolabe -> Vault`)
+                    (do
+                      (TmvNavState.set-frame-pid! nav par-pid)
+                      (TmvNavState.set-frame-inst! nav hst-iid)
+                      (TmvNavState.set-manual-lock! nav true)
+                      true)
+                    ;; Top tier -> Unlock completely (`auto-lock-on = false` until next `F`)!
+                    (do
+                      (TmvNavState.set-frame-pid! nav -1)
+                      (TmvNavState.set-frame-inst! nav -1)
+                      (TmvNavState.set-manual-lock! nav false)
+                      (TmvNavState.set-auto-lock-on! nav false)
+                      false))))
+              ;; Currently unlocked -> toggle `auto-lock-on` back on!
+              (let [next-auto (not @(TmvNavState.auto-lock-on nav))]
+                (do
+                  (TmvNavState.set-auto-lock-on! nav next-auto)
+                  (TmvNavState.set-manual-lock! nav false)
+                  next-auto))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Mag-Boots Planetary / Cavern / Hull / `HashDag64` Menger Walk
+  ;; ---------------------------------------------------------------------------
+
+  ;; Raycast all walkable solid surfaces (`PyramidBlas64` hulls/caverns + `HashDag64` Menger, skipping held Tractor body);
+  ;; writes `[hit-pid, root-iid]` into `out-id2`, world hit pos into `out-wpos`, world normal into `out-wnrm`,
+  ;; and returns `t-cam > 0.0` (in `cam-scale` units) or `-1.0`!
+  (defn raycast-walkable-surface [sc nav origin dir cam-scale max-t-cam out-id2 out-wpos out-wnrm]
+    (let [nrd   (Vector3.normalize dir)
+          shit  (TmblasWorld.raycast-pyramids
+                  (GeodeScene.world sc) (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
+                  origin &nrd cam-scale max-t-cam -14.0 20.0 TLAS_LAYER_MATTER)
+          s-ok? (if (not @(TmblasMultiscaleHit.hit &shit))
+                  false
+                  (let [spid @(TmblasMultiscaleHit.pocket-id &shit)
+                        siid (resolve-root-rigid-inst sc spid @(TmblasMultiscaleHit.inst-id &shit))]
+                    (not (and (= spid @(TmvNavState.grab-pid nav)) (= siid @(TmvNavState.grab-inst nav))))))
+          t-sol (if s-ok? @(TmblasMultiscaleHit.t-ray-scale &shit) (+ max-t-cam 1.0))
+          mloc  (Vector3.zero)
+          mnrm  (Vector3.init 0.0 1.0 0.0)
+          t-mng (raycast-menger-for-atmos sc origin &nrd cam-scale (min max-t-cam t-sol) &mloc &mnrm)]
+      (if (> t-mng 0.0)
+        (let [pmac @(GeodeScene.pock-macro sc)
+              pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pmac)
+              wpos (TmblasWorld.pocket-local->world-pos pock &mloc)
+              wnrm (Vector3.normalize &(Quaternion.rotate (TmblasPocket.rot pock) &mnrm))]
+          (do
+            (Array.aset! out-id2 0 pmac)
+            (Array.aset! out-id2 1 -2)
+            (copy-inf-pos! out-wpos &wpos)
+            (Vector3.set-x! out-wnrm @(Vector3.x &wnrm))
+            (Vector3.set-y! out-wnrm @(Vector3.y &wnrm))
+            (Vector3.set-z! out-wnrm @(Vector3.z &wnrm))
+            t-mng))
+        (if s-ok?
+          (let [spid @(TmblasMultiscaleHit.pocket-id &shit)
+                siid (resolve-root-rigid-inst sc spid @(TmblasMultiscaleHit.inst-id &shit))
+                wpos @(TmblasMultiscaleHit.world-pos &shit)
+                wnrm (Vector3.normalize (TmblasMultiscaleHit.world-norm &shit))]
+            (do
+              (Array.aset! out-id2 0 spid)
+              (Array.aset! out-id2 1 siid)
+              (copy-inf-pos! out-wpos &wpos)
+              (Vector3.set-x! out-wnrm @(Vector3.x &wnrm))
+              (Vector3.set-y! out-wnrm @(Vector3.y &wnrm))
+              (Vector3.set-z! out-wnrm @(Vector3.z &wnrm))
+              t-sol))
+          -1.0))))
+
+  ;; Engage or disengage Mag-Boots (`Tab` / `Shift+F` / `cmd 27`)!
+  ;; Probes underfoot (`-cam-up`) first, then forward aim ray (`ray-dir`), then 6 cardinal directions within `20 * cam-scale`.
+  (defn toggle-mag-boots! [sc nav cam-pos-io cam-fwd-io cam-up-io ray-dir cam-scale]
+    (if @(TmvNavState.mag-boots nav)
+      (do
+        (TmvNavState.set-mag-boots! nav false)
+        (TmvNavState.set-mag-grounded! nav false)
+        (TmvNavState.set-mag-vy! nav 0.0)
+        (TmvNavState.set-manual-lock! nav false)
+        false)
+      (let [down-d (Vector3.mul cam-up-io -1.0)
+            id2    [-1 -1]
+            hwpos  (InfinitePos.zero)
+            hwnrm  (Vector3.init 0.0 1.0 0.0)
+            t0     (raycast-walkable-surface sc nav cam-pos-io &down-d cam-scale 14.0 &id2 &hwpos &hwnrm)
+            t1     (if (> t0 0.0)
+                     t0
+                     (raycast-walkable-surface sc nav cam-pos-io ray-dir cam-scale 24.0 &id2 &hwpos &hwnrm))
+            t-hit  t1]
+        (do
+          (when (<= t-hit 0.0)
+            (let [dirs [(Vector3.init 0.0 -1.0 0.0) (Vector3.init 0.0 1.0 0.0)
+                        (Vector3.init 1.0 0.0 0.0)  (Vector3.init -1.0 0.0 0.0)
+                        (Vector3.init 0.0 0.0 1.0)  (Vector3.init 0.0 0.0 -1.0)]
+                  best 25.0]
+              (for [di 0 6]
+                (let [cid2 [-1 -1]
+                      cw   (InfinitePos.zero)
+                      cn   (Vector3.init 0.0 1.0 0.0)
+                      tc   (raycast-walkable-surface
+                             sc nav cam-pos-io (Array.unsafe-nth &dirs di) cam-scale 18.0 &cid2 &cw &cn)]
+                  (when (and (> tc 0.0) (< tc best))
+                    (do
+                      (set! best tc)
+                      (set! t-hit tc)
+                      (Array.aset! &id2 0 @(Array.unsafe-nth &cid2 0))
+                      (Array.aset! &id2 1 @(Array.unsafe-nth &cid2 1))
+                      (set! hwpos cw)
+                      (set! hwnrm cn)))))))
+          (if (<= t-hit 0.0)
+            false
+            (let [hpid   @(Array.unsafe-nth &id2 0)
+                  hiid   @(Array.unsafe-nth &id2 1)
+                  up-n   (Vector3.normalize &hwnrm)
+                  f-cur  (Vector3.normalize cam-fwd-io)
+                  sin-p  (Double.clamp -0.96 0.96 (Vector3.dot &f-cur &up-n))
+                  f-tan  (Vector3.sub &f-cur &(Vector3.mul &up-n sin-p))
+                  tm     (Vector3.mag &f-tan)
+                  head0  (if (> tm 0.001)
+                           (Vector3.mul &f-tan (/ 1.0 tm))
+                           (let [alt (Vector3.cross &up-n &(Vector3.init 0.0 0.0 1.0))]
+                             (if (> (Vector3.mag &alt) 0.01)
+                               (Vector3.normalize &alt)
+                               (Vector3.normalize &(Vector3.cross &up-n &(Vector3.init 1.0 0.0 0.0))))))
+                  pitch0 (Double.clamp -1.35 1.35 (Double.asin sin-p))
+                  f-new  (Vector3.normalize &(Vector3.add &(Vector3.mul &head0 (Double.cos pitch0))
+                                                          &(Vector3.mul &up-n  (Double.sin pitch0))))
+                  u-cam  (Vector3.normalize &(Vector3.sub &(Vector3.mul &up-n  (Double.cos pitch0))
+                                                          &(Vector3.mul &head0 (Double.sin pitch0))))
+                  snap?  (<= t-hit 12.0)
+                  npos   (if snap?
+                           (InfinitePos.add-scaled &hwpos &(Vector3.mul &up-n 2.15) cam-scale)
+                           @cam-pos-io)]
+              (do
+                (TmvNavState.set-mag-boots! nav true)
+                (TmvNavState.set-mag-pid! nav hpid)
+                (TmvNavState.set-mag-inst! nav hiid)
+                (TmvNavState.set-mag-up! nav (Vector3.copy &up-n))
+                (TmvNavState.set-mag-heading! nav head0)
+                (TmvNavState.set-mag-pitch! nav pitch0)
+                (TmvNavState.set-mag-vy! nav (if snap? 0.0 -6.0))
+                (TmvNavState.set-mag-grounded! nav snap?)
+                (TmvNavState.set-frame-pid! nav hpid)
+                (TmvNavState.set-frame-inst! nav hiid)
+                (TmvNavState.set-manual-lock! nav true)
+                (copy-inf-pos! cam-pos-io &npos)
+                (Vector3.set-x! cam-fwd-io @(Vector3.x &f-new))
+                (Vector3.set-y! cam-fwd-io @(Vector3.y &f-new))
+                (Vector3.set-z! cam-fwd-io @(Vector3.z &f-new))
+                (Vector3.set-x! cam-up-io  @(Vector3.x &u-cam))
+                (Vector3.set-y! cam-up-io  @(Vector3.y &u-cam))
+                (Vector3.set-z! cam-up-io  @(Vector3.z &u-cam))
+                (ignore (orthonormalize-nav-cam! cam-fwd-io cam-up-io))
+                true)))))))
+
+  ;; Step 1 frame of Mag-Boots surface walking (`WASD` tangent stride, `Space` jump, smooth `sdf_q8` surface-normal
+  ;; parallel transport, wall-climb / slide, and local gravity ground clamp); returns camera velocity in `cam-scale / s`!
+  (defn step-mag-boots-walk! [sc nav cam-pos-io cam-fwd-io cam-up-io cam-scale
+                              dx-m dy-m mv-f mv-r jump-pressed? boost? dt]
+    (let [old-pos  @cam-pos-io
+          eye-h    2.15
+          cur-up0  (Vector3.normalize (TmvNavState.mag-up nav))
+          down0    (Vector3.mul &cur-up0 -1.0)
+          probe-o  (InfinitePos.add-scaled cam-pos-io &(Vector3.mul &cur-up0 0.70) cam-scale)
+          id2      [-1 -1]
+          hwpos    (InfinitePos.zero)
+          hwnrm    (Vector3.copy &cur-up0)
+          reach    (if @(TmvNavState.mag-grounded nav) 5.20 3.40)
+          t-raw    (raycast-walkable-surface sc nav &probe-o &down0 cam-scale reach &id2 &hwpos &hwnrm)
+          d-down   (if (> t-raw 0.0) (- t-raw 0.70) -1.0)
+          up-tgt   (Vector3.copy &cur-up0)]
+      (do
+        ;; 1. Update host & blend underfoot surface normal smoothly (`0` voxel facet pop!)
+        (when (and (> t-raw 0.0) (> (Vector3.dot &hwnrm &cur-up0) -0.25))
+          (let [hpid @(Array.unsafe-nth &id2 0)
+                hiid @(Array.unsafe-nth &id2 1)]
+            (when (or @(TmvNavState.mag-grounded nav) (<= @(TmvNavState.mag-vy nav) 0.0))
+              (do
+                (set! up-tgt (Vector3.normalize &hwnrm))
+                (TmvNavState.set-mag-pid! nav hpid)
+                (TmvNavState.set-mag-inst! nav hiid)
+                (TmvNavState.set-frame-pid! nav hpid)
+                (TmvNavState.set-frame-inst! nav hiid)))))
+
+        ;; 2. Parallel-transport `mag-heading` onto current tangent plane & apply mouse-look (`dx-m`, `dy-m`)
+        (let [alpha-u (- 1.0 (Double.exp (* -15.0 dt)))
+              up-mix  (Vector3.normalize &(Vector3.add &(Vector3.mul &cur-up0 (- 1.0 alpha-u))
+                                                       &(Vector3.mul &up-tgt  alpha-u)))
+              h-old   @(TmvNavState.mag-heading nav)
+              h-p0    (Vector3.sub &h-old &(Vector3.mul &up-mix (Vector3.dot &h-old &up-mix)))
+              hm0     (Vector3.mag &h-p0)
+              h0      (if (> hm0 0.001)
+                        (Vector3.mul &h-p0 (/ 1.0 hm0))
+                        (let [alt (Vector3.cross &up-mix &(Vector3.init 0.0 0.0 1.0))]
+                          (if (> (Vector3.mag &alt) 0.01)
+                            (Vector3.normalize &alt)
+                            (Vector3.normalize &(Vector3.cross &up-mix &(Vector3.init 1.0 0.0 0.0))))))
+              q-yaw   (Quaternion.from-axis-angle (Vector3.copy &up-mix) (* (- 0.0 dx-m) 0.0024))
+              h1      (Vector3.normalize &(Quaternion.rotate &q-yaw &h0))
+              pitch1  (Double.clamp -1.48 1.48 (- @(TmvNavState.mag-pitch nav) (* dy-m 0.0024)))
+              rgt1    (Vector3.normalize &(Vector3.cross &h1 &up-mix))
+              mv-len  (Double.sqrt (+ (* mv-f mv-f) (* mv-r mv-r)))
+              up-fin  (Vector3.copy &up-mix)]
+          (do
+            ;; 3. Tangential `WASD` stride + forward-feeler curvature anticipation & wall collision / spider-climb!
+            (when (> mv-len 0.01)
+              (let [wdir0 (Vector3.normalize &(Vector3.add &(Vector3.mul &h1 mv-f) &(Vector3.mul &rgt1 mv-r)))
+                    wspd  (* (* 15.0 (if boost? 2.35 1.0)) (min 1.0 mv-len))
+                    stepd (* wspd dt)
+                    wid2  [-1 -1]
+                    wwpos (InfinitePos.zero)
+                    wwnrm (Vector3.copy &up-fin)
+                    twall (raycast-walkable-surface
+                            sc nav cam-pos-io &wdir0 cam-scale (+ 1.05 stepd) &wid2 &wwpos &wwnrm)]
+                (if (and (> twall 0.0) (< twall (+ 0.95 stepd)))
+                  ;; Stepping into a curved cavern wall / Menger pillar -> tilt boots smoothly onto the wall!
+                  (let [w-alpha (- 1.0 (Double.exp (* -10.0 dt)))
+                        up-w    (Vector3.normalize &(Vector3.add &(Vector3.mul &up-fin (- 1.0 w-alpha))
+                                                                 &(Vector3.mul &wwnrm w-alpha)))
+                        slide0  (Vector3.sub &wdir0 &(Vector3.mul &wwnrm (Vector3.dot &wdir0 &wwnrm)))
+                        sm      (Vector3.mag &slide0)]
+                    (do
+                      (set! up-fin up-w)
+                      (TmvNavState.set-mag-pid! nav @(Array.unsafe-nth &wid2 0))
+                      (TmvNavState.set-mag-inst! nav @(Array.unsafe-nth &wid2 1))
+                      (TmvNavState.set-frame-pid! nav @(Array.unsafe-nth &wid2 0))
+                      (TmvNavState.set-frame-inst! nav @(Array.unsafe-nth &wid2 1))
+                      (when (> sm 0.01)
+                        (let [sstep (Vector3.mul &slide0 (/ (* stepd 0.75) sm))
+                              p1    (InfinitePos.add-scaled cam-pos-io &sstep cam-scale)]
+                          (copy-inf-pos! cam-pos-io &p1)))))
+                  ;; Open stride + forward-downward horizon feeler (`walks around convex asteroids without flying off!`)
+                  (let [p1     (InfinitePos.add-scaled cam-pos-io &(Vector3.mul &wdir0 stepd) cam-scale)
+                        feel-d (Vector3.normalize &(Vector3.add &(Vector3.mul &up-fin -1.0) &(Vector3.mul &wdir0 0.52)))
+                        fid2   [-1 -1]
+                        fwpos  (InfinitePos.zero)
+                        fwnrm  (Vector3.copy &up-fin)
+                        tfeel  (raycast-walkable-surface sc nav &p1 &feel-d cam-scale 4.4 &fid2 &fwpos &fwnrm)]
+                    (do
+                      (copy-inf-pos! cam-pos-io &p1)
+                      (when (and (> tfeel 0.0) (> (Vector3.dot &fwnrm &up-fin) 0.10))
+                        (let [fa (- 1.0 (Double.exp (* -10.0 dt)))]
+                          (set! up-fin
+                            (Vector3.normalize &(Vector3.add &(Vector3.mul &up-fin (- 1.0 fa))
+                                                             &(Vector3.mul &fwnrm  fa)))))))))))
+
+            ;; 4. Vertical Jump (`Space`) + Local Gravity Fall + Ground Clamp (`eye_h = 2.15 * cam_scale`)
+            (let [vy0 (if (and jump-pressed? @(TmvNavState.mag-grounded nav))
+                        13.5
+                        @(TmvNavState.mag-vy nav))]
+              (if (and jump-pressed? @(TmvNavState.mag-grounded nav))
+                (let [p-jmp (InfinitePos.add-scaled cam-pos-io &(Vector3.mul &up-fin (* vy0 dt)) cam-scale)]
+                  (do
+                    (TmvNavState.set-mag-grounded! nav false)
+                    (TmvNavState.set-mag-vy! nav vy0)
+                    (copy-inf-pos! cam-pos-io &p-jmp)))
+                ;; Re-probe underfoot after horizontal stride for crisp terrain-following height clamp!
+                (let [down2   (Vector3.mul &up-fin -1.0)
+                      po2     (InfinitePos.add-scaled cam-pos-io &(Vector3.mul &up-fin 0.70) cam-scale)
+                      gid2    [-1 -1]
+                      gwpos   (InfinitePos.zero)
+                      gwnrm   (Vector3.copy &up-fin)
+                      t-gnd   (raycast-walkable-surface sc nav &po2 &down2 cam-scale 5.4 &gid2 &gwpos &gwnrm)
+                      d-gnd   (if (> t-gnd 0.0) (- t-gnd 0.70) -1.0)
+                      vy1     (max -38.0 (- vy0 (* 28.0 dt)))
+                      dy-u    (* vy1 dt)
+                      lim-h   (if @(TmvNavState.mag-grounded nav) (+ eye-h 1.35) (+ eye-h 0.22))
+                      clamp?  (and (> t-gnd 0.0)
+                                   (and (<= vy0 0.0)
+                                        (or (<= d-gnd lim-h) (<= (+ d-gnd dy-u) lim-h))))]
+                  (if clamp?
+                    (let [err-h  (- eye-h d-gnd)
+                          corr-h (if @(TmvNavState.mag-grounded nav)
+                                   (* err-h (- 1.0 (Double.exp (* -24.0 dt))))
+                                   err-h)
+                          p-clmp (InfinitePos.add-scaled cam-pos-io &(Vector3.mul &up-fin corr-h) cam-scale)]
+                      (do
+                        (TmvNavState.set-mag-grounded! nav true)
+                        (TmvNavState.set-mag-vy! nav 0.0)
+                        (copy-inf-pos! cam-pos-io &p-clmp)))
+                    ;; Airborne: accelerate downward along `-up-fin`
+                    (let [p-air (InfinitePos.add-scaled cam-pos-io &(Vector3.mul &up-fin dy-u) cam-scale)]
+                      (do
+                        (TmvNavState.set-mag-grounded! nav false)
+                        (TmvNavState.set-mag-vy! nav vy1)
+                        (copy-inf-pos! cam-pos-io &p-air)))))))
+
+            ;; 5. Finalize pole-free `(mag-up, mag-heading, cam-fwd, cam-up)` without look-pitch feedback into `mag-up`!
+            (let [h-f0  (Vector3.sub &h1 &(Vector3.mul &up-fin (Vector3.dot &h1 &up-fin)))
+                  hfm   (Vector3.mag &h-f0)
+                  h-fin (if (> hfm 0.001) (Vector3.mul &h-f0 (/ 1.0 hfm)) (Vector3.copy &h1))
+                  f-fin (Vector3.normalize &(Vector3.add &(Vector3.mul &h-fin  (Double.cos pitch1))
+                                                         &(Vector3.mul &up-fin (Double.sin pitch1))))
+                  u-cam (Vector3.normalize &(Vector3.sub &(Vector3.mul &up-fin (Double.cos pitch1))
+                                                         &(Vector3.mul &h-fin  (Double.sin pitch1))))]
+              (do
+                (TmvNavState.set-mag-up! nav (Vector3.copy &up-fin))
+                (TmvNavState.set-mag-heading! nav h-fin)
+                (TmvNavState.set-mag-pitch! nav pitch1)
+                (Vector3.set-x! cam-fwd-io @(Vector3.x &f-fin))
+                (Vector3.set-y! cam-fwd-io @(Vector3.y &f-fin))
+                (Vector3.set-z! cam-fwd-io @(Vector3.z &f-fin))
+                (Vector3.set-x! cam-up-io  @(Vector3.x &u-cam))
+                (Vector3.set-y! cam-up-io  @(Vector3.y &u-cam))
+                (Vector3.set-z! cam-up-io  @(Vector3.z &u-cam))
+                (ignore (orthonormalize-nav-cam! cam-fwd-io cam-up-io))
+                (ignore d-down)
+                (Vector3.mul &(InfinitePos.rebase-delta cam-pos-io &old-pos cam-scale)
+                             (/ 1.0 (max 0.001 dt))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Scale-Invariant 6-DOF Tractor / Smoosh Beam (`Tool 10` / `;` / MMB)
+  ;; ---------------------------------------------------------------------------
+
+  (defn tractor-active? [nav]
+    (and (>= @(TmvNavState.grab-pid nav) 0) (>= @(TmvNavState.grab-inst nav) 0)))
+
+  (defn tractor-release! [nav]
+    (do
+      (TmvNavState.set-grab-pid! nav -1)
+      (TmvNavState.set-grab-inst! nav -1)))
+
+  ;; Latch Tractor Beam onto aimed 6-DOF `DynBody` (resolving any `TelescopingPlug` to root `DynBody`,
+  ;; occluded by closer Menger pillars, and auto-unlocking velocity lock if camera was locked to that same body!)
+  (defn tractor-grab-ray! [sc nav cam-pos cam-fwd cam-up ray-dir cam-scale]
+    (let [nrd   (Vector3.normalize ray-dir)
+          shit  (TmblasWorld.raycast-pyramids
+                  (GeodeScene.world sc) (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
+                  cam-pos &nrd cam-scale 220.0 -14.0 20.0 TLAS_LAYER_MATTER)
+          t-sol (if @(TmblasMultiscaleHit.hit &shit) @(TmblasMultiscaleHit.t-ray-scale &shit) 250.0)
+          mloc  (Vector3.zero)
+          mnrm  (Vector3.init 0.0 1.0 0.0)
+          t-mng (raycast-menger-for-atmos sc cam-pos &nrd cam-scale t-sol &mloc &mnrm)]
+      (if (or (> t-mng 0.0) (not @(TmblasMultiscaleHit.hit &shit)))
+        false
+        (let [pid @(TmblasMultiscaleHit.pocket-id &shit)
+              iid (resolve-root-rigid-inst sc pid @(TmblasMultiscaleHit.inst-id &shit))
+              di  (find-dyn-body-idx sc pid iid)]
+          (if (< di 0)
+            false
+            (let [pock   (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                  db     (Array.unsafe-nth (GeodeScene.shards sc) di)
+                  body   (DynBody.body db)
+                  com-w  (TmblasWorld.pocket-local->world-pos pock (BlasRigidBody.com-pos body))
+                  rel-c  (InfinitePos.rebase-delta &com-w cam-pos cam-scale)
+                  g-dist (Double.clamp 2.0 220.0 (Vector3.dot &rel-c &nrd))
+                  perp   (Vector3.sub &rel-c &(Vector3.mul &nrd g-dist))
+                  nfwd   (Vector3.normalize cam-fwd)
+                  nup    (Vector3.normalize cam-up)
+                  nrgt   (Vector3.normalize &(Vector3.cross &nfwd &nup))
+                  goff   (Vector3.init (Vector3.dot &perp &nrgt)
+                                       (Vector3.dot &perp &nup)
+                                       (Vector3.dot &perp &nfwd))]
+              (do
+                ;; Never allow camera velocity-lock / Mag-Boots to surf on the object being carried!
+                (when (and (= @(TmvNavState.frame-pid nav) pid) (= @(TmvNavState.frame-inst nav) iid))
+                  (do
+                    (TmvNavState.set-mag-boots! nav false)
+                    (TmvNavState.set-mag-grounded! nav false)
+                    (TmvNavState.set-manual-lock! nav false)
+                    (TmvNavState.set-frame-pid! nav -1)
+                    (TmvNavState.set-frame-inst! nav -1)))
+                (DynBody.set-awake! db true)
+                (DynBody.set-calm-ticks! db 0)
+                (TmvNavState.set-grab-pid! nav pid)
+                (TmvNavState.set-grab-inst! nav iid)
+                (TmvNavState.set-grab-dist! nav g-dist)
+                (TmvNavState.set-grab-off! nav goff)
+                (TmvNavState.set-prev-rd! nav nrd)
+                true)))))))
+
+  ;; Scroll wheel while holding a `DynBody` reels `grab-dist` in/out (`returns true` when consumed!)
+  (defn tractor-reel-scroll! [nav scroll-y]
+    (if (not (tractor-active? nav))
+      false
+      (do
+        (when (> (Double.abs scroll-y) 0.0001)
+          (TmvNavState.set-grab-dist! nav
+            (Double.clamp 1.8 240.0 (* @(TmvNavState.grab-dist nav) (Double.exp (* scroll-y 0.14))))))
+        true)))
+
+  ;; Mid-air `[` / `]` Scalar Beam resize directly on the held `DynBody`!
+  (defn tractor-scale-held! [sc nav factor]
+    (if (not (tractor-active? nav))
+      false
+      (let [gpid @(TmvNavState.grab-pid nav)
+            giid @(TmvNavState.grab-inst nav)]
+        (if (< (find-dyn-body-idx sc gpid giid) 0)
+          (do (tractor-release! nav) false)
+          (let [ok? (scale-contraption-or-instance! sc gpid giid factor)]
+            (do
+              (when ok?
+                (let [s-c (Double.clamp 0.50 2.00 factor)]
+                  (do
+                    (TmvNavState.set-grab-off! nav (Vector3.mul (TmvNavState.grab-off nav) s-c))
+                    (when (> s-c 1.0)
+                      (TmvNavState.set-grab-dist! nav
+                        (min 240.0 (* @(TmvNavState.grab-dist nav) (+ 1.0 (* 0.35 (- s-c 1.0))))))))))
+              ok?))))))
+
+  ;; RMB Gravity-Gun Punt: launches held `DynBody` at high speed along `ray-dir` (or kicks aimed object if none held)!
+  (defn tractor-punt-ray! [sc nav cam-pos ray-dir cam-scale]
+    (if (not (tractor-active? nav))
+      (force-kick-ray! sc cam-pos ray-dir cam-scale)
+      (let [gpid @(TmvNavState.grab-pid nav)
+            giid @(TmvNavState.grab-inst nav)
+            di   (find-dyn-body-idx sc gpid giid)]
+        (do
+          (tractor-release! nav)
+          (if (< di 0)
+            false
+            (let [pock  (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) gpid)
+                  s-rat (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock))
+                  v-scl (launcher-vel-scale sc s-rat)
+                  nrd   (Vector3.normalize ray-dir)
+                  l-dir (Vector3.normalize &(Quaternion.rotate (TmblasPocket.inv-rot pock) &nrd))
+                  db    (Array.unsafe-nth (GeodeScene.shards sc) di)
+                  body  (DynBody.body db)
+                  v-add (Vector3.mul &l-dir (* 42.0 v-scl))]
+              (do
+                (DynBody.set-awake! db true)
+                (DynBody.set-calm-ticks! db 0)
+                (DynBody.set-is-projectile! db true)
+                (BlasRigidBody.set-vel! body (Vector3.add (BlasRigidBody.vel body) &v-add))
+                (wake-fluids-and-bodies-near! sc gpid (BlasRigidBody.com-pos body) (* 3.0 @(DynBody.half-diag db)))
+                true)))))))
+
+  ;; Critically-damped scale-invariant 6-DOF Tractor chase + cursor/camera whip tangential sling!
+  (defn tractor-step! [sc nav cam-pos cam-fwd cam-up ray-dir cam-vel-camscale cam-scale dt]
+    (if (not (tractor-active? nav))
+      false
+      (let [gpid @(TmvNavState.grab-pid nav)
+            giid @(TmvNavState.grab-inst nav)
+            di   (find-dyn-body-idx sc gpid giid)]
+        (if (< di 0)
+          (do
+            (tractor-release! nav)
+            false)
+          (let [pock   (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) gpid)
+                s-rat  (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock))
+                pts    (max 0.05 (pocket-time-scale sc gpid))
+                nrd    (Vector3.normalize ray-dir)
+                nfwd   (Vector3.normalize cam-fwd)
+                nup    (Vector3.normalize cam-up)
+                nrgt   (Vector3.normalize &(Vector3.cross &nfwd &nup))
+                goff   (TmvNavState.grab-off nav)
+                w-off  (Vector3.add &(Vector3.mul &nrgt @(Vector3.x goff))
+                                    &(Vector3.add &(Vector3.mul &nup  @(Vector3.y goff))
+                                                  &(Vector3.mul &nfwd @(Vector3.z goff))))
+                t-rel  (Vector3.add &(Vector3.mul &nrd @(TmvNavState.grab-dist nav)) &w-off)
+                t-wpos (InfinitePos.add-scaled cam-pos &t-rel cam-scale)
+                t-loc  (TmblasWorld.world-pos->pocket-local pock &t-wpos)
+                inv-dt (min 50.0 (/ 1.0 (max 0.002 dt)))
+                d-rd   (Vector3.sub &nrd (TmvNavState.prev-rd nav))
+                whip-c (Vector3.mul &d-rd (* @(TmvNavState.grab-dist nav) inv-dt))
+                feed-c (Vector3.add cam-vel-camscale &whip-c)
+                f-di   (if (= @(TmvNavState.frame-pid nav) gpid)
+                         (find-dyn-body-idx sc gpid @(TmvNavState.frame-inst nav))
+                         -1)
+                f-vel  (if (and (>= f-di 0) (/= f-di di))
+                         @(BlasRigidBody.vel (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) f-di)))
+                         (Vector3.init 0.0 0.0 0.0))
+                feed-l (Vector3.add &f-vel
+                         &(Quaternion.rotate (TmblasPocket.inv-rot pock)
+                            &(Vector3.mul &feed-c (/ s-rat pts))))
+                db     (Array.unsafe-nth (GeodeScene.shards sc) di)
+                body   (DynBody.body db)
+                err-l  (Vector3.sub &t-loc (BlasRigidBody.com-pos body))
+                kp     (/ 17.5 pts)
+                v-raw  (Vector3.add &feed-l &(Vector3.mul &err-l kp))
+                v-rel  (Vector3.sub &v-raw &f-vel)
+                v-rmag (Vector3.mag &v-rel)
+                v-max  (* 88.0 (launcher-vel-scale sc s-rat))
+                v-des  (if (and (> v-max 0.0) (> v-rmag v-max))
+                         (Vector3.add &f-vel &(Vector3.mul &v-rel (/ v-max v-rmag)))
+                         v-raw)
+                alpha  (- 1.0 (Double.exp (* -24.0 dt)))
+                v-cur  @(BlasRigidBody.vel body)
+                v-nxt  (Vector3.add &(Vector3.mul &v-cur (- 1.0 alpha))
+                                    &(Vector3.mul &v-des alpha))
+                adamp  (Double.exp (* -6.5 dt))]
+            (do
+              (DynBody.set-awake! db true)
+              (DynBody.set-calm-ticks! db 0)
+              (BlasRigidBody.set-vel!     body v-nxt)
+              (BlasRigidBody.set-omega!   body (Vector3.mul (BlasRigidBody.omega body)   adamp))
+              (BlasRigidBody.set-ang-mom! body (Vector3.mul (BlasRigidBody.ang-mom body) adamp))
+              (TmvNavState.set-prev-rd! nav nrd)
+              (wake-fluids-and-bodies-near! sc gpid (BlasRigidBody.com-pos body) (* 2.2 @(DynBody.half-diag db)))
+              true))))))
+)

@@ -105,7 +105,7 @@
       <span>Hits / Splits: <b id="st-bnc">0 / 0</b></span>
       <span>FOLD / Pool: <b id="st-fold">--</b></span>
       <span>HashDAG Nodes: <b id="st-dag">1</b></span>
-      <span>Shard Lock: <b id="st-lock">OFF</b></span>
+      <span>Frame Lock: <b id="st-lock">AUTO-SOI</b></span>
       <span style="grid-column: span 2;">Vault M2L g: <b id="st-grav">(0.0, 0.0, 0.0)</b></span>
       <span style="grid-column: span 2;">WebGPU PDE: <b id="st-gpupde" style="color: #67f5a6;">RK2/RK3 + Atmos (0 disp)</b></span>
     </div>
@@ -139,8 +139,9 @@
       <button onclick="sendCmd(13)">H · Thermal / Spark Beam</button>
       <button onclick="sendCmd(8)">G · Throw 6-DOF Boulder</button>
       <button onclick="sendCmd(9)">K · Force-Kick / WaveCA</button>
-      <button id="btn-lock" onclick="sendCmd(6)">F · Co-Move Lock</button>
-      <button onclick="sendCmd(7)">R · Reset Scene</button>
+      <button id="btn-lock" onclick="sendCmd(6)">F · Velocity Lock</button>
+      <button id="btn-magboots" onclick="sendCmd(27)" style="border-color: rgba(255, 209, 102, 0.72);">Tab · Mag-Boots Walk</button>
+      <button onclick="sendCmd(7)" style="grid-column: span 2;">R · Reset Scene</button>
       <button id="btn-sdf" class="active" style="grid-column: span 2;" onclick="toggleSdfUi()">N · Surface: Smooth Sub-Voxel SDF (sdf_q8)</button>
     </div>
 
@@ -156,7 +157,7 @@
     <div class="ctrl-row">
       <span>Tool (<kbd>T</kbd>)</span>
       <select id="sel-tool" onchange="setParam(5, parseFloat(this.value))">
-        <option value="0" selected>0 · Laser Carve (Hull Breach!) / Stamp</option>
+        <option value="0" selected>0 · Swept 3D Laser Slicer (Shift=Sever) / Stamp</option>
         <option value="1">1 · Boulder Cannon / Force-Kick</option>
         <option value="2">2 · Fluid Glob Cannon / Heat-Melt Beam</option>
         <option value="3">3 · 3D Kelvin Vortex Ring / WaveCA Blast</option>
@@ -166,6 +167,8 @@
         <option value="7">7 · Scalar Beam: LMB Grow / RMB Shrink (0 VRAM!)</option>
         <option value="8">8 · 6-DOF Joint Rigger: LMB Link A→B / RMB Sever</option>
         <option value="9">9 · Blueprint Rig: LMB Stamp at Scale / RMB Capture</option>
+        <option value="10">10 · Tractor / Smoosh Beam: LMB Sling / RMB Punt</option>
+        <option value="11">11 · Telescoping Micro-Brush (16x/Hop Carve/Stamp)</option>
       </select>
     </div>
 
@@ -225,9 +228,9 @@
     </div>
 
     <div class="help">
-      <b>Click canvas</b> mouse-look (<kbd>Esc</kbd> unlock) · <kbd>WASD</kbd>+<kbd>Space</kbd>/<kbd>C</kbd> fly · <b>Scroll</b>/<kbd>Q</kbd>/<kbd>E</kbd> zoom · <kbd>P</kbd>: Pause<br/>
-      <kbd>0</kbd>: Menger · <b>Hold <kbd>[</kbd>/<kbd>]</kbd></b>: Scalar Beam · <kbd>J</kbd>/<kbd>Shift+J</kbd>: Seal Air/Plasma · <kbd>I</kbd>/<kbd>Shift+I</kbd>: Asplode/Thermobaric<br/>
-      <b>Hold <kbd>H</kbd></b>: Melt &amp; Ignite · <kbd>L</kbd>/<kbd>Shift+L</kbd>: Zap/Ground · <kbd>7</kbd>/<kbd>Shift+7</kbd>: Rig/Sever Joint · <kbd>V</kbd>: View · <kbd>T</kbd>: Tool
+      <b>Click canvas</b> mouse-look (<kbd>Esc</kbd> unlock) · <kbd>WASD</kbd>+<kbd>Space</kbd>/<kbd>C</kbd> fly · <kbd>Tab</kbd>: Mag-Boots Walk · <kbd>F</kbd>: Vel-Lock<br/>
+      <b>Hold <kbd>;</kbd> / MMB</b>: Tractor Sling (Scroll reels · RMB punts!) · <b>Hold <kbd>[</kbd>/<kbd>]</kbd></b>: Scalar Beam · <b>Scroll</b>/<kbd>Q</kbd>/<kbd>E</kbd>: Zoom<br/>
+      <kbd>0</kbd>: Menger · <kbd>J</kbd>: Seal Air · <kbd>I</kbd>/<kbd>Shift+I</kbd>: Asplode · <b>Hold <kbd>H</kbd></b>: Melt · <kbd>L</kbd>: Zap · <kbd>7</kbd>: Joint · <kbd>V</kbd>: View · <kbd>T</kbd>: Tool
     </div>
   </div>
 
@@ -316,8 +319,13 @@
         btnMng.classList.toggle('active', mOn);
         btnMng.textContent = mOn ? '0 · Menger Megastructure: ON' : '0 · Menger Megastructure: OFF (Max FPS!)';
       }
-      document.getElementById('st-lock').textContent  = locked ? 'ON (Shard #0)' : 'OFF';
-      document.getElementById('btn-lock').classList.toggle('active', !!locked);
+      const lockTxt = (locked === 3) ? 'MAG-BOOTS' : ((locked === 2) ? 'AUTO-SOI' : ((locked === 1) ? 'VEL LOCK' : 'OFF'));
+      const lockEl  = document.getElementById('st-lock');
+      lockEl.textContent = lockTxt;
+      lockEl.style.color = (locked === 3) ? '#ffd166' : ((locked > 0) ? '#67f5a6' : '#8da6cc');
+      document.getElementById('btn-lock').classList.toggle('active', locked === 1 || locked === 2);
+      const btnMag = document.getElementById('btn-magboots');
+      if (btnMag) btnMag.classList.toggle('active', locked === 3);
       sdfUiOn = sdfSmooth ? 1 : 0;
       btnSdf.classList.toggle('active', !!sdfSmooth);
       btnSdf.textContent = sdfSmooth
@@ -404,19 +412,23 @@
 
     let btnMask = 0;
     canvas.addEventListener('mousedown', (e) => {
+      if (e.button === 1) e.preventDefault();
       if (document.pointerLockElement === canvas) {
         if (e.button === 0) btnMask |= 1;
         if (e.button === 2) btnMask |= 2;
+        if (e.button === 1) btnMask |= 4;
         setParam(16, btnMask);
-      } else if (e.target === canvas && e.button === 2) {
-        /* Forward unlocked RMB clicks for cursor-aimed stamping, joint severing, & blueprint capture! */
-        btnMask |= 2;
+      } else if (e.target === canvas && (e.button === 2 || e.button === 1)) {
+        /* Forward unlocked RMB/MMB clicks for cursor-aimed stamping, tractor beam, joint severing, & blueprint capture! */
+        if (e.button === 2) btnMask |= 2;
+        if (e.button === 1) btnMask |= 4;
         setParam(16, btnMask);
       }
     });
     window.addEventListener('mouseup', (e) => {
       if (e.button === 0) btnMask &= ~1;
       if (e.button === 2) btnMask &= ~2;
+      if (e.button === 1) btnMask &= ~4;
       setParam(16, btnMask);
     });
 
@@ -436,7 +448,7 @@
       if (k === 'escape' || k === 'f5' || k === 'f11' || k === 'f12') return;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && (k === 'r' || k === 'i' || k === 'j' || k === 'c')) return;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (k === 'r' || k === 'w' || k === 't' || k === 'tab')) return;
-      if (locked || ((e.ctrlKey || e.metaKey) && 'osfdghjklpubm'.includes(k)) || k === '/' || k === "'" || k === ' ') {
+      if (locked || ((e.ctrlKey || e.metaKey) && 'osfdghjklpubm'.includes(k)) || k === 'tab' || k === '/' || k === "'" || k === ' ') {
         e.preventDefault();
       }
     }, { capture: true });

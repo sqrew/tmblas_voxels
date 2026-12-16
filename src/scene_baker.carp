@@ -5,7 +5,7 @@
 
 (defmodule GeodeBaker
   (defn pack-mat-sdf [mat-id d-vox]
-    (cfvm-pack-solid-sdf-word (Int.bit-and mat-id 255) d-vox 295.0))
+    (cblas-pack-solid-sdf-word (Int.bit-and mat-id 255) d-vox 295.0))
 
   (defn pack-mat [mat-id]
     (pack-mat-sdf mat-id -1.25))

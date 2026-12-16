@@ -50,7 +50,7 @@
                 by    (Int.bit-and (Int.bit-shift-right bi 4) 15)
                 bz    (Int.bit-and (Int.bit-shift-right bi 8) 15)]
             (do
-              (when (> (cfvm-get-voxel-temp-k pay30) 340.0)
+              (when (> (cblas-get-voxel-temp-k pay30) 340.0)
                 (set! hot? true))
               (PyramidBlas64.set-folded-brick! &dst pool bx by bz pay30))))
         (for [ri 0 nr]
@@ -76,7 +76,7 @@
                   (for [bit 0 64]
                     (let [w @(Array.unsafe-nth raws (+ base (+ 5 bit)))]
                       (do
-                        (when (and (not (Uint32.= w z)) (> (cfvm-get-voxel-temp-k w) 340.0))
+                        (when (and (not (Uint32.= w z)) (> (cblas-get-voxel-temp-k w) 340.0))
                           (set! hot? true))
                         (RingPool.write-word! pool ep bit w)))))))))
         (rebuild-s1-occ! &dst)

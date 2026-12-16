@@ -240,7 +240,44 @@
           (let [gj (Array.unsafe-nth jlist ji)]
             (when (and (= @(GeodeJoint.pocket-id gj) pid)
                        (or (= @(GeodeJoint.inst-a gj) iid) (= @(GeodeJoint.inst-b gj) iid)))
-              (BlasJoint.set-active! (GeodeJoint.joint gj) false)))))))
+              (BlasJoint.set-active! (GeodeJoint.joint gj) false))))
+        ;; Cascade-prune any `TelescopingPlug` whose `plug-iid` or `parent-iid` was despawned!
+        (let [more? true]
+          (while more?
+            (do
+              (set! more? false)
+              (let [plgs (GeodeScene.plugs sc)
+                    kept (the (Array TelescopingPlug) [])]
+                (do
+                  (for [pi 0 (Array.length plgs)]
+                    (let [plg  (Array.unsafe-nth plgs pi)
+                          ppid @(TelescopingPlug.pocket-id plg)
+                          piid @(TelescopingPlug.plug-iid plg)
+                          pari @(TelescopingPlug.parent-iid plg)
+                          pbid @(TelescopingPlug.plug-bid plg)
+                          dead (and (= ppid pid)
+                                    (or (= piid iid)
+                                        (or (= pari iid)
+                                            (let [pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) ppid)
+                                                  ents (TlasIndex.entries (TmblasPocket.tlas pock))]
+                                              (or (< pari 0)
+                                                  (or (>= pari (Array.length ents))
+                                                      (not @(TlasEntry.active (Array.unsafe-nth ents pari)))))))))]
+                      (if dead
+                        (let [pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) ppid)
+                              ents (TlasIndex.entries (TmblasPocket.tlas pock))]
+                          (do
+                            (set! more? true)
+                            (when (and (>= piid 0) (and (/= piid iid) (< piid (Array.length ents))))
+                              (TlasIndex.remove! (TmblasPocket.tlas pock) piid))
+                            (when (and (>= pbid TMV_BASE_NUM_BLAS) (< pbid (Array.length (GeodeScene.blas-list sc))))
+                              (do
+                                (PyramidBlas64.clear! (Array.unsafe-nth (GeodeScene.blas-list sc) pbid) (GeodeScene.ring-pool sc))
+                                (Array.aset! (GeodeScene.blas-therm sc) pbid false)
+                                (Array.aset! (GeodeScene.blas-dirty sc) pbid true)))))
+                        (Array.push-back! &kept @plg))))
+                  (when more?
+                    (GeodeScene.set-plugs! sc kept))))))))))
 
   ;; Prune deactivated `TmblasInstSource` entries from `pock.inst-sources` so despawned fluids/projectiles never bloat
   (defn prune-inactive-inst-sources! [pock]
@@ -706,7 +743,10 @@
                       false
                       true
                       1
-                      0.0)]
+                      0.0
+                      []
+                      0
+                      [])]
           (do
             (ignore ihalo)
             ;; Sync macro Geode & shard obstacles into `carp-pde` `PdeGrid` (`FOLD_BIT` interior solid bricks use `0` slots!)

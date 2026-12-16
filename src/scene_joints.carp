@@ -47,7 +47,7 @@
           cx    (Int.clamp 0 (- dm 1) @(Vector3.x vox3))
           cy    (Int.clamp 0 (- dm 1) @(Vector3.y vox3))
           cz    (Int.clamp 0 (- dm 1) @(Vector3.z vox3))]
-      (if (cfvm-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool cx cy cz))
+      (if (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool cx cy cz))
         (Vector3.init cx cy cz)
         (let [best-d2 999
               bx      cx
@@ -63,7 +63,7 @@
                                (and (>= nx 0) (and (< nx dm)
                                     (and (>= ny 0) (and (< ny dm)
                                          (and (>= nz 0) (< nz dm)))))))
-                      (when (cfvm-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool nx ny nz))
+                      (when (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool nx ny nz))
                         (do
                           (set! best-d2 d2)
                           (set! bx nx)
@@ -104,7 +104,7 @@
                                   (when (and (>= nx 0) (and (< nx dm)
                                              (and (>= ny 0) (and (< ny dm)
                                                   (and (>= nz 0) (< nz dm))))))
-                                    (when (cfvm-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool nx ny nz))
+                                    (when (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool nx ny nz))
                                       (set! ok? true))))))))
                         ok?)))))))))))
 
@@ -288,7 +288,7 @@
                       (when (and (>= cx 0) (and (< cx cdm)
                                  (and (>= cy 0) (and (< cy cdm)
                                       (and (>= cz 0) (< cz cdm))))))
-                        (when (cfvm-voxel-inside-sdf? (PyramidBlas64.get-u32 cblas pool cx cy cz))
+                        (when (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 cblas pool cx cy cz))
                           (do
                             (GeodeJoint.set-inst-a! gj child-iid)
                             (BlasJoint.set-anchor-a! j ca)
@@ -303,7 +303,7 @@
                       (when (and (>= cx 0) (and (< cx cdm)
                                  (and (>= cy 0) (and (< cy cdm)
                                       (and (>= cz 0) (< cz cdm))))))
-                        (when (cfvm-voxel-inside-sdf? (PyramidBlas64.get-u32 cblas pool cx cy cz))
+                        (when (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 cblas pool cx cy cz))
                           (do
                             (GeodeJoint.set-inst-b! gj child-iid)
                             (BlasJoint.set-anchor-b! j cb)
