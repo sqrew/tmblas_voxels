@@ -117,8 +117,8 @@
   [:channels [t-arr spd-ch q-ch]]
   (next! t-arr (eikonal-solve t-arr (/ 1.0 (max 0.05 spd-ch)))))
 
-;; Declarative `carp-pde` v8 Conjugate Solid-Voxel `:solid-channels` Ohm's Law + `I^2*R` Joule Heating +
-;; Fourier Thermal Conduction Pipeline (paired with `PdeGrid.sync-from-voxel-blas!` & `writeback-to-voxel-blas!`)!
+;; Declarative `carp-pde` Conjugate Solid-Voxel `:solid-channels` Ohm's Law + `I^2*R` Joule Heating +
+;; Fourier Thermal Conduction Pipeline (paired with `PdeCoupling.sync-from-voxel-blas!` & `writeback-to-voxel-blas!`)!
 (defpde TmvElectroFusePde
   [:channels       [volt temp sdf]
    :solid-channels [volt temp sdf]
@@ -132,9 +132,6 @@
    :solver   TmvElectroFusePde]
   (solve-poisson-mg! volt :none temp true 3 3 1.48)
   (step-pde! 1))
-
-(deftemplate tmv-patm-i2u32 (Fn [Int] Uint32)
-  "uint32_t $NAME(int x)" "$DECL { return (uint32_t)x; }")
 
 (deftemplate tmv-patm-extract-bmask-c
   (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) Int Int Int (Ptr Int)] ())
@@ -409,14 +406,14 @@
         (PdeAtmosGrid.set-peak-speed! atm 0.0)
         (PdeAtmosGrid.set-peak-arc! atm 0.0)
         (set-ground-cell! atm -1 -1 -1)
-        (tmv-patm-zero-u8!  (cpde-u8-arr-ptr  (PdeAtmosGrid.prev-solid atm))  32768)
-        (tmv-patm-zero-u8!  (cpde-u8-arr-ptr  (PdeAtmosGrid.next-solid atm))  32768)
-        (tmv-patm-zero-u8!  (cpde-u8-arr-ptr  (PdeAtmosGrid.next-mat atm))    32768)
-        (tmv-patm-zero-u8!  (cpde-u8-arr-ptr  (PdeAtmosGrid.dyn-owner atm))   32768)
-        (tmv-patm-zero-f32! (cpde-flt-arr-ptr (PdeAtmosGrid.dyn-force atm))   192)
-        (tmv-patm-zero-f32! (cpde-flt-arr-ptr (PdeAtmosGrid.dyn-torque atm))  192)
-        (tmv-patm-zero-f32! (cpde-flt-arr-ptr (PdeAtmosGrid.arc-glow atm))    32768)
-        (tmv-patm-zero-f32! (cpde-flt-arr-ptr (PdeAtmosGrid.joule-solid atm)) 32768))))
+        (tmv-patm-zero-u8!  (cinterop-u8-arr-ptr  (PdeAtmosGrid.prev-solid atm))  32768)
+        (tmv-patm-zero-u8!  (cinterop-u8-arr-ptr  (PdeAtmosGrid.next-solid atm))  32768)
+        (tmv-patm-zero-u8!  (cinterop-u8-arr-ptr  (PdeAtmosGrid.next-mat atm))    32768)
+        (tmv-patm-zero-u8!  (cinterop-u8-arr-ptr  (PdeAtmosGrid.dyn-owner atm))   32768)
+        (tmv-patm-zero-f32! (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-force atm))   192)
+        (tmv-patm-zero-f32! (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-torque atm))  192)
+        (tmv-patm-zero-f32! (cinterop-f32-arr-ptr (PdeAtmosGrid.arc-glow atm))    32768)
+        (tmv-patm-zero-f32! (cinterop-f32-arr-ptr (PdeAtmosGrid.joule-solid atm)) 32768))))
 
   (defn active-leaf-bricks [atm]
     (if @(PdeAtmosGrid.awake atm)
@@ -438,10 +435,10 @@
           st4  [0.0 0.0 0.0 0.0]]
       (do
         (tmv-patm-scan-stats-c
-          (cslab-arr-ptr (PyramidBlas64.dir blas))
-          (cslab-arr-ptr (PyramidBlas64.headers blas))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-          (cblas-dbl-arr-ptr &st4))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+          (cinterop-f64-arr-ptr &st4))
         (PdeAtmosGrid.set-peak-pres!  atm @(Array.unsafe-nth &st4 0))
         (PdeAtmosGrid.set-peak-temp!  atm @(Array.unsafe-nth &st4 1))
         (PdeAtmosGrid.set-peak-speed! atm @(Array.unsafe-nth &st4 2))
@@ -449,9 +446,9 @@
 
   (defn clear-solids! [atm]
     (do
-      (tmv-patm-zero-u8! (cpde-u8-arr-ptr (PdeAtmosGrid.next-solid atm)) 32768)
-      (tmv-patm-zero-u8! (cpde-u8-arr-ptr (PdeAtmosGrid.next-mat atm))   32768)
-      (tmv-patm-zero-u8! (cpde-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))  32768)))
+      (tmv-patm-zero-u8! (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm)) 32768)
+      (tmv-patm-zero-u8! (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))   32768)
+      (tmv-patm-zero-u8! (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))  32768)))
 
   (defn set-solid-cell-mat! [atm x y z kind dyn-own mat-id]
     (when (and (>= x 0) (and (< x 32) (and (>= y 0) (and (< y 32) (and (>= z 0) (< z 32))))))
@@ -477,16 +474,16 @@
             (for [bx 0 8]
               (do
                 (tmv-patm-extract-bmask-c
-                  (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
-                  (cpde-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
-                  (cpde-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
-                  (cslab-arr-ptr (PyramidBlas64.dir blas))
-                  (cslab-arr-ptr (PyramidBlas64.headers blas))
-                  (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+                  (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+                  (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+                  (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
                   bx by bz
-                  (cblas-int-arr-ptr &info4))
-                (let [lo32 (tmv-patm-i2u32 @(Array.unsafe-nth &info4 0))
-                      hi32 (tmv-patm-i2u32 @(Array.unsafe-nth &info4 1))
+                  (cinterop-i32-arr-ptr &info4))
+                (let [lo32 (cinterop-i2u @(Array.unsafe-nth &info4 0))
+                      hi32 (cinterop-i2u @(Array.unsafe-nth &info4 1))
                       mcod @(Array.unsafe-nth &info4 2)
                       bwk  @(Array.unsafe-nth &info4 3)
                       mabs (Int.abs mcod)]
@@ -516,9 +513,9 @@
                                   (Array.aset! hdr (+ hb 4) uz)
                                   (Array.aset! hdr (+ hb 5) uz)
                                   (tmv-patm-sync-bmats-c
-                                    (cpde-u8-arr-ptr (PdeGrid.mat-pool pg))
-                                    (cpde-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
-                                    (cpde-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                    (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
+                                    (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+                                    (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
                                     pid bx by bz)))))
                           (do
                             (PdeGrid.set-brick-solid-mask! pg bx by bz lo32 hi32 mabs)
@@ -526,13 +523,13 @@
                                   sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
                               (when (and (not (Uint32.= sl uz)) (not (cblas-fold? sl)))
                                 (tmv-patm-sync-bmats-c
-                                  (cpde-u8-arr-ptr (PdeGrid.mat-pool pg))
-                                  (cpde-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
-                                  (cpde-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                  (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
+                                  (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+                                  (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
                                   (cblas-payload-int sl) bx by bz)))))))))))))
         (tmv-patm-copy-u8!
-          (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
-          (cpde-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+          (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+          (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
           32768)
         (PdeAtmosGrid.set-cpu-dirty! atm true)
         (PdeAtmosGrid.set-solids-gpu-dirty! atm true)
@@ -545,9 +542,9 @@
   ;; Flood-fill pressurize an enclosed cavity starting from `(sx, sy, sz)` up to `max-rad`!
   (defn flood-pressurize! [atm sx sy sz max-rad mode-kind target-kpa temp-k]
     (let [nc (tmv-patm-bfs-c
-               (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
-               (cpde-u8-arr-ptr (PdeAtmosGrid.vis-scratch atm))
-               (cblas-int-arr-ptr (PdeAtmosGrid.bfs-queue atm))
+               (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+               (cinterop-u8-arr-ptr (PdeAtmosGrid.vis-scratch atm))
+               (cinterop-i32-arr-ptr (PdeAtmosGrid.bfs-queue atm))
                sx sy sz max-rad)]
       (if (<= nc 0)
         0
@@ -759,63 +756,15 @@
             (PdeAtmosGrid.set-cpu-dirty! atm true)))
         touched)))
 
-  ;; Fourier solid-to-gas heat bridge (`Sculpted Gold k = 3.80` ignites sealed SS13 Plasma rooms without breaching!)
-  (defn heat-from-solid-cell! [atm sx sy sz wall-temp-k thermal-k dt]
-    (if (or (not @(PdeAtmosGrid.has-gas atm))
-            (or (<= wall-temp-k 330.0)
-                (or (<= thermal-k 0.000001)
-                    (or (<= dt 0.000001)
-                        (or (< sx 1) (or (> sx 30) (or (< sy 1) (or (> sy 30) (or (< sz 1) (> sz 30))))))))))
-      0
-      (let [pg     (PdeAtmosGrid.pgrid atm)
-            sol    (PdeAtmosGrid.prev-solid atm)
-            alpha  (min 0.68 (* 1.45 (* thermal-k dt)))
-            dx6    [-1 1 0 0 0 0]
-            dy6    [0 0 -1 1 0 0]
-            dz6    [0 0 0 0 -1 1]
-            zb     (Byte.from-int 0)
-            heated 0
-            woke?  false]
-        (do
-          (for [k 0 6]
-            (let [nx (+ sx @(Array.unsafe-nth &dx6 k))
-                  ny (+ sy @(Array.unsafe-nth &dy6 k))
-                  nz (+ sz @(Array.unsafe-nth &dz6 k))
-                  id (+ (* (+ (* nz 32) ny) 32) nx)]
-              (when (Byte.= @(Array.unsafe-nth sol id) zb)
-                (let [rho  (PdeGrid.get-val pg 0 nx ny nz)
-                      tgas (PdeGrid.get-val pg 4 nx ny nz)]
-                  (when (and (> (* rho (* 8.3144626 tgas)) 5.0) (> wall-temp-k (+ tgas 2.0)))
-                    (let [dT   (* alpha (- wall-temp-k tgas))
-                          tnew (min 5200.0 (+ tgas dT))]
-                      (do
-                        (PdeGrid.set-val! pg 4 nx ny nz tnew)
-                        (when (> tnew @(PdeAtmosGrid.peak-temp atm))
-                          (PdeAtmosGrid.set-peak-temp! atm tnew))
-                        (let [pkpa (* 0.001 (* rho (* 8.3144626 tnew)))]
-                          (when (> pkpa @(PdeAtmosGrid.peak-pres atm))
-                            (PdeAtmosGrid.set-peak-pres! atm pkpa)))
-                        (when (> dT 1.0) (set! woke? true))
-                        (set! heated (+ heated 1)))))))))
-          (when (> heated 0)
-            (do
-              (PdeAtmosGrid.set-gpu-dirty! atm true)
-              (PdeAtmosGrid.set-cpu-dirty! atm true)))
-          (when woke?
-            (do
-              (PdeAtmosGrid.set-awake! atm true)
-              (PdeAtmosGrid.set-calm-ticks! atm 0)))
-          heated))))
-
   (defn box-has-gas? [atm rx ry rz hd]
     (if (not @(PdeAtmosGrid.has-gas atm))
       false
       (let [pg   (PdeAtmosGrid.pgrid atm)
             blas (PdeGrid.blas pg)]
         (> (tmv-patm-box-has-gas-c
-             (cslab-arr-ptr (PyramidBlas64.dir blas))
-             (cslab-arr-ptr (PyramidBlas64.headers blas))
-             (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+             (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+             (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+             (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
              @(PdeAtmosGrid.cs atm) rx ry rz hd)
            0))))
 
@@ -825,11 +774,11 @@
       (let [pg   (PdeAtmosGrid.pgrid atm)
             blas (PdeGrid.blas pg)
             woke (tmv-patm-moving-wall-c
-                   (cslab-arr-ptr (PyramidBlas64.dir blas))
-                   (cslab-arr-ptr (PyramidBlas64.headers blas))
-                   (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-                   (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
-                   (cpde-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
+                   (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                   (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                   (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                   (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+                   (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
                    @(PdeAtmosGrid.cs atm) dyn-owner-id
                    @(Vector3.x v-rel) @(Vector3.y v-rel) @(Vector3.z v-rel)
                    @(Vector3.x w-rel) @(Vector3.y w-rel) @(Vector3.z w-rel)
@@ -856,9 +805,6 @@
                 (PdeAtmosGrid.set-gpu-dirty! atm true)
                 (PdeAtmosGrid.set-cpu-dirty! atm true))))
           woke))))
-
-  (defn inject-moving-wall! [atm dyn-owner-id v-rel w-rel c-rel dt]
-    (inject-moving-wall-bounded! atm dyn-owner-id v-rel w-rel c-rel (* 16.0 @(PdeAtmosGrid.cs atm)) dt))
 
   ;; Sample gas pressure (`kPa`) at volume-local point `(rx, ry, rz)` (`0.0` if outside `[1..30]^3` or dry)
   (defn sample-pres-at-local [atm rx ry rz]
@@ -914,11 +860,11 @@
                   (do
                     (PdeGrid.wake-box! pg x0 x1 y0 y1 z0 z1)
                     (let [nt (tmv-patm-swept-wake-c
-                               (cslab-arr-ptr (PyramidBlas64.dir blas))
-                               (cslab-arr-ptr (PyramidBlas64.headers blas))
-                               (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-                               (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
-                               (cpde-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
+                               (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                               (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                               (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                               (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+                               (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
                                cs dyn-owner-id fluid-mode
                                x0 x1 y0 y1 z0 z1
                                @(Vector3.x &c0)   @(Vector3.y &c0)   @(Vector3.z &c0)
@@ -926,7 +872,7 @@
                                @(Vector3.x v-rel) @(Vector3.y v-rel) @(Vector3.z v-rel)
                                @(Vector3.x w-rel) @(Vector3.y w-rel) @(Vector3.z w-rel)
                                r-core r-out blk-f
-                               (cblas-dbl-arr-ptr out-cloud3))]
+                               (cinterop-f64-arr-ptr out-cloud3))]
                       (do
                         (when (> nt 0)
                           (do
@@ -962,15 +908,15 @@
       (do
         (PdeGrid.wake-box! pg x0 x1 y0 y1 z0 z1)
         (let [touched (tmv-patm-shed-streamer-c
-                        (cslab-arr-ptr (PyramidBlas64.dir blas))
-                        (cslab-arr-ptr (PyramidBlas64.headers blas))
-                        (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-                        (cpde-u8-arr-ptr sol)
+                        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                        (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                        (cinterop-u8-arr-ptr sol)
                         cs x0 x1 y0 y1 z0 z1
                         g0x g0y g0z g1x g1y g1z
                         r-safe add-kpa t-safe
                         @(Vector3.x vel-rel) @(Vector3.y vel-rel) @(Vector3.z vel-rel) spin-seed
-                        (cblas-dbl-arr-ptr &pk2))]
+                        (cinterop-f64-arr-ptr &pk2))]
           (do
             (when (> touched 0)
               (do
@@ -990,9 +936,6 @@
                 (PdeAtmosGrid.set-gpu-dirty! atm true)
                 (PdeAtmosGrid.set-cpu-dirty! atm true)))
             touched)))))
-
-  (defn shed-wake-streamer! [atm cx cy cz rad add-kpa temp-k vel-rel spin-seed]
-    (shed-swept-wake-streamer! atm cx cy cz cx cy cz rad add-kpa temp-k vel-rel spin-seed))
 
   ;; 3D Biot-Savart + 100%-Mole-Conserving Kelvin Vortex Ring <-> `PdeAtmosGrid` Coupling!
   ;; Punches a circular central jet bore along `[c0 -> c1]`, wraps 100% of displaced moles onto the 3D toroidal
@@ -1036,17 +979,17 @@
                   (max 1 (- y0 3)) (min 30 (+ y1 3))
                   (max 1 (- z0 3)) (min 30 (+ z1 3)))
                 (let [nt (tmv-patm-vortex-ring-c
-                           (cslab-arr-ptr (PyramidBlas64.dir blas))
-                           (cslab-arr-ptr (PyramidBlas64.headers blas))
-                           (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-                           (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+                           (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                           (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                           (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                           (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
                            cs x0 x1 y0 y1 z0 z1
                            @(Vector3.x &c0)   @(Vector3.y &c0)   @(Vector3.z &c0)
                            @(Vector3.x c-rel) @(Vector3.y c-rel) @(Vector3.z c-rel)
                            @(Vector3.x &nrm-n) @(Vector3.y &nrm-n) @(Vector3.z &nrm-n)
                            r-ring-phys u-spd
-                           (cblas-dbl-arr-ptr fil7) n-fil
-                           (cblas-dbl-arr-ptr out-cloud4))]
+                           (cinterop-f64-arr-ptr fil7) n-fil
+                           (cinterop-f64-arr-ptr out-cloud4))]
                   (do
                     (when (> nt 0)
                       (do
@@ -1080,15 +1023,15 @@
       (do
         (PdeGrid.wake-box! pg x0 x1 y0 y1 z0 z1)
         (let [touched (tmv-patm-shed-torus-c
-                        (cslab-arr-ptr (PyramidBlas64.dir blas))
-                        (cslab-arr-ptr (PyramidBlas64.headers blas))
-                        (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-                        (cpde-u8-arr-ptr sol)
+                        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                        (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                        (cinterop-u8-arr-ptr sol)
                         cs x0 x1 y0 y1 z0 z1
                         g0x g0y g0z g1x g1y g1z
                         @(Vector3.x &nrm-n) @(Vector3.y &nrm-n) @(Vector3.z &nrm-n)
                         rmaj rtub add-kpa temp-k soot-signed plasma-frac u-jet-phys
-                        (cblas-dbl-arr-ptr &pk2))]
+                        (cinterop-f64-arr-ptr &pk2))]
           (do
             (when (> touched 0)
               (do
@@ -1133,21 +1076,21 @@
         (PdeAtmosGrid.set-zap-seq! atm zseq)
         (PdeGrid.wake-box! eg 0 31 0 31 0 31)
         (tmv-patm-prep-electro-c
-          (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
-          (cpde-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
-          (cslab-arr-ptr (PyramidBlas64.dir pblas))
-          (cslab-arr-ptr (PyramidBlas64.headers pblas))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-          (cslab-arr-ptr (PyramidBlas64.dir eblas))
-          (cslab-arr-ptr (PyramidBlas64.headers eblas))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf eg))
-          (cpde-flt-arr-ptr (PdeGrid.dst-buf eg))
-          (cpde-u8-arr-ptr (PdeGrid.mat-pool eg))
-          (cpde-flt-arr-ptr (PdeGrid.mat-lut eg))
-          (cpde-u8-arr-ptr (PdeAtmosGrid.vis-scratch atm))
-          (cblas-int-arr-ptr (PdeAtmosGrid.bfs-queue atm))
+          (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+          (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir pblas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers pblas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir eblas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers eblas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf eg))
+          (cinterop-f32-arr-ptr (PdeGrid.dst-buf eg))
+          (cinterop-u8-arr-ptr (PdeGrid.mat-pool eg))
+          (cinterop-f32-arr-ptr (PdeGrid.mat-lut eg))
+          (cinterop-u8-arr-ptr (PdeAtmosGrid.vis-scratch atm))
+          (cinterop-i32-arr-ptr (PdeAtmosGrid.bfs-queue atm))
           sx sy sz hx hy hz ugx ugy ugz zseq
-          (cblas-int-arr-ptr &pins7))
+          (cinterop-i32-arr-ptr &pins7))
 
         (when (> @(Array.unsafe-nth &pins7 6) 0)
           (let [eik-par (the (Array Double) [])]
@@ -1156,31 +1099,31 @@
               (ignore (PdeGrid.solve-eikonal! eg 0 1 4 false)))))
 
         (ignore (tmv-patm-trace-streamer-c
-                  (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
-                  (cslab-arr-ptr (PyramidBlas64.dir eblas))
-                  (cslab-arr-ptr (PyramidBlas64.headers eblas))
-                  (cpde-flt-arr-ptr (PdeGrid.src-buf eg))
-                  (cpde-flt-arr-ptr (PdeGrid.dst-buf eg))
-                  (cpde-u8-arr-ptr (PdeGrid.mat-pool eg))
-                  (cpde-flt-arr-ptr (PdeAtmosGrid.arc-glow atm))
-                  sx sy sz (cblas-int-arr-ptr &pins7) voltage-v))
+                  (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir eblas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers eblas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf eg))
+                  (cinterop-f32-arr-ptr (PdeGrid.dst-buf eg))
+                  (cinterop-u8-arr-ptr (PdeGrid.mat-pool eg))
+                  (cinterop-f32-arr-ptr (PdeAtmosGrid.arc-glow atm))
+                  sx sy sz (cinterop-i32-arr-ptr &pins7) voltage-v))
 
         (ignore (PdeGrid.solve-poisson-pcg! eg 0 -1 1 true 24 0.005))
 
         (tmv-patm-apply-joule-c
-          (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
-          (cslab-arr-ptr (PyramidBlas64.dir eblas))
-          (cslab-arr-ptr (PyramidBlas64.headers eblas))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf eg))
-          (cpde-u8-arr-ptr (PdeGrid.mat-pool eg))
-          (cpde-flt-arr-ptr (PdeGrid.mat-lut eg))
-          (cslab-arr-ptr (PyramidBlas64.dir pblas))
-          (cslab-arr-ptr (PyramidBlas64.headers pblas))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-          (cpde-flt-arr-ptr (PdeGrid.dst-buf pg))
-          (cpde-flt-arr-ptr (PdeAtmosGrid.joule-solid atm))
-          (cpde-flt-arr-ptr (PdeAtmosGrid.arc-glow atm))
-          (cblas-dbl-arr-ptr &st3))
+          (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir eblas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers eblas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf eg))
+          (cinterop-u8-arr-ptr (PdeGrid.mat-pool eg))
+          (cinterop-f32-arr-ptr (PdeGrid.mat-lut eg))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir pblas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers pblas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+          (cinterop-f32-arr-ptr (PdeGrid.dst-buf pg))
+          (cinterop-f32-arr-ptr (PdeAtmosGrid.joule-solid atm))
+          (cinterop-f32-arr-ptr (PdeAtmosGrid.arc-glow atm))
+          (cinterop-f64-arr-ptr &st3))
 
         (refresh-telemetry! atm)
         (PdeGrid.mark-all-slots-dirty! pg)
@@ -1202,7 +1145,7 @@
           (Array.aset! (PdeAtmosGrid.dyn-torque atm) i 0.0f)))
       (when (> @(PdeAtmosGrid.peak-arc atm) 0.0)
         (let [narc (tmv-patm-decay-arc-c
-                     (cpde-flt-arr-ptr (PdeAtmosGrid.arc-glow atm))
+                     (cinterop-f32-arr-ptr (PdeAtmosGrid.arc-glow atm))
                      (min 0.05 (max 0.0 dt)))]
           (do
             (PdeAtmosGrid.set-peak-arc! atm narc)
@@ -1232,16 +1175,16 @@
               (let [act (PyramidBlas64.compact-active-bricks blas)
                     na  (Array.length &act)]
                 (tmv-patm-post-step-c
-                  (cslab-arr-ptr (PyramidBlas64.dir blas))
-                  (cslab-arr-ptr (PyramidBlas64.headers blas))
-                  (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-                  (cblas-int-arr-ptr &act) na
-                  (cpde-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                  (cinterop-i32-arr-ptr &act) na
+                  (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
                   @(PdeAtmosGrid.cs atm)
                   vrim-mode
-                  (cpde-flt-arr-ptr (PdeAtmosGrid.dyn-force atm))
-                  (cpde-flt-arr-ptr (PdeAtmosGrid.dyn-torque atm))
-                  (cblas-dbl-arr-ptr &st5)))
+                  (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-force atm))
+                  (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-torque atm))
+                  (cinterop-f64-arr-ptr &st5)))
               (let [pkpa  @(Array.unsafe-nth &st5 0)
                     ptk   @(Array.unsafe-nth &st5 1)
                     pspd  @(Array.unsafe-nth &st5 2)
@@ -1284,14 +1227,14 @@
         (let [pg   (PdeAtmosGrid.pgrid atm)
               blas (PdeGrid.blas pg)]
           (> (tmv-patm-rupture-lut-c
-               (cslab-arr-ptr (PyramidBlas64.dir blas))
-               (cslab-arr-ptr (PyramidBlas64.headers blas))
-               (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-               (cpde-u8-arr-ptr (PdeGrid.mat-pool pg))
-               (cpde-flt-arr-ptr lut)
+               (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+               (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+               (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+               (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
+               (cinterop-f32-arr-ptr lut)
                @(PdeAtmosGrid.peak-pres atm)
                rupture-kpa
-               (cblas-dbl-arr-ptr out-rup7))
+               (cinterop-f64-arr-ptr out-rup7))
              0)))))
 
   (defn dyn-recoil! [atm di out-rec6]
@@ -1302,12 +1245,12 @@
         (for [k 0 6] (Array.aset! out-rec6 k 0.0))
         (let [b (* di 3)]
           (do
-            (Array.aset! out-rec6 0 (cpde-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-force atm)  (+ b 0))))
-            (Array.aset! out-rec6 1 (cpde-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-force atm)  (+ b 1))))
-            (Array.aset! out-rec6 2 (cpde-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-force atm)  (+ b 2))))
-            (Array.aset! out-rec6 3 (cpde-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-torque atm) (+ b 0))))
-            (Array.aset! out-rec6 4 (cpde-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-torque atm) (+ b 1))))
-            (Array.aset! out-rec6 5 (cpde-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-torque atm) (+ b 2)))))))))
+            (Array.aset! out-rec6 0 (cinterop-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-force atm)  (+ b 0))))
+            (Array.aset! out-rec6 1 (cinterop-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-force atm)  (+ b 1))))
+            (Array.aset! out-rec6 2 (cinterop-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-force atm)  (+ b 2))))
+            (Array.aset! out-rec6 3 (cinterop-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-torque atm) (+ b 0))))
+            (Array.aset! out-rec6 4 (cinterop-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-torque atm) (+ b 1))))
+            (Array.aset! out-rec6 5 (cinterop-f2d @(Array.unsafe-nth (PdeAtmosGrid.dyn-torque atm) (+ b 2)))))))))
 
   (defn sample-aero! [atm gx gy gz vx vy vz rad-world out-aero6]
     (do
@@ -1318,13 +1261,13 @@
         (let [pg   (PdeAtmosGrid.pgrid atm)
               blas (PdeGrid.blas pg)]
           (tmv-patm-sample-aero-c
-            (cslab-arr-ptr (PyramidBlas64.dir blas))
-            (cslab-arr-ptr (PyramidBlas64.headers blas))
-            (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-            (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+            (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+            (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
             @(PdeAtmosGrid.cs atm)
             gx gy gz vx vy vz rad-world
-            (cblas-dbl-arr-ptr out-aero6))))))
+            (cinterop-f64-arr-ptr out-aero6))))))
 
   (defn pack-gpu-vol! [atm out-words]
     (let [uz (Uint32.from-long 0l)
@@ -1334,11 +1277,11 @@
         (while (< (Array.length out-words) 65536)
           (Array.push-back! out-words uz))
         (tmv-patm-pack-gpu-c
-          (cslab-arr-ptr (PyramidBlas64.dir bl))
-          (cslab-arr-ptr (PyramidBlas64.headers bl))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-          (cpde-flt-arr-ptr (PdeAtmosGrid.arc-glow atm))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir bl))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers bl))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+          (cinterop-f32-arr-ptr (PdeAtmosGrid.arc-glow atm))
           @(PdeAtmosGrid.peak-arc atm)
-          (cslab-arr-ptr out-words))
+          (cinterop-u32-arr-ptr out-words))
         (PdeAtmosGrid.set-gpu-dirty! atm false))))
 )

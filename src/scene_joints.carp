@@ -16,61 +16,6 @@
 
 (defmodule GeodeScene
 
-  ;; Synthesize an immovable pocket-frame `BlasRigidBody` (`geometric-center = (0,0,0)`, `rot = Identity`)
-  ;; for world-pinned joints (`inst-a < 0` or `inst-b < 0`)!
-  (defn make-pocket-frame-body []
-    (let [z3 (Vector3.init 0.0 0.0 0.0)
-          q0 (Quaternion.identity)
-          z9 [0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0]]
-      (BlasRigidBody.init
-        -1 -1 1.0
-        (Vector3.copy &z3) (Vector3.copy &z3) (Vector3.copy &z3)
-        q0
-        (Vector3.copy &z3) z3
-        0.0 0.0
-        (Array.copy &z9) z9
-        0.5 0.5 true)))
-
-  ;; Map a BLAS geometric-center local offset `anchor-local` into `[0..dim-1]^3` voxel coordinates
-  (defn anchor-local->voxel3 [blas vs anchor-local]
-    (let [dm   @(PyramidBlas64.dim blas)
-          half (* 0.5 (Double.from-int dm))
-          invs (/ 1.0 (max (Double.pow 10.0 -290.0) vs))
-          vx   (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (+ half (* @(Vector3.x anchor-local) invs)))))
-          vy   (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (+ half (* @(Vector3.y anchor-local) invs)))))
-          vz   (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (+ half (* @(Vector3.z anchor-local) invs)))))]
-      (Vector3.init vx vy vz)))
-
-  ;; Snap a surface/halo voxel `vox3` onto the closest `d <= 0` solid voxel within `+-2` cells
-  (defn snap-to-nearest-solid-voxel3 [blas pool vox3]
-    (let [dm    @(PyramidBlas64.dim blas)
-          cx    (Int.clamp 0 (- dm 1) @(Vector3.x vox3))
-          cy    (Int.clamp 0 (- dm 1) @(Vector3.y vox3))
-          cz    (Int.clamp 0 (- dm 1) @(Vector3.z vox3))]
-      (if (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool cx cy cz))
-        (Vector3.init cx cy cz)
-        (let [best-d2 999
-              bx      cx
-              by      cy
-              bz      cz]
-          (do
-            (for [dz -2 3]
-              (for [dy -2 3]
-                (for [dx -2 3]
-                  (let [nx (+ cx dx) ny (+ cy dy) nz (+ cz dz)
-                        d2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))]
-                    (when (and (< d2 best-d2)
-                               (and (>= nx 0) (and (< nx dm)
-                                    (and (>= ny 0) (and (< ny dm)
-                                         (and (>= nz 0) (< nz dm)))))))
-                      (when (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool nx ny nz))
-                        (do
-                          (set! best-d2 d2)
-                          (set! bx nx)
-                          (set! by ny)
-                          (set! bz nz))))))))
-            (Vector3.init bx by bz))))))
-
   ;; Verify that `(pid, iid)` is still active and has at least 1 solid (`d <= 0`) voxel within `+-1` of `vox3`!
   ;; If `vox3` < 0 (untracked/procedural pin) or `iid < 0` (pocket-frame pin), only checks `TlasEntry.active`.
   (defn joint-anchor-intact? [sc pid iid vox3]
@@ -85,28 +30,10 @@
               (let [ent (Array.unsafe-nth ents iid)]
                 (if (not @(TlasEntry.active ent))
                   false
-                  (if (< @(Vector3.x vox3) 0)
-                    true
-                    (let [bid   @(TlasEntry.blas-id ent)
-                          blas  (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
-                          pool  (GeodeScene.ring-pool sc)
-                          dm    @(PyramidBlas64.dim blas)
-                          cx    @(Vector3.x vox3)
-                          cy    @(Vector3.y vox3)
-                          cz    @(Vector3.z vox3)
-                          ok?   false]
-                      (do
-                        (for [dz -1 2]
-                          (for [dy -1 2]
-                            (for [dx -1 2]
-                              (when (not ok?)
-                                (let [nx (+ cx dx) ny (+ cy dy) nz (+ cz dz)]
-                                  (when (and (>= nx 0) (and (< nx dm)
-                                             (and (>= ny 0) (and (< ny dm)
-                                                  (and (>= nz 0) (< nz dm))))))
-                                    (when (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool nx ny nz))
-                                      (set! ok? true))))))))
-                        ok?)))))))))))
+                  (BlasJoints.anchor-voxel-intact?
+                    (Array.unsafe-nth (GeodeScene.blas-list sc) @(TlasEntry.blas-id ent))
+                    (GeodeScene.ring-pool sc)
+                    vox3)))))))))
 
   ;; True iff `(pid, iid-a)` and `(pid, iid-b)` share a live active `GeodeJoint` (filters self-fighting contact narrowphase!)
   (defn bodies-directly-jointed? [sc pid iid-a iid-b]
@@ -177,7 +104,7 @@
       (do
         (Array.aset! out-ok 0 true)
         (Array.aset! out-dyn 0 false)
-        (make-pocket-frame-body))
+        (BlasJoints.frame-body))
       (let [di (find-dyn-body-idx sc pid iid)]
         (if (>= di 0)
           (do
@@ -193,7 +120,7 @@
               (do
                 (Array.aset! out-ok 0 false)
                 (Array.aset! out-dyn 0 false)
-                (make-pocket-frame-body))))))))
+                (BlasJoints.frame-body))))))))
 
   ;; High-level 6-DOF Joint Constructor between any two endpoints `(inst-a, inst-b)` inside `pid`!
   ;; Supports `DynBody <-> DynBody`, `StaticBody <-> DynBody`, and `-1 (Pocket World Frame) <-> DynBody`!
@@ -221,13 +148,13 @@
                 va   (if (< inst-a 0)
                        (Vector3.init -1 -1 -1)
                        (let [bla (Array.unsafe-nth blst @(BlasRigidBody.blas-id &ba))
-                             v0  (anchor-local->voxel3 bla @(BlasRigidBody.voxel-size &ba) (BlasJoint.anchor-a &bj))]
-                         (snap-to-nearest-solid-voxel3 bla pool &v0)))
+                             v0  (BlasJoints.anchor-local->voxel3 bla @(BlasRigidBody.voxel-size &ba) (BlasJoint.anchor-a &bj))]
+                         (BlasJoints.snap-to-nearest-solid-voxel3 bla pool &v0)))
                 vb   (if (< inst-b 0)
                        (Vector3.init -1 -1 -1)
                        (let [blb (Array.unsafe-nth blst @(BlasRigidBody.blas-id &bb))
-                             v0  (anchor-local->voxel3 blb @(BlasRigidBody.voxel-size &bb) (BlasJoint.anchor-b &bj))]
-                         (snap-to-nearest-solid-voxel3 blb pool &v0)))]
+                             v0  (BlasJoints.anchor-local->voxel3 blb @(BlasRigidBody.voxel-size &bb) (BlasJoint.anchor-b &bj))]
+                         (BlasJoints.snap-to-nearest-solid-voxel3 blb pool &v0)))]
             (do
               (BlasJoints.set-motor! &bj motor-vel max-motor-force)
               (add-geode-joint-raw! sc
@@ -239,29 +166,19 @@
     (let [jlist (GeodeScene.joints sc)
           nj    (Array.length jlist)]
       (when (> nj 0)
-        (let [irot  (Quaternion.conjugate rot)
-              dloc  (Quaternion.rotate &irot &(Vector3.sub old-gpos new-gpos))
-              blas  (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
-              pool  (GeodeScene.ring-pool sc)]
+        (let [blas (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+              pool (GeodeScene.ring-pool sc)]
           (for [k 0 nj]
             (let [gj (Array.unsafe-nth jlist k)
                   j  (GeodeJoint.joint gj)]
               (when (and (= @(GeodeJoint.pocket-id gj) pid) @(BlasJoint.active j))
                 (do
                   (when (= @(GeodeJoint.inst-a gj) iid)
-                    (let [na (Vector3.add (BlasJoint.anchor-a j) &dloc)
-                          v0 (anchor-local->voxel3 blas new-vs &na)
-                          vs (snap-to-nearest-solid-voxel3 blas pool &v0)]
-                      (do
-                        (BlasJoint.set-anchor-a! j na)
-                        (GeodeJoint.set-vox-a! gj vs))))
+                    (GeodeJoint.set-vox-a! gj
+                      (BlasJoints.rebind-endpoint! j true blas pool old-gpos new-gpos rot new-vs)))
                   (when (= @(GeodeJoint.inst-b gj) iid)
-                    (let [nb (Vector3.add (BlasJoint.anchor-b j) &dloc)
-                          v0 (anchor-local->voxel3 blas new-vs &nb)
-                          vs (snap-to-nearest-solid-voxel3 blas pool &v0)]
-                      (do
-                        (BlasJoint.set-anchor-b! j nb)
-                        (GeodeJoint.set-vox-b! gj vs))))))))))))
+                    (GeodeJoint.set-vox-b! gj
+                      (BlasJoints.rebind-endpoint! j false blas pool old-gpos new-gpos rot new-vs)))))))))))
 
   ;; When `handle-post-carve-fracture-ex!` severs `child-iid` (`child-bid`, `child-gpos`, `par-rot`, `child-vs`)
   ;; off `(pid, par-iid)` (`par-gpos`, `par-rot`), transfer any joint endpoint whose anchor voxel landed on `child-iid`!
@@ -269,10 +186,8 @@
     (let [jlist (GeodeScene.joints sc)
           nj    (Array.length jlist)]
       (when (> nj 0)
-        (let [irot  (Quaternion.conjugate par-rot)
-              cblas (Array.unsafe-nth (GeodeScene.blas-list sc) child-bid)
-              pool  (GeodeScene.ring-pool sc)
-              cdm   @(PyramidBlas64.dim cblas)]
+        (let [cblas (Array.unsafe-nth (GeodeScene.blas-list sc) child-bid)
+              pool  (GeodeScene.ring-pool sc)]
           (for [k 0 nj]
             (let [gj (Array.unsafe-nth jlist k)
                   j  (GeodeJoint.joint gj)]
@@ -280,42 +195,14 @@
                 (do
                   (when (and (= @(GeodeJoint.inst-a gj) par-iid)
                              (not (joint-anchor-intact? sc pid par-iid (GeodeJoint.vox-a gj))))
-                    (let [pw  (Vector3.add par-gpos &(Quaternion.rotate par-rot (BlasJoint.anchor-a j)))
-                          ca  (Quaternion.rotate &irot &(Vector3.sub &pw child-gpos))
-                          cv0 (anchor-local->voxel3 cblas child-vs &ca)
-                          cvs (snap-to-nearest-solid-voxel3 cblas pool &cv0)
-                          cx  @(Vector3.x &cvs) cy @(Vector3.y &cvs) cz @(Vector3.z &cvs)]
-                      (when (and (>= cx 0) (and (< cx cdm)
-                                 (and (>= cy 0) (and (< cy cdm)
-                                      (and (>= cz 0) (< cz cdm))))))
-                        (when (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 cblas pool cx cy cz))
-                          (do
-                            (GeodeJoint.set-inst-a! gj child-iid)
-                            (BlasJoint.set-anchor-a! j ca)
-                            (GeodeJoint.set-vox-a! gj cvs))))))
+                    (when (BlasJoints.try-transfer-to-child!
+                            j true par-gpos par-rot cblas pool child-gpos child-vs (GeodeJoint.vox-a gj))
+                      (GeodeJoint.set-inst-a! gj child-iid)))
                   (when (and (= @(GeodeJoint.inst-b gj) par-iid)
                              (not (joint-anchor-intact? sc pid par-iid (GeodeJoint.vox-b gj))))
-                    (let [pw  (Vector3.add par-gpos &(Quaternion.rotate par-rot (BlasJoint.anchor-b j)))
-                          cb  (Quaternion.rotate &irot &(Vector3.sub &pw child-gpos))
-                          cv0 (anchor-local->voxel3 cblas child-vs &cb)
-                          cvs (snap-to-nearest-solid-voxel3 cblas pool &cv0)
-                          cx  @(Vector3.x &cvs) cy @(Vector3.y &cvs) cz @(Vector3.z &cvs)]
-                      (when (and (>= cx 0) (and (< cx cdm)
-                                 (and (>= cy 0) (and (< cy cdm)
-                                      (and (>= cz 0) (< cz cdm))))))
-                        (when (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 cblas pool cx cy cz))
-                          (do
-                            (GeodeJoint.set-inst-b! gj child-iid)
-                            (BlasJoint.set-anchor-b! j cb)
-                            (GeodeJoint.set-vox-b! gj cvs))))))))))))))
-
-  (defn- joint-iid-in-arr? [arr target]
-    (let [found false]
-      (do
-        (for [i 0 (Array.length arr)]
-          (when (= @(Array.unsafe-nth arr i) target)
-            (set! found true)))
-        found)))
+                    (when (BlasJoints.try-transfer-to-child!
+                            j false par-gpos par-rot cblas pool child-gpos child-vs (GeodeJoint.vox-b gj))
+                      (GeodeJoint.set-inst-b! gj child-iid)))))))))))
 
   ;; Co-scale any attached `GeodeJoint` anchors, slider travel limits, motor torque/force, & break thresholds
   ;; when `(pid, iid)` is scaled by `eff-s` via the Multiscale Scalar Beam!
@@ -323,48 +210,19 @@
   (defn scale-attached-joints-ex! [sc pid iid eff-s skip-shared-iids]
     (let [jlist (GeodeScene.joints sc)
           nj    (Array.length jlist)]
-      (when (> nj 0)
-        (let [s2 (* eff-s eff-s)
-              s3 (* s2 eff-s)
-              s4 (* s3 eff-s)
-              s5 (* s4 eff-s)]
-          (for [k 0 nj]
-            (let [gj (Array.unsafe-nth jlist k)
-                  j  (GeodeJoint.joint gj)]
-              (when (and (= @(GeodeJoint.pocket-id gj) pid) @(BlasJoint.active j))
-                (let [hit-a? (= @(GeodeJoint.inst-a gj) iid)
-                      hit-b? (= @(GeodeJoint.inst-b gj) iid)]
-                  (when (or hit-a? hit-b?)
-                    (let [other-iid (if hit-a? @(GeodeJoint.inst-b gj) @(GeodeJoint.inst-a gj))
-                          do-sh?    (not (joint-iid-in-arr? skip-shared-iids other-iid))
-                          kind      @(BlasJoint.kind j)
-                          fsc       (if (= kind BLAS_JOINT_HINGE) s5 s4)]
-                      (do
-                        (when hit-a?
-                          (BlasJoint.set-anchor-a! j (Vector3.mul (BlasJoint.anchor-a j) eff-s)))
-                        (when hit-b?
-                          (BlasJoint.set-anchor-b! j (Vector3.mul (BlasJoint.anchor-b j) eff-s)))
-                        (when do-sh?
-                          (do
-                            (when (= kind BLAS_JOINT_SLIDER)
-                              (do
-                                (BlasJoint.set-motor-vel! j (* @(BlasJoint.motor-vel j) eff-s))
-                                (when (<= @(BlasJoint.min-limit j) @(BlasJoint.max-limit j))
-                                  (do
-                                    (BlasJoint.set-min-limit! j (* @(BlasJoint.min-limit j) eff-s))
-                                    (BlasJoint.set-max-limit! j (* @(BlasJoint.max-limit j) eff-s))))))
-                            (when (> @(BlasJoint.max-motor-force j) 0.0)
-                              (BlasJoint.set-max-motor-force! j (* @(BlasJoint.max-motor-force j) fsc)))
-                            (when (> @(BlasJoint.break-force j) 0.0)
-                              (BlasJoint.set-break-force! j (* @(BlasJoint.break-force j) s3)))
-                            (when (> @(BlasJoint.break-torque j) 0.0)
-                              (BlasJoint.set-break-torque! j (* @(BlasJoint.break-torque j) s4)))))
-                        (wake-joint-endpoint! sc pid @(GeodeJoint.inst-a gj))
-                        (wake-joint-endpoint! sc pid @(GeodeJoint.inst-b gj)))))))))))))
-
-  (defn scale-attached-joints! [sc pid iid eff-s]
-    (let [empty-iids (the (Array Int) [])]
-      (scale-attached-joints-ex! sc pid iid eff-s &empty-iids)))
+      (for [k 0 nj]
+        (let [gj (Array.unsafe-nth jlist k)
+              j  (GeodeJoint.joint gj)]
+          (when (and (= @(GeodeJoint.pocket-id gj) pid) @(BlasJoint.active j))
+            (let [hit-a? (= @(GeodeJoint.inst-a gj) iid)
+                  hit-b? (= @(GeodeJoint.inst-b gj) iid)]
+              (when (or hit-a? hit-b?)
+                (let [other-iid (if hit-a? @(GeodeJoint.inst-b gj) @(GeodeJoint.inst-a gj))
+                      do-sh?    (< (BlasBlueprints.index-of-id skip-shared-iids other-iid) 0)]
+                  (do
+                    (BlasJoints.scale-covariant! j hit-a? hit-b? do-sh? eff-s)
+                    (wake-joint-endpoint! sc pid @(GeodeJoint.inst-a gj))
+                    (wake-joint-endpoint! sc pid @(GeodeJoint.inst-b gj)))))))))))
 
   ;; Sample overlapping `AtmosVolume` gas wind, `grad(P)` pressure differential, & `egrid` electrostatic `grad(phi)`
   ;; around joint pivot `p-piv` along world axis `u-world`, writing instantaneous `[dv_motor, df_motor]` into `out-drv2`!
@@ -435,7 +293,7 @@
       (when (> nj 0)
         (let [dlist    (GeodeScene.shards sc)
               slist    (GeodeScene.static-bodies sc)
-              wbody    (make-pocket-frame-body)
+              wbody    (BlasJoints.frame-body)
               any-dead false]
           (do
             (for [k 0 nj]
@@ -606,37 +464,16 @@
   ;;   - Click 2 on another body in `pid`: links `Body A <-> Body B` with scale-matched motor/limits!
   ;;   - Click 2 on the SAME `DynBody` (or Menger): pins that `DynBody` to the pocket frame (`inst = -1`)!
   (defn rig-joint-ray! [sc ray-origin ray-dir cam-scale sever?]
-    (let [nfwd  (Vector3.normalize ray-dir)
-          mhit  (TmblasWorld.raycast-pyramids
-                  (GeodeScene.world sc)
-                  (GeodeScene.blas-list sc)
-                  (GeodeScene.ring-pool sc)
-                  ray-origin &nfwd cam-scale 2000000.0
-                  -14.0 20.0 TLAS_LAYER_MATTER)
-          t-pyr (if @(TmblasMultiscaleHit.hit &mhit) @(TmblasMultiscaleHit.t-ray-scale &mhit) 2000000.0)
-          mloc  (Vector3.zero)
-          mnrm  (Vector3.init 0.0 1.0 0.0)
-          t-mng (raycast-menger-for-atmos sc ray-origin &nfwd cam-scale t-pyr &mloc &mnrm)
-          mng?  (> t-mng 0.0)]
-      (if (and (not mng?) (not @(TmblasMultiscaleHit.hit &mhit)))
+    (let [pk (pick-ray sc ray-origin ray-dir cam-scale TLAS_LAYER_MATTER)]
+      (if (not @(TmvRayPick.hit &pk))
         (do
           (GeodeScene.set-joint-pend-pid! sc -1)
           false)
-        (let [pid  (if mng? @(GeodeScene.pock-macro sc) @(TmblasMultiscaleHit.pocket-id &mhit))
-              iid  (if mng? -2 @(TmblasMultiscaleHit.inst-id &mhit))
-              pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
-              lpt  (if mng?
-                     mloc
-                     (TmblasWorld.world-pos->pocket-local pock (TmblasMultiscaleHit.world-pos &mhit)))
-              lnrm (if mng?
-                     (Vector3.normalize &mnrm)
-                     (Vector3.normalize
-                       &(Quaternion.rotate (TmblasPocket.inv-rot pock) (TmblasMultiscaleHit.world-norm &mhit))))
-              hvox (if mng?
-                     (Vector3.init -1 -1 -1)
-                     (Vector3.init @(TmblasMultiscaleHit.vx &mhit)
-                                   @(TmblasMultiscaleHit.vy &mhit)
-                                   @(TmblasMultiscaleHit.vz &mhit)))]
+        (let [pid  @(TmvRayPick.pocket-id &pk)
+              iid  @(TmvRayPick.inst-id &pk)
+              lpt  @(TmvRayPick.pocket-pt &pk)
+              lnrm @(TmvRayPick.pocket-nrm &pk)
+              hvox @(TmvRayPick.vox &pk)]
           (if sever?
             (do
               (GeodeScene.set-joint-pend-pid! sc -1)
@@ -703,6 +540,7 @@
                           (let [gj   (Array.unsafe-nth (GeodeScene.joints sc) jid)
                                 pool (GeodeScene.ring-pool sc)
                                 blst (GeodeScene.blas-list sc)
+                                pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
                                 ents (TlasIndex.entries (TmblasPocket.tlas pock))]
                             (do
                               (when (and (>= ia 0) (>= @(Vector3.x (GeodeScene.joint-pend-vox sc)) 0))
@@ -711,14 +549,14 @@
                                              @(TlasEntry.blas-id (Array.unsafe-nth ents ia)))
                                       bla  (Array.unsafe-nth blst bida)]
                                   (GeodeJoint.set-vox-a! gj
-                                    (snap-to-nearest-solid-voxel3 bla pool (GeodeScene.joint-pend-vox sc)))))
+                                    (BlasJoints.snap-to-nearest-solid-voxel3 bla pool (GeodeScene.joint-pend-vox sc)))))
                               (when (and (>= ib 0) (>= @(Vector3.x &hvox) 0))
                                 (let [bidb (if (>= db 0)
                                              @(BlasRigidBody.blas-id (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) db)))
                                              @(TlasEntry.blas-id (Array.unsafe-nth ents ib)))
                                       blb  (Array.unsafe-nth blst bidb)]
                                   (GeodeJoint.set-vox-b! gj
-                                    (snap-to-nearest-solid-voxel3 blb pool &hvox)))))))
+                                    (BlasJoints.snap-to-nearest-solid-voxel3 blb pool &hvox)))))))
                         (GeodeScene.set-joint-pend-pid! sc -1)
                         (>= jid 0))))))))))))
 )

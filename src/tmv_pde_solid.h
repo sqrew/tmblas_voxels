@@ -20,18 +20,6 @@
 
 #include "tmv_pde_atmos.h"
 
-static inline int tmv_blas_raw_damage_q5(uint32_t raw_w) {
-    if (raw_w == 0u || ((raw_w >> 28u) & 0x3u) != 0u) return 0;
-    return (int)((raw_w >> 23u) & 0x1Fu);
-}
-
-static inline uint32_t tmv_blas_raw_set_damage_q5(uint32_t raw_w, int dq5) {
-    if (raw_w == 0u || ((raw_w >> 28u) & 0x3u) != 0u) return raw_w;
-    if (dq5 < 0)  dq5 = 0;
-    if (dq5 > 31) dq5 = 31;
-    return (raw_w & ~(0x1Fu << 23u)) | ((uint32_t)dq5 << 23u);
-}
-
 /* Inspect `4x4x4` brick `(bx, by, bz)` (`0..7`) of a `32^3` `1:1` window at offset `(ox, oy, oz)`
  * inside `PyramidBlas64` (`bdir, bhdr, bpool, bdim_src, dim_src`).
  * Returns number of solid rock voxels (`0..64`) in this brick, and populates `out_mat64` & `out_dmg64`. */
@@ -53,11 +41,11 @@ static inline int tmv_psol_probe_blas_brick_c(
             for (int lx = 0; lx < 4; lx++) {
                 int vx  = gx0 + lx;
                 int bit = cpde_local_bit(lx, ly, lz);
-                uint32_t raw = tmv_blas_get_u32_fast(bdir, bhdr, bpool, dim_src, bdim_src, vx, vy, vz);
-                if (tmv_blas_raw_inside_sdf(raw) && ((raw >> 28u) & 0x3u) == 0u) {
+                uint32_t raw = cblas_pyramid_get_u32(bdir, bhdr, bpool, dim_src, bdim_src, vx, vy, vz);
+                if (cblas_voxel_inside_sdf(raw) && ((raw >> 28u) & 0x3u) == 0u) {
                     uint8_t mid = (uint8_t)(raw & 0xFFu);
                     if (mid == 0u) mid = 1u;
-                    int dq = tmv_blas_raw_damage_q5(raw);
+                    int dq = cblas_get_voxel_damage_q5(raw);
                     out_solid64[bit] = 1u;
                     out_mat64[bit]   = mid;
                     out_dmg64[bit]   = (float)dq * (1.0f / 31.0f);
@@ -252,10 +240,10 @@ static inline int tmv_psol_inject_thermal_quench_c(
                 if (d2 > r2) continue;
 
                 int svx = ox + vx, svy = oy + vy, svz = oz + vz;
-                uint32_t raw = tmv_blas_get_u32_fast(bdir, bhdr, bpool, dim_src, bdim_src, svx, svy, svz);
+                uint32_t raw = cblas_pyramid_get_u32(bdir, bhdr, bpool, dim_src, bdim_src, svx, svy, svz);
                 if (raw == 0u || ((raw >> 28u) & 7u) != 0u) continue;
 
-                float trock = tmv_blas_raw_temp_k(raw);
+                float trock = cblas_get_voxel_temp_k(raw);
                 float dT    = tq - trock; /* negative `< -350 K` when cold water hits incandescent rock! */
                 if (fabsf(dT) < 340.0f) continue;
 
@@ -269,7 +257,7 @@ static inline int tmv_psol_inject_thermal_quench_c(
                         uint32_t bpid = bsl & CPDE_PAYLOAD30;
                         int bbit = cpde_local_bit(svx & 3, svy & 3, svz & 3);
                         float t_after = trock + 0.55f * dT * w;
-                        uint32_t nw = tmv_blas_raw_set_temp(raw, fmaxf(295.0f, t_after));
+                        uint32_t nw = cblas_set_solid_voxel_temp(raw, fmaxf(295.0f, t_after));
                         if (nw != raw) {
                             bpool[(size_t)bpid * 64u + (size_t)bbit] = nw;
                             tmv_blas_mark_slot_dirty_fast(bpid, pool_cap, bhdr, gpu_headers, dirty_mask, out_dirty_pids, io_ndirty, max_dirty);
@@ -277,7 +265,7 @@ static inline int tmv_psol_inject_thermal_quench_c(
                     }
                 }
 
-                if (!tmv_blas_raw_inside_sdf(raw)) continue;
+                if (!cblas_voxel_inside_sdf(raw)) continue;
 
                 int bx = vx >> 2, by = vy >> 2, bz = vz >> 2;
                 uint32_t sl = sdir[(bz * 8 + by) * 8 + bx];
@@ -386,10 +374,10 @@ static inline int tmv_psol_has_pending_write_c(
                     int svy = oy + by * 4 + ((bit >> 2) & 3);
                     int svz = oz + bz * 4 + ((bit >> 4) & 3);
                     if (svx < 0 || svx >= dim_src || svy < 0 || svy >= dim_src || svz < 0 || svz >= dim_src) continue;
-                    uint32_t raw = tmv_blas_get_u32_fast(bdir, bhdr, bpool, dim_src, bdim_src, svx, svy, svz);
-                    if (!tmv_blas_raw_inside_sdf(raw) || ((raw >> 28u) & 0x3u) != 0u) continue;
+                    uint32_t raw = cblas_pyramid_get_u32(bdir, bhdr, bpool, dim_src, bdim_src, svx, svy, svz);
+                    if (!cblas_voxel_inside_sdf(raw) || ((raw >> 28u) & 0x3u) != 0u) continue;
                     if (d_f >= 0.95f) return 1;
-                    int old_dq = tmv_blas_raw_damage_q5(raw);
+                    int old_dq = cblas_get_voxel_damage_q5(raw);
                     int new_dq = (int)roundf(d_f * 31.0f);
                     if (new_dq > 30) new_dq = 30;
                     if (new_dq > old_dq) return 1;
@@ -470,8 +458,8 @@ static inline void tmv_psol_harvest_damage_c(
                     int svz = oz + bz * 4 + ((bit >> 4) & 3);
                     if (svx < 0 || svx >= dim_src || svy < 0 || svy >= dim_src || svz < 0 || svz >= dim_src) continue;
 
-                    uint32_t raw = tmv_blas_get_u32_fast(bdir, bhdr, bpool, dim_src, bdim_src, svx, svy, svz);
-                    if (!tmv_blas_raw_inside_sdf(raw) || ((raw >> 28u) & 0x3u) != 0u) continue;
+                    uint32_t raw = cblas_pyramid_get_u32(bdir, bhdr, bpool, dim_src, bdim_src, svx, svy, svz);
+                    if (!cblas_voxel_inside_sdf(raw) || ((raw >> 28u) & 0x3u) != 0u) continue;
 
                     if (d_f >= 0.95f) {
                         /* Full Griffith / Phase-Field fracture -> convert to traction-free crack face! */
@@ -491,11 +479,11 @@ static inline void tmv_psol_harvest_damage_c(
                             n_sever++;
                         }
                     } else {
-                        int old_dq = tmv_blas_raw_damage_q5(raw);
+                        int old_dq = cblas_get_voxel_damage_q5(raw);
                         int new_dq = (int)roundf(d_f * 31.0f);
                         if (new_dq > 30) new_dq = 30;
                         if (new_dq > old_dq) {
-                            uint32_t nw = tmv_blas_raw_set_damage_q5(raw, new_dq);
+                            uint32_t nw = cblas_set_voxel_damage_q5(raw, new_dq);
                             int bbi = (((svz >> 2) * bdim_src) + (svy >> 2)) * bdim_src + (svx >> 2);
                             uint32_t bsl = bdir[bbi];
                             if ((bsl & CPDE_FOLD_BIT) != 0u) {
@@ -553,7 +541,7 @@ static inline int tmv_passive_melt_hot_blas_c(
         int bz = bi / (bdim_src * bdim_src);
         if ((sl & CPDE_FOLD_BIT) != 0u) {
             uint32_t fraw = sl & CPDE_PAYLOAD30;
-            if (fraw == 0u || ((fraw >> 28u) & 3u) != 0u || !tmv_blas_raw_inside_sdf(fraw)) continue;
+            if (fraw == 0u || ((fraw >> 28u) & 3u) != 0u || !cblas_voxel_inside_sdf(fraw)) continue;
             uint32_t ftq = (fraw >> 16u) & 0x7Fu;
             if (ftq < 45u) continue;
             float ftk = 300.0f + 20.0f * (float)ftq;
@@ -579,7 +567,7 @@ static inline int tmv_passive_melt_hot_blas_c(
             smask &= (smask - 1ULL);
             uint32_t raw = p64[bit];
             if (raw == 0u || ((raw >> 28u) & 3u) != 0u) continue;
-            if (!tmv_blas_raw_inside_sdf(raw)) continue;
+            if (!cblas_voxel_inside_sdf(raw)) continue;
             uint32_t tq = (raw >> 16u) & 0x7Fu;
             if (tq < 45u) continue; /* `< 1,200 K` fast skip */
             float tk  = 300.0f + 20.0f * (float)tq;

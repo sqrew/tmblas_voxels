@@ -135,25 +135,6 @@
   #endif
   }")
 
-;; Orthonormalize `(fwd, up)` so `rgt = normalize(fwd x up)` and `up = rgt x fwd` (`0` roll drift!)
-(defn orthonormalize-cam! [fwd-io up-io]
-  (let [f0 (Vector3.normalize fwd-io)
-        u0 (Vector3.normalize up-io)
-        rc (Vector3.cross &f0 &u0)
-        rm (Vector3.mag &rc)
-        rg (if (> rm 0.0001)
-             (Vector3.mul &rc (/ 1.0 rm))
-             (Vector3.normalize &(Vector3.cross &f0 &(Vector3.init 0.0 0.0 1.0))))
-        up (Vector3.normalize &(Vector3.cross &rg &f0))]
-    (do
-      (Vector3.set-x! fwd-io @(Vector3.x &f0))
-      (Vector3.set-y! fwd-io @(Vector3.y &f0))
-      (Vector3.set-z! fwd-io @(Vector3.z &f0))
-      (Vector3.set-x! up-io  @(Vector3.x &up))
-      (Vector3.set-y! up-io  @(Vector3.y &up))
-      (Vector3.set-z! up-io  @(Vector3.z &up))
-      rg)))
-
 ;; Compute active target ray direction: center crosshair when pointer-locked or over HUD, else live cursor ray!
 (defn aim-ray-dir [app]
   (let [locked? (> (tmv-pointer-locked) 0)
@@ -198,7 +179,7 @@
             f1 (Vector3.normalize &(Vector3.init -0.25 -0.16 0.95))
             u1 (Vector3.init 0.0 1.0 0.0)]
         (do
-          (ignore (orthonormalize-cam! &f1 &u1))
+          (ignore (GeodeScene.orthonormalize-nav-cam! &f1 &u1))
           (TmvApp.set-cam-pos! app p1)
           (TmvApp.set-cam-scale! app s1)
           (TmvApp.set-cam-fwd! app f1)
@@ -211,7 +192,7 @@
               f2 (Vector3.normalize &(Vector3.init 0.0 -0.05 1.0))
               u2 (Vector3.init 0.0 1.0 0.0)]
           (do
-            (ignore (orthonormalize-cam! &f2 &u2))
+            (ignore (GeodeScene.orthonormalize-nav-cam! &f2 &u2))
             (TmvApp.set-cam-pos! app p2)
             (TmvApp.set-cam-scale! app s2)
             (TmvApp.set-cam-fwd! app f2)
@@ -227,7 +208,7 @@
                 f3    (Quaternion.rotate vrot &(Vector3.normalize &(Vector3.init -0.66 0.14 0.74)))
                 u3    (Quaternion.rotate vrot &(Vector3.init 0.0 1.0 0.0))]
             (do
-              (ignore (orthonormalize-cam! &f3 &u3))
+              (ignore (GeodeScene.orthonormalize-nav-cam! &f3 &u3))
               (TmvApp.set-cam-pos! app p3)
               (TmvApp.set-cam-scale! app vscl)
               (TmvApp.set-cam-fwd! app f3)
@@ -243,7 +224,7 @@
                   f4    (Quaternion.rotate prot &(Vector3.normalize &(Vector3.init -0.31 -0.20 0.93)))
                   u4    (Quaternion.rotate prot &(Vector3.init 0.0 1.0 0.0))]
               (do
-                (ignore (orthonormalize-cam! &f4 &u4))
+                (ignore (GeodeScene.orthonormalize-nav-cam! &f4 &u4))
                 (TmvApp.set-cam-pos! app p4)
                 (TmvApp.set-cam-scale! app pscl)
                 (TmvApp.set-cam-fwd! app f4)
@@ -263,7 +244,7 @@
                     f5     (Vector3.normalize &(Vector3.mul &v5-raw -1.0))
                     u5     (Vector3.init 0.0 1.0 0.0)]
                 (do
-                  (ignore (orthonormalize-cam! &f5 &u5))
+                  (ignore (GeodeScene.orthonormalize-nav-cam! &f5 &u5))
                   (TmvApp.set-cam-pos! app p5)
                   (TmvApp.set-cam-scale! app s5)
                   (TmvApp.set-cam-fwd! app f5)
@@ -286,7 +267,7 @@
           (GeodeScene.sync-merged-headers! sc)
           (tmv-upload-pool
             gpu
-            (cslab-arr-ptr (GeodeScene.gpu-headers sc))
+            (cinterop-u32-arr-ptr (GeodeScene.gpu-headers sc))
             (RingPool.raw-ptr (GeodeScene.ring-pool sc))
             @(RingPool.cap-pow2 (GeodeScene.ring-pool sc)))
           (GeodeScene.set-pool-dirty! sc false)
@@ -301,9 +282,9 @@
             (do
               (tmv-upload-pool-slots-batched
                 gpu
-                (cblas-int-arr-ptr dslots)
+                (cinterop-i32-arr-ptr dslots)
                 nd
-                (cslab-arr-ptr (GeodeScene.gpu-headers sc))
+                (cinterop-u32-arr-ptr (GeodeScene.gpu-headers sc))
                 (RingPool.raw-ptr (GeodeScene.ring-pool sc)))
               (GeodeScene.clear-dirty-pool-slots! sc)))))
 
@@ -322,7 +303,7 @@
                       @(FluidParcel.gpu-slot fp)
                       @(Array.unsafe-nth &z2 0)
                       @(Array.unsafe-nth &z2 1)
-                      (cslab-arr-ptr slab)))
+                      (cinterop-u32-arr-ptr slab)))
                   ;; Ensure post-`step-fluids!` thermal/atmos/melt updates ALSO bind active bricks for `cs_fluid_bricks`
                   ;; (`tmv_set_active_fluid_bricks` deduplicates `r_pid` in O(1) so zero duplicate workgroups occur!)
                   (when (not rock-pool?)
@@ -343,14 +324,14 @@
             (do
               (tmv-upload-blas-topo
                 gpu b
-                (cslab-arr-ptr (PyramidBlas64.s1-occ blas))
-                (cslab-arr-ptr (PyramidBlas64.dir blas)))
+                (cinterop-u32-arr-ptr (PyramidBlas64.s1-occ blas))
+                (cinterop-u32-arr-ptr (PyramidBlas64.dir blas)))
               (Array.aset! bdty b false)))))
 
       (let [ab   (GeodeScene.gpu-active-bricks sc)
             n-ab (/ (Array.length ab) 4)]
         (do
-          (tmv-set-active-fluid-bricks gpu (cslab-arr-ptr ab) n-ab)
+          (tmv-set-active-fluid-bricks gpu (cinterop-u32-arr-ptr ab) n-ab)
           (while (> (Array.length ab) 0)
             (ignore (Array.pop-back! ab)))))
 
@@ -360,8 +341,8 @@
           (do
             (tmv-upload-hashdag
               gpu
-              (cslab-arr-ptr &gnodes) (Array.length &gnodes)
-              (cslab-arr-ptr &gchild) (Array.length &gchild))
+              (cinterop-u32-arr-ptr &gnodes) (Array.length &gnodes)
+              (cinterop-u32-arr-ptr &gchild) (Array.length &gchild))
             (GeodeScene.set-dag-dirty! sc false))))
 
       (if @(GeodeScene.gpu-pde-on sc)
@@ -371,11 +352,11 @@
           (while (and (or (< u-cnt 4) (and (< u-cnt 8) (GeodeScene.has-unuploaded-atmos-vol? sc)))
                       (GeodeScene.pack-next-dirty-atmos-slot! sc slot1 (TmvApp.atmos-vol-buf app)))
             (do
-              (tmv-upload-atmos-vol gpu @(Array.unsafe-nth slot1 0) (cslab-arr-ptr (TmvApp.atmos-vol-buf app)))
+              (tmv-upload-atmos-vol gpu @(Array.unsafe-nth slot1 0) (cinterop-u32-arr-ptr (TmvApp.atmos-vol-buf app)))
               (set! u-cnt (+ u-cnt 1))))))
       (GeodeScene.pack-atmos-xforms-gpu! sc (TmvApp.cam-pos app) (TmvApp.cam-scale app) (TmvApp.atmos-xform app))
       (tmv-set-atmos-xform
-        (ccoords-flt-arr-ptr (TmvApp.atmos-xform app))
+        (cinterop-f32-arr-ptr (TmvApp.atmos-xform app))
         (GeodeScene.active-pocket-max-pres-kpa sc (TmvApp.cam-pos app) (TmvApp.cam-scale app))
         (GeodeScene.total-active-atmos-bricks sc)))))
 
@@ -826,8 +807,8 @@
                             (if (< (Double.abs dot-up) 0.985)
                               (TmvApp.set-cam-fwd! app f-new)
                               (TmvApp.set-cam-fwd! app f-yaw))
-                            (ignore (orthonormalize-cam! (TmvApp.cam-fwd app) (TmvApp.cam-up app))))))
-                      (let [rgt-f (orthonormalize-cam! (TmvApp.cam-fwd app) (TmvApp.cam-up app))]
+                            (ignore (GeodeScene.orthonormalize-nav-cam! (TmvApp.cam-fwd app) (TmvApp.cam-up app))))))
+                      (let [rgt-f (GeodeScene.orthonormalize-nav-cam! (TmvApp.cam-fwd app) (TmvApp.cam-up app))]
                         (when (> (+ (Double.abs mv-f) (+ (Double.abs mv-r) (Double.abs mv-u))) 0.01)
                           (let [dir-f (Vector3.mul (TmvApp.cam-fwd app) mv-f)
                                 dir-r (Vector3.mul &rgt-f mv-r)
@@ -840,7 +821,7 @@
                               (TmvApp.set-cam-pos! app
                                 (InfinitePos.add-scaled (TmvApp.cam-pos app) &step (TmvApp.cam-scale app)))))))))
 
-                  (let [rgt (orthonormalize-cam! (TmvApp.cam-fwd app) (TmvApp.cam-up app))]
+                  (let [rgt (GeodeScene.orthonormalize-nav-cam! (TmvApp.cam-fwd app) (TmvApp.cam-up app))]
                     (do
                   ;; 4. Multi-Tool Cross-Octave Dispatch + Swept 3D Laser + Telescoping Brush + 6-DOF Tractor Beam!
                   (when (and (> (tmv-key-down win 72) 0) (<= @(TmvApp.brush-cd app) 0.0)) ;; Hold 'H' -> Thermal Melt / Spark Beam!
@@ -1031,7 +1012,7 @@
                                               (TmvApp.set-brush-cd! app (if lmb? 0.065 0.13))))))))))))))))
 
                   ;; 5. Sync Dirty `BLAS` / `RingPool` / `HashDag64`, Dispatch `@workgroup_size(4,4,4)` Active-Brick Compute, & Render!
-                  (let [nlbm0 (GeodeScene.total-active-fine-bricks (TmvApp.scene app))]
+                  (let [nfbr0 (GeodeScene.total-active-fine-bricks (TmvApp.scene app))]
                     (do
                       (sync-scene-to-gpu! app)
                       (let [sc       (TmvApp.scene app)
@@ -1051,7 +1032,7 @@
                             nbnc     @(GeodeScene.bounce-count sc)
                             nfrc     @(GeodeScene.fracture-count sc)
                             nfld     (Array.length (GeodeScene.fluids sc))
-                            nlbm     nlbm0
+                            nfbr     nfbr0
                             asp      (/ (Double.from-int (max 1 @(TmvApp.width app)))
                                         (Double.from-int (max 1 @(TmvApp.height app))))
                             cone-t   (/ (* 2.0 0.577350269) (Double.from-int (max 64 @(TmvApp.height app))))
@@ -1070,7 +1051,7 @@
                             nbps     (Array.length bps)
                             bpi      (if (> nbps 0) (Int.clamp 0 (- nbps 1) @(GeodeScene.active-bp sc)) 0)
                             bp-nm    (if (> nbps 0)
-                                       (String.cstr (TmvBlueprint.name (Array.unsafe-nth bps bpi)))
+                                       (String.cstr (BlasBlueprint.name (Array.unsafe-nth bps bpi)))
                                        (cstr "None"))
                             cur-pid  (GeodeScene.best-pocket-for-pos-and-scale w (TmvApp.cam-pos app) (TmvApp.cam-scale app))
                             loc-ts   (GeodeScene.pocket-time-scale sc cur-pid)]
@@ -1082,16 +1063,16 @@
                             bpi nbps bp-nm loc-ts)
                           (tmv-render-frame
                             gpu surf
-                            (ccoords-flt-arr-ptr (TmvApp.tlas-floats app)) n-inst
-                            (ccoords-flt-arr-ptr (TmvApp.mlas-floats app)) n-mlas
-                            (ccoords-flt-arr-ptr (TmvApp.taylor-floats app)) 160.0
-                            (cslab-arr-ptr (TmvApp.bvh-words app)) n-bvh
-                            (cslab-arr-ptr (TmvApp.bvh-prims app)) n-prim
+                            (cinterop-f32-arr-ptr (TmvApp.tlas-floats app)) n-inst
+                            (cinterop-f32-arr-ptr (TmvApp.mlas-floats app)) n-mlas
+                            (cinterop-f32-arr-ptr (TmvApp.taylor-floats app)) 160.0
+                            (cinterop-u32-arr-ptr (TmvApp.bvh-words app)) n-bvh
+                            (cinterop-u32-arr-ptr (TmvApp.bvh-prims app)) n-prim
                             @(Vector3.x (TmvApp.cam-fwd app)) @(Vector3.y (TmvApp.cam-fwd app)) @(Vector3.z (TmvApp.cam-fwd app))
                             @(Vector3.x &rgt) @(Vector3.y &rgt) @(Vector3.z &rgt)
                             @(Vector3.x (TmvApp.cam-up app)) @(Vector3.y (TmvApp.cam-up app)) @(Vector3.z (TmvApp.cam-up app))
                             0.577350269 asp @(TmvApp.sim-time app)
-                            cone-t n-dag nbnc nfrc nfld nlbm
+                            cone-t n-dag nbnc nfrc nfld nfbr
                             log10-s 1.0 (GeodeScene.nav-lock-hud-code (TmvApp.nav app))
                             ema (String.cstr &s-txt)
                             (Array.length &vis-p)

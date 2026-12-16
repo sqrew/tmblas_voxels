@@ -1,17 +1,16 @@
 ;; =============================================================================
 ;; tmblas_voxels / src/scene_blueprints.carp
-;; Scale-Invariant Single- & Multi-BLAS Contraption Blueprints (`TmvBlueprint`)
+;; Scale-Invariant Single- & Multi-BLAS Contraption Blueprints (`BlasBlueprint`)
 ;;
 ;; Capabilities:
 ;;   - Graph-BFS Contraption Capture (`capture-contraption-blueprint!`):
 ;;     Captures any single `PyramidBlas64` sculpture OR an entire multi-body
 ;;     jointed mechanism (`Weld`, `Ball`, `Hinge+Motor`, `Slider+Piston`, plus
-;;     pocket-pinned bearings!) into a `0-RingPool-slot` `TmvBlueprint`!
+;;     pocket-pinned bearings!) into a `0-RingPool-slot` `BlasBlueprint`!
 ;;   - Scale-Covariant Stamping (`stamp-blueprint-in-pocket!`):
 ;;     Stamps working copies into ANY `TmblasPocket` across 60+ orders of
 ;;     magnitude (`1.2 km` Menger -> `1 m` Geode -> `0.25 mm` Vault -> `1 um`!)
-;;     with exact dimensional scaling (`vs ~ s`, `limits ~ s`, `v_slider ~ s`,
-;;     `F_slider ~ s^4`, `tau_hinge ~ s^5`, `F_break ~ s^3`, `tau_break ~ s^4`)!
+;;     via `carp-blas-physics` `BlasBlueprints`!
 ;; =============================================================================
 
 (defmodule GeodeScene
@@ -30,85 +29,20 @@
             (GeodeScene.set-active-bp! sc idx)
             idx)))))
 
-  ;; Materialize a `TmvBlueprintPart` into a newly allocated dynamic BLAS slot (`>= TMV_BASE_NUM_BLAS`),
+  ;; Materialize a `BlasBlueprintPart` into a newly allocated dynamic BLAS slot (`>= TMV_BASE_NUM_BLAS`),
   ;; queueing all unfolded `RingPool` slots for WebGPU upload (`0` blocky bricks!)
   (defn unpack-blueprint-part-to-blas! [sc part]
-    (let [pool  (GeodeScene.ring-pool sc)
-          dst   (PyramidBlas64.new pool 64 1)
-          folds (TmvBlueprintPart.fold-bricks part)
-          raws  (TmvBlueprintPart.raw-bricks part)
-          nf    (/ (Array.length folds) 2)
-          nr    (/ (Array.length raws) 69)
-          z     (Uint32.from-long 0l)
-          hot?  false]
+    (let [dst  (BlasBlueprints.unpack-part! part (GeodeScene.ring-pool sc))
+          hot? (BlasBlueprints.part-has-temp-above? part 340.0)
+          bid  (alloc-dynamic-blas-slot! sc dst)]
       (do
-        (for [fi 0 nf]
-          (let [bi-u  @(Array.unsafe-nth folds (* fi 2))
-                pay30 @(Array.unsafe-nth folds (+ (* fi 2) 1))
-                bi    (cslab-u2i bi-u)
-                bx    (Int.bit-and bi 15)
-                by    (Int.bit-and (Int.bit-shift-right bi 4) 15)
-                bz    (Int.bit-and (Int.bit-shift-right bi 8) 15)]
-            (do
-              (when (> (cblas-get-voxel-temp-k pay30) 340.0)
-                (set! hot? true))
-              (PyramidBlas64.set-folded-brick! &dst pool bx by bz pay30))))
-        (for [ri 0 nr]
-          (let [base (* ri 69)
-                bi   (cslab-u2i @(Array.unsafe-nth raws base))
-                olo  @(Array.unsafe-nth raws (+ base 1))
-                ohi  @(Array.unsafe-nth raws (+ base 2))
-                slo  @(Array.unsafe-nth raws (+ base 3))
-                shi  @(Array.unsafe-nth raws (+ base 4))
-                bx   (Int.bit-and bi 15)
-                by   (Int.bit-and (Int.bit-shift-right bi 4) 15)
-                bz   (Int.bit-and (Int.bit-shift-right bi 8) 15)
-                ep   (PyramidBlas64.ensure-unfolded-brick! &dst pool bx by bz true)]
-            (when (> ep 0)
-              (let [hb (* ep 8)]
-                (do
-                  (Array.aset! (PyramidBlas64.headers &dst) (+ hb 0) olo)
-                  (Array.aset! (PyramidBlas64.headers &dst) (+ hb 1) ohi)
-                  (Array.aset! (PyramidBlas64.headers &dst) (+ hb 2) slo)
-                  (Array.aset! (PyramidBlas64.headers &dst) (+ hb 3) shi)
-                  (Array.aset! (PyramidBlas64.headers &dst) (+ hb 4) z)
-                  (Array.aset! (PyramidBlas64.headers &dst) (+ hb 5) z)
-                  (for [bit 0 64]
-                    (let [w @(Array.unsafe-nth raws (+ base (+ 5 bit)))]
-                      (do
-                        (when (and (not (Uint32.= w z)) (> (cblas-get-voxel-temp-k w) 340.0))
-                          (set! hot? true))
-                        (RingPool.write-word! pool ep bit w)))))))))
-        (rebuild-s1-occ! &dst)
-        (let [bid (alloc-dynamic-blas-slot! sc dst)]
+        (when (>= bid 0)
           (do
-            (when (>= bid 0)
-              (do
-                (Array.aset! (GeodeScene.blas-dirty sc) bid true)
-                (Array.aset! (GeodeScene.blas-therm sc) bid hot?)
-                (queue-all-blas-dirty-slots! sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
-                (refresh-folded-total! sc)))
-            bid)))))
-
-  (defn bp-index-of-iid [iids target]
-    (let [found -1]
-      (do
-        (for [i 0 (Array.length iids)]
-          (when (and (< found 0) (= @(Array.unsafe-nth iids i) target))
-            (set! found i)))
-        found)))
-
-  (defn align-up-to-vec3 [target-up]
-    (let [tup  (Vector3.normalize target-up)
-          y0   (Vector3.init 0.0 1.0 0.0)
-          cr   (Vector3.cross &y0 &tup)
-          cm   (Vector3.mag &cr)
-          dt-u (Double.clamp -1.0 1.0 (Vector3.dot &y0 &tup))]
-      (if (> cm 0.0001)
-        (Quaternion.from-axis-angle (Vector3.mul &cr (/ 1.0 cm)) (Double.acos dt-u))
-        (if (< dt-u 0.0)
-          (Quaternion.from-axis-angle (Vector3.init 1.0 0.0 0.0) 3.141592653589793)
-          (Quaternion.identity)))))
+            (Array.aset! (GeodeScene.blas-dirty sc) bid true)
+            (Array.aset! (GeodeScene.blas-therm sc) bid hot?)
+            (queue-all-blas-dirty-slots! sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
+            (refresh-folded-total! sc)))
+        bid)))
 
   ;; Capture `(pid, root-iid)` + all connected 6-DOF `DynBody`s & `GeodeJoint`s via BFS into `sc.blueprints`,
   ;; normalized by `ref-local` (in `pid`'s pocket-local distance units; `<= 0.0` auto-normalizes to contraption bounding span)!
@@ -145,7 +79,7 @@
                                       ib  @(GeodeJoint.inst-b gj)
                                       nbr (if (= ia cur) ib (if (= ib cur) ia -1))]
                                   (when (and (>= nbr 0)
-                                             (and (< (bp-index-of-iid &part-iids nbr) 0)
+                                             (and (< (BlasBlueprints.index-of-id &part-iids nbr) 0)
                                                   (>= (find-dyn-body-idx sc pid nbr) 0)))
                                     (Array.push-back! &part-iids nbr)))))))))))
 
@@ -156,11 +90,8 @@
                       auto-ref (max (Double.pow 10.0 -290.0) (* 20.0 @(TlasEntry.voxel-size root-ent)))
                       rloc     (if (> ref-local (Double.pow 10.0 -290.0)) ref-local auto-ref)
                       inv-r    (/ 1.0 rloc)
-                      inv-r3   (* inv-r (* inv-r inv-r))
-                      inv-r4   (* inv-r3 inv-r)
-                      inv-r5   (* inv-r4 inv-r)
-                      parts    (the (Array TmvBlueprintPart) [])
-                      bp-jnts  (the (Array TmvBlueprintJoint) [])]
+                      parts    (the (Array BlasBlueprintPart) [])
+                      bp-jnts  (the (Array BlasBlueprintJoint) [])]
                   (do
                     (for [i 0 np]
                       (let [iid @(Array.unsafe-nth &part-iids i)
@@ -183,13 +114,10 @@
                               spn (+ (Vector3.mag &(Vector3.sub &gp &cent)) (* 0.65 hd))]
                           (when (> spn auto-ref)
                             (set! auto-ref spn)))))
-                    (set! rloc   (if (> ref-local (Double.pow 10.0 -290.0)) ref-local auto-ref))
-                    (set! inv-r  (/ 1.0 rloc))
-                    (set! inv-r3 (* inv-r (* inv-r inv-r)))
-                    (set! inv-r4 (* inv-r3 inv-r))
-                    (set! inv-r5 (* inv-r4 inv-r))
+                    (set! rloc  (if (> ref-local (Double.pow 10.0 -290.0)) ref-local auto-ref))
+                    (set! inv-r (/ 1.0 rloc))
 
-                    ;; 3. Pack each `PyramidBlas64` part into `0-RingPool-slot` `TmvBlueprintPart`
+                    ;; 3. Pack each `PyramidBlas64` part into `0-RingPool-slot` `BlasBlueprintPart`
                     (for [i 0 np]
                       (let [iid  @(Array.unsafe-nth &part-iids i)
                             di   (find-dyn-body-idx sc pid iid)
@@ -211,7 +139,7 @@
                                      @(StaticBody.half-diag (Array.unsafe-nth (GeodeScene.static-bodies sc) si))
                                      (* 28.0 vs)))
                             rpos (Vector3.mul &(Vector3.sub &gp &cent) inv-r)
-                            part (pack-blas-to-blueprint-part
+                            part (BlasBlueprints.pack-part
                                    (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
                                    (GeodeScene.ring-pool sc)
                                    &rpos &rot (* vs inv-r) (* hd inv-r) false)]
@@ -225,69 +153,31 @@
                           (when (and (= @(GeodeJoint.pocket-id gj) pid) @(BlasJoint.active j))
                             (let [ia @(GeodeJoint.inst-a gj)
                                   ib @(GeodeJoint.inst-b gj)
-                                  pa (if (< ia 0) -1 (bp-index-of-iid &part-iids ia))
-                                  pb (if (< ib 0) -1 (bp-index-of-iid &part-iids ib))]
+                                  pa (if (< ia 0) -1 (BlasBlueprints.index-of-id &part-iids ia))
+                                  pb (if (< ib 0) -1 (BlasBlueprints.index-of-id &part-iids ib))]
                               (when (or (>= pa 0) (>= pb 0))
-                                ;; Ensure if one endpoint is world/static-pinned (`-1`), normalize it cleanly!
-                                (let [ok-a  [false] dyn-a [false]
-                                      ok-b  [false] dyn-b [false]
-                                      ba    (snapshot-endpoint-body sc pid ia &ok-a &dyn-a)
-                                      bb    (snapshot-endpoint-body sc pid ib &ok-b &dyn-b)
-                                      ga    (BlasDynamics.geometric-center &ba)
-                                      gb    (BlasDynamics.geometric-center &bb)
-                                      qa    (BlasRigidBody.rot &ba)
-                                      qb    (BlasRigidBody.rot &bb)
-                                      rancA (if (>= pa 0)
-                                              (Vector3.mul (BlasJoint.anchor-a j) inv-r)
-                                              (let [pwa (Vector3.add &ga &(Quaternion.rotate qa (BlasJoint.anchor-a j)))]
-                                                (Vector3.mul &(Vector3.sub &pwa &cent) inv-r)))
-                                      rancB (if (>= pb 0)
-                                              (Vector3.mul (BlasJoint.anchor-b j) inv-r)
-                                              (let [pwb (Vector3.add &gb &(Quaternion.rotate qb (BlasJoint.anchor-b j)))]
-                                                (Vector3.mul &(Vector3.sub &pwb &cent) inv-r)))
-                                      axA   (if (>= pa 0)
-                                              @(BlasJoint.axis-a j)
-                                              (Quaternion.rotate qa (BlasJoint.axis-a j)))
-                                      axB   (if (>= pb 0)
-                                              @(BlasJoint.axis-b j)
-                                              (Quaternion.rotate qb (BlasJoint.axis-b j)))
-                                      rrot  (if (and (>= pa 0) (>= pb 0))
-                                              @(BlasJoint.rel-rot j)
-                                              (if (< pa 0)
-                                                (Quaternion.normalize &(Quaternion.mul qa (BlasJoint.rel-rot j)))
-                                                (Quaternion.normalize
-                                                  &(Quaternion.mul (BlasJoint.rel-rot j) &(Quaternion.conjugate qb)))))
-                                      vxa   (if (>= pa 0) @(GeodeJoint.vox-a gj) (Vector3.init -1 -1 -1))
-                                      vxb   (if (>= pb 0) @(GeodeJoint.vox-b gj) (Vector3.init -1 -1 -1))
-                                      kind  @(BlasJoint.kind j)
-                                      hasl? (<= @(BlasJoint.min-limit j) @(BlasJoint.max-limit j))
-                                      rmin  (if hasl? (* @(BlasJoint.min-limit j) inv-r) 1.0)
-                                      rmax  (if hasl? (* @(BlasJoint.max-limit j) inv-r) -1.0)
-                                      rmvel (if (= kind BLAS_JOINT_SLIDER)
-                                              (* @(BlasJoint.motor-vel j) inv-r)
-                                              @(BlasJoint.motor-vel j))
-                                      rmfrc (if (= kind BLAS_JOINT_HINGE)
-                                              (* @(BlasJoint.max-motor-force j) inv-r5)
-                                              (* @(BlasJoint.max-motor-force j) inv-r4))
-                                      rbf   (* @(BlasJoint.break-force j) inv-r3)
-                                      rbt   (* @(BlasJoint.break-torque j) inv-r4)]
+                                (let [ok-a [false] dyn-a [false]
+                                      ok-b [false] dyn-b [false]
+                                      ba   (snapshot-endpoint-body sc pid ia &ok-a &dyn-a)
+                                      bb   (snapshot-endpoint-body sc pid ib &ok-b &dyn-b)]
                                   (Array.push-back! &bp-jnts
-                                    (TmvBlueprintJoint.init
-                                      kind pa pb vxa vxb rancA rancB axA axB rrot
-                                      rmin rmax rmvel rmfrc rbf rbt
+                                    (BlasBlueprints.normalize-joint
+                                      j pa pb
+                                      (GeodeJoint.vox-a gj) (GeodeJoint.vox-b gj)
+                                      &ba &bb &cent rloc
                                       @(GeodeJoint.pde-motor-gain gj))))))))))
 
                     ;; Keep library bounded (`<= 12` slots, preserving Starter Blueprint `#0`!)
                     (when (>= (Array.length (GeodeScene.blueprints sc)) 12)
                       (let [old  (GeodeScene.blueprints sc)
-                            kept (the (Array TmvBlueprint) [@(Array.unsafe-nth old 0)])]
+                            kept (the (Array BlasBlueprint) [@(Array.unsafe-nth old 0)])]
                         (do
                           (for [m 2 (Array.length old)]
                             (Array.push-back! &kept @(Array.unsafe-nth old m)))
                           (GeodeScene.set-blueprints! sc kept))))
 
                     (Array.push-back! (GeodeScene.blueprints sc)
-                      (TmvBlueprint.init @bp-name parts bp-jnts))
+                      (BlasBlueprint.init @bp-name parts bp-jnts))
                     (let [slot (- (Array.length (GeodeScene.blueprints sc)) 1)]
                       (do
                         (GeodeScene.set-active-bp! sc slot)
@@ -304,15 +194,12 @@
                   (or (< pid 0) (>= pid (Array.length pocks)))))
         -1
         (let [bp       @(Array.unsafe-nth bps bp-idx)
-              parts    (TmvBlueprint.parts &bp)
-              bp-jnts  (TmvBlueprint.joints &bp)
+              parts    (BlasBlueprint.parts &bp)
+              bp-jnts  (BlasBlueprint.joints &bp)
               np       (Array.length parts)
               nj       (Array.length bp-jnts)
               pock     (Array.unsafe-nth pocks pid)
               s        (max (Double.pow 10.0 -290.0) target-local)
-              s3       (* s (* s s))
-              s4       (* s3 s)
-              s5       (* s4 s)
               s-1m     (InfiniteScale.from-meters 1.0)
               p-rat    (min 1.0 (max 0.0 (InfiniteScale.ratio-f64 (TmblasPocket.scale pock) &s-1m)))
               p3       (* p-rat (* p-rat p-rat))
@@ -332,11 +219,11 @@
                           bid (unpack-blueprint-part-to-blas! sc pt)]
                       (if (< bid 0)
                         (set! ok-all? false)
-                        (let [p-off (Quaternion.rotate &qnorm &(Vector3.mul (TmvBlueprintPart.rel-pos pt) s))
+                        (let [p-off (Quaternion.rotate &qnorm &(Vector3.mul (BlasBlueprintPart.rel-pos pt) s))
                               gpos  (Vector3.add spawn-pos &p-off)
-                              prot  (Quaternion.normalize &(Quaternion.mul &qnorm (TmvBlueprintPart.rel-rot pt)))
-                              pvs   (max (Double.pow 10.0 -290.0) (* @(TmvBlueprintPart.rel-vs pt) s))
-                              phd   (max (* 4.0 pvs) (* @(TmvBlueprintPart.rel-hdiag pt) s))
+                              prot  (Quaternion.normalize &(Quaternion.mul &qnorm (BlasBlueprintPart.rel-rot pt)))
+                              pvs   (max (Double.pow 10.0 -290.0) (* @(BlasBlueprintPart.rel-vs pt) s))
+                              phd   (max (* 4.0 pvs) (* @(BlasBlueprintPart.rel-hdiag pt) s))
                               vmass (* 0.02 (* p3 (* pvs (* pvs pvs))))
                               vlum  (* (* 0.03 pvs) (* p-rat p-rat))
                               seq   @(GeodeScene.launch-seq sc)
@@ -356,57 +243,20 @@
             ;; 2. Reconstruct all scaled `GeodeJoint`s (`Weld`, `Ball`, `Hinge+Motor`, `Slider+Piston`)!
             (when (and ok-all? (= (Array.length &new-iids) np))
               (for [k 0 nj]
-                (let [bj   (Array.unsafe-nth bp-jnts k)
-                      pa   @(TmvBlueprintJoint.part-a bj)
-                      pb   @(TmvBlueprintJoint.part-b bj)
-                      ia   (if (and (>= pa 0) (< pa np)) @(Array.unsafe-nth &new-iids pa) -1)
-                      ib   (if (and (>= pb 0) (< pb np)) @(Array.unsafe-nth &new-iids pb) -1)]
+                (let [bj (Array.unsafe-nth bp-jnts k)
+                      pa @(BlasBlueprintJoint.part-a bj)
+                      pb @(BlasBlueprintJoint.part-b bj)
+                      ia (if (and (>= pa 0) (< pa np)) @(Array.unsafe-nth &new-iids pa) -1)
+                      ib (if (and (>= pb 0) (< pb np)) @(Array.unsafe-nth &new-iids pb) -1)]
                   (when (or (>= ia 0) (>= ib 0))
-                    (let [kind  @(TmvBlueprintJoint.kind bj)
-                          ancA  (if (>= ia 0)
-                                  (Vector3.mul (TmvBlueprintJoint.rel-anchor-a bj) s)
-                                  (Vector3.add spawn-pos
-                                    &(Quaternion.rotate &qnorm
-                                       &(Vector3.mul (TmvBlueprintJoint.rel-anchor-a bj) s))))
-                          ancB  (if (>= ib 0)
-                                  (Vector3.mul (TmvBlueprintJoint.rel-anchor-b bj) s)
-                                  (Vector3.add spawn-pos
-                                    &(Quaternion.rotate &qnorm
-                                       &(Vector3.mul (TmvBlueprintJoint.rel-anchor-b bj) s))))
-                          axA   (if (>= ia 0)
-                                  @(TmvBlueprintJoint.axis-a bj)
-                                  (Quaternion.rotate &qnorm (TmvBlueprintJoint.axis-a bj)))
-                          axB   (if (>= ib 0)
-                                  @(TmvBlueprintJoint.axis-b bj)
-                                  (Quaternion.rotate &qnorm (TmvBlueprintJoint.axis-b bj)))
-                          rrot  (if (and (>= ia 0) (>= ib 0))
-                                  @(TmvBlueprintJoint.rel-rot bj)
-                                  (if (< ia 0)
-                                    (Quaternion.normalize &(Quaternion.mul &qnorm (TmvBlueprintJoint.rel-rot bj)))
-                                    (Quaternion.normalize
-                                      &(Quaternion.mul (TmvBlueprintJoint.rel-rot bj) &(Quaternion.conjugate &qnorm)))))
-                          hasl? (<= @(TmvBlueprintJoint.rel-min-lim bj) @(TmvBlueprintJoint.rel-max-lim bj))
-                          lo    (if hasl? (* @(TmvBlueprintJoint.rel-min-lim bj) s) 1.0)
-                          hi    (if hasl? (* @(TmvBlueprintJoint.rel-max-lim bj) s) -1.0)
-                          mvel  (if (= kind BLAS_JOINT_SLIDER)
-                                  (* @(TmvBlueprintJoint.motor-vel bj) s)
-                                  @(TmvBlueprintJoint.motor-vel bj))
-                          mfrc  (if (= kind BLAS_JOINT_HINGE)
-                                  (* @(TmvBlueprintJoint.rel-motor-force bj) s5)
-                                  (* @(TmvBlueprintJoint.rel-motor-force bj) s4))
-                          bf    (* @(TmvBlueprintJoint.rel-break-force bj) s3)
-                          bt    (* @(TmvBlueprintJoint.rel-break-torq bj) s4)
-                          jraw  (BlasJoint.init
-                                  kind true false
-                                  ancA ancB axA axB rrot
-                                  lo hi mvel mfrc bf bt 0.0 0.0)]
+                    (let [jraw (BlasBlueprints.instantiate-joint bj (>= ia 0) (>= ib 0) spawn-pos &qnorm s)]
                       (ignore
                         (add-geode-joint-raw! sc
                           (GeodeJoint.init
                             pid ia ib
-                            @(TmvBlueprintJoint.vox-a bj)
-                            @(TmvBlueprintJoint.vox-b bj)
-                            @(TmvBlueprintJoint.pde-motor-gain bj)
+                            @(BlasBlueprintJoint.vox-a bj)
+                            @(BlasBlueprintJoint.vox-b bj)
+                            @(BlasBlueprintJoint.user-gain bj)
                             jraw))))))))
 
             (when (> (Array.length &new-iids) 0)
@@ -419,20 +269,12 @@
 
   ;; Interactive Cross-Octave Raycast Blueprint Capture (`Key 8` / Tool Mode 9 `RMB`)!
   (defn capture-blueprint-at-ray! [sc ray-origin ray-dir cam-scale]
-    (let [nfwd (Vector3.normalize ray-dir)
-          mhit (TmblasWorld.raycast-pyramids
-                 (GeodeScene.world sc)
-                 (GeodeScene.blas-list sc)
-                 (GeodeScene.ring-pool sc)
-                 ray-origin &nfwd cam-scale 2000000.0
-                 -14.0 20.0 TLAS_LAYER_MATTER)]
-      (if (not @(TmblasMultiscaleHit.hit &mhit))
+    (let [pk (pick-ray-ex sc ray-origin ray-dir cam-scale 2000000.0 -14.0 20.0 TLAS_LAYER_MATTER false -1 -1)]
+      (if (not @(TmvRayPick.hit &pk))
         false
-        (let [pid   @(TmblasMultiscaleHit.pocket-id &mhit)
-              iid   @(TmblasMultiscaleHit.inst-id &mhit)
-              nbp   (Array.length (GeodeScene.blueprints sc))
+        (let [nbp   (Array.length (GeodeScene.blueprints sc))
               bname (String.concat &[@"Captured Rig #" (Int.str nbp)])]
-          (>= (capture-contraption-blueprint! sc pid iid 0.0 &bname) 0)))))
+          (>= (capture-contraption-blueprint! sc @(TmvRayPick.pocket-id &pk) @(TmvRayPick.inst-id &pk) 0.0 &bname) 0)))))
 
   ;; Interactive Cross-Octave Raycast Blueprint Stamper (`Key 9` / Tool Mode 9 `LMB`)!
   ;; Stamps `active-bp` on the hit surface (oriented to surface normal & offset so parts clear the wall/floor!)
@@ -444,29 +286,15 @@
             nfwd   (Vector3.normalize ray-dir)
             nup    (Vector3.normalize cam-up)
             bp-idx (Int.clamp 0 (- (Array.length (GeodeScene.blueprints sc)) 1) @(GeodeScene.active-bp sc))
-            mhit   (TmblasWorld.raycast-pyramids
-                     w (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
-                     ray-origin &nfwd cam-scale 18.0
-                     -14.0 16.0 TLAS_LAYER_MATTER)
-            t-pyr  (if @(TmblasMultiscaleHit.hit &mhit) @(TmblasMultiscaleHit.t-ray-scale &mhit) 18.0)
-            mloc   (Vector3.zero)
-            mnrm   (Vector3.init 0.0 1.0 0.0)
-            t-mng  (raycast-menger-for-atmos sc ray-origin &nfwd cam-scale t-pyr &mloc &mnrm)
-            mng?   (> t-mng 0.0)]
-        (if (or mng? @(TmblasMultiscaleHit.hit &mhit))
-          (let [pid   (if mng? @(GeodeScene.pock-macro sc) @(TmblasMultiscaleHit.pocket-id &mhit))
+            pk     (pick-ray-ex sc ray-origin &nfwd cam-scale 18.0 -14.0 16.0 TLAS_LAYER_MATTER true -1 -1)]
+        (if @(TmvRayPick.hit &pk)
+          (let [pid   @(TmvRayPick.pocket-id &pk)
                 pock  (Array.unsafe-nth (TmblasWorld.pockets w) pid)
                 s-loc (max (Double.pow 10.0 -290.0)
                            (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock)))
-                lhit  (if mng?
-                        mloc
-                        (TmblasWorld.world-pos->pocket-local pock (TmblasMultiscaleHit.world-pos &mhit)))
-                lnrm  (if mng?
-                        (Vector3.normalize &mnrm)
-                        (Vector3.normalize
-                          &(Quaternion.rotate (TmblasPocket.inv-rot pock) (TmblasMultiscaleHit.world-norm &mhit))))
-                spos  (Vector3.add &lhit &(Vector3.mul &lnrm (* 1.35 s-loc)))
-                srot  (align-up-to-vec3 &lnrm)]
+                lnrm  (TmvRayPick.pocket-nrm &pk)
+                spos  (Vector3.add (TmvRayPick.pocket-pt &pk) &(Vector3.mul lnrm (* 1.35 s-loc)))
+                srot  (BlasJoints.align-up-to-dir lnrm)]
             (>= (stamp-blueprint-in-pocket! sc bp-idx pid &spos &srot s-loc) 0))
           (let [wpos  (InfinitePos.add-scaled ray-origin &(Vector3.mul &nfwd 4.8) cam-scale)
                 pid   (best-pocket-for-pos-and-scale w &wpos cam-scale)
@@ -475,6 +303,6 @@
                            (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock)))
                 spos  (TmblasWorld.world-pos->pocket-local pock &wpos)
                 lup   (Vector3.normalize &(Quaternion.rotate (TmblasPocket.inv-rot pock) &nup))
-                srot  (align-up-to-vec3 &lup)]
+                srot  (BlasJoints.align-up-to-dir &lup)]
             (>= (stamp-blueprint-in-pocket! sc bp-idx pid &spos &srot s-loc) 0))))))
 )

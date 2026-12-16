@@ -1,4 +1,6 @@
 out/
+test/out/
 build/
+src/main.c
 src/main.o
 *.exe

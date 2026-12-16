@@ -103,14 +103,6 @@
     (dt! th (- (* k-th (laplacian th)) (* 0.05 th)))
     (clamp-range! th -28.0 28.0)))
 
-(deftemplate tmv-blas-raw-damage-q5 (Fn [Uint32] Int)
-  "int $NAME(uint32_t raw)"
-  "$DECL { return tmv_blas_raw_damage_q5(raw); }")
-
-(deftemplate tmv-blas-raw-set-damage-q5 (Fn [Uint32 Int] Uint32)
-  "uint32_t $NAME(uint32_t raw, int dq5)"
-  "$DECL { return tmv_blas_raw_set_damage_q5(raw, dq5); }")
-
 (deftemplate tmv-psol-probe-brick-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int Int Int Int Int Int Int (Ptr Byte) (Ptr Byte) (Ptr Float)] Int)
   "int $NAME(uint32_t* bd, uint32_t* bh, uint32_t* bp, int ds, int bds, int ox, int oy, int oz, int bx, int by, int bz, uint8_t* s64, uint8_t* m64, float* d64)"
@@ -219,8 +211,6 @@
           (Array.replicate 64 &0.0f)))))
 
   (defn awake? [sol] @(PdeSolidGrid.awake sol))
-  (defn max-vel [sol] @(PdeSolidGrid.peak-vel sol))
-  (defn max-damage [sol] @(PdeSolidGrid.peak-dmg sol))
 
   (defn clamp-window-origin [center-vox dim-src]
     (Int.clamp 0 (max 0 (- dim-src 32)) (- center-vox 16)))
@@ -253,7 +243,7 @@
           s64     (PdeSolidGrid.solid64 sol)
           m64     (PdeSolidGrid.mat64 sol)
           d64     (PdeSolidGrid.dmg64 sol)
-          ftag    (tmv-patm-i2u32 1073676289) ;; `CPDE_SOLID_FOLD_TAG | 1` = `0x3FFF0001`
+          ftag    (cinterop-i2u 1073676289) ;; `CPDE_SOLID_FOLD_TAG | 1` = `0x3FFF0001`
           n-rock  0]
       (do
         (when (= pw 0)
@@ -265,13 +255,13 @@
           (for [by 0 8]
             (for [bx 0 8]
               (let [nr (tmv-psol-probe-brick-c
-                         (cslab-arr-ptr (PyramidBlas64.dir blas))
-                         (cslab-arr-ptr (PyramidBlas64.headers blas))
+                         (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                         (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
                          (RingPool.raw-ptr pool)
                          dm bd ox oy oz bx by bz
-                         (cpde-u8-arr-ptr s64)
-                         (cpde-u8-arr-ptr m64)
-                         (cpde-flt-arr-ptr d64))]
+                         (cinterop-u8-arr-ptr s64)
+                         (cinterop-u8-arr-ptr m64)
+                         (cinterop-f32-arr-ptr d64))]
                 (if (<= nr 0)
                   (PyramidBlas64.set-folded-brick! sblas spool bx by bz ftag)
                   (let [bi-s   (PyramidBlas64.brick-index sblas bx by bz)
@@ -283,14 +273,14 @@
                       (do
                         (set! n-rock (+ n-rock nr))
                         (tmv-psol-populate-slot-c
-                          (cslab-arr-ptr (PyramidBlas64.headers sblas))
-                          (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
-                          (cpde-flt-arr-ptr (PdeGrid.dst-buf sg))
-                          (cpde-u8-arr-ptr (PdeGrid.mat-pool sg))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.headers sblas))
+                          (cinterop-f32-arr-ptr (PdeGrid.src-buf sg))
+                          (cinterop-f32-arr-ptr (PdeGrid.dst-buf sg))
+                          (cinterop-u8-arr-ptr (PdeGrid.mat-pool sg))
                           pid
-                          (cpde-u8-arr-ptr s64)
-                          (cpde-u8-arr-ptr m64)
-                          (cpde-flt-arr-ptr d64)
+                          (cinterop-u8-arr-ptr s64)
+                          (cinterop-u8-arr-ptr m64)
+                          (cinterop-f32-arr-ptr d64)
                           pw-b)))))))))
         (PdeGrid.pack-to-f16! sg)
         (PdeSolidGrid.set-cpu-dirty! sol true)
@@ -304,10 +294,10 @@
           gy    (- svy (Double.from-int @(PdeSolidGrid.oy sol)))
           gz    (- svz (Double.from-int @(PdeSolidGrid.oz sol)))
           n     (tmv-psol-inject-impulse-c
-                  (cslab-arr-ptr (PyramidBlas64.dir sblas))
-                  (cslab-arr-ptr (PyramidBlas64.headers sblas))
-                  (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
-                  (cpde-flt-arr-ptr (PdeGrid.dst-buf sg))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir sblas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers sblas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf sg))
+                  (cinterop-f32-arr-ptr (PdeGrid.dst-buf sg))
                   gx gy gz rad dvx dvy dvz (if radial-outward? 1 0))]
       (do
         (when (> n 0)
@@ -328,21 +318,21 @@
           dpids (Array.replicate 256 &0)
           nd    [0]
           n     (tmv-psol-inject-quench-c
-                  (cslab-arr-ptr (PyramidBlas64.dir blas))
-                  (cslab-arr-ptr (PyramidBlas64.headers blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
                   (RingPool.raw-ptr pool)
                   @(PyramidBlas64.dim blas)
                   @(PyramidBlas64.bdim blas)
                   @(RingPool.cap-pow2 pool)
-                  (cslab-arr-ptr gpu-headers)
-                  (cpde-u8-arr-ptr dirty-mask)
-                  (cblas-int-arr-ptr &dpids)
-                  (cblas-int-arr-ptr &nd) 256
+                  (cinterop-u32-arr-ptr gpu-headers)
+                  (cinterop-u8-arr-ptr dirty-mask)
+                  (cinterop-i32-arr-ptr &dpids)
+                  (cinterop-i32-arr-ptr &nd) 256
                   @(PdeSolidGrid.ox sol) @(PdeSolidGrid.oy sol) @(PdeSolidGrid.oz sol)
-                  (cslab-arr-ptr (PyramidBlas64.dir sblas))
-                  (cslab-arr-ptr (PyramidBlas64.headers sblas))
-                  (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
-                  (cpde-flt-arr-ptr (PdeGrid.dst-buf sg))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir sblas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers sblas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf sg))
+                  (cinterop-f32-arr-ptr (PdeGrid.dst-buf sg))
                   gx gy gz rad t-quench-k)]
       (do
         (for [i 0 @(Array.unsafe-nth &nd 0)]
@@ -363,10 +353,10 @@
           cy    (- cvy (Double.from-int @(PdeSolidGrid.oy sol)))
           cz    (- cvz (Double.from-int @(PdeSolidGrid.oz sol)))
           n     (tmv-psol-inject-centrifugal-c
-                  (cslab-arr-ptr (PyramidBlas64.dir sblas))
-                  (cslab-arr-ptr (PyramidBlas64.headers sblas))
-                  (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
-                  (cpde-flt-arr-ptr (PdeGrid.dst-buf sg))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir sblas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers sblas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf sg))
+                  (cinterop-f32-arr-ptr (PdeGrid.dst-buf sg))
                   cx cy cz wx wy wz scale-dt)]
       (do
         (when (> n 0)
@@ -398,11 +388,11 @@
       (let [sg    (PdeSolidGrid.sgrid sol)
             sblas (PdeGrid.blas sg)]
         (/= (tmv-psol-has-pending-write-c
-              (cslab-arr-ptr (PyramidBlas64.dir sblas))
-              (cslab-arr-ptr (PyramidBlas64.headers sblas))
-              (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
-              (cslab-arr-ptr (PyramidBlas64.dir blas))
-              (cslab-arr-ptr (PyramidBlas64.headers blas))
+              (cinterop-u32-arr-ptr (PyramidBlas64.dir sblas))
+              (cinterop-u32-arr-ptr (PyramidBlas64.headers sblas))
+              (cinterop-f32-arr-ptr (PdeGrid.src-buf sg))
+              (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+              (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
               (RingPool.raw-ptr pool)
               @(PyramidBlas64.dim blas)
               @(PyramidBlas64.bdim blas)
@@ -422,24 +412,24 @@
             ct2    [0 0]]
         (do
           (tmv-psol-harvest-c
-            (cslab-arr-ptr (PyramidBlas64.dir sblas))
-            (cslab-arr-ptr (PyramidBlas64.headers sblas))
-            (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
-            (cpde-flt-arr-ptr (PdeGrid.dst-buf sg))
-            (cslab-arr-ptr (PyramidBlas64.dir blas))
-            (cslab-arr-ptr (PyramidBlas64.headers blas))
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir sblas))
+            (cinterop-u32-arr-ptr (PyramidBlas64.headers sblas))
+            (cinterop-f32-arr-ptr (PdeGrid.src-buf sg))
+            (cinterop-f32-arr-ptr (PdeGrid.dst-buf sg))
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
             (RingPool.raw-ptr pool)
             @(PyramidBlas64.dim blas)
             @(PyramidBlas64.bdim blas)
             @(RingPool.cap-pow2 pool)
             @(PdeSolidGrid.ox sol) @(PdeSolidGrid.oy sol) @(PdeSolidGrid.oz sol)
-            (cslab-arr-ptr gpu-headers)
-            (cpde-u8-arr-ptr dirty-mask)
-            (cblas-int-arr-ptr &dpids) 512
-            (cblas-int-arr-ptr &fed4) 256
-            (cblas-int-arr-ptr &sev3) 512
-            (cblas-dbl-arr-ptr &st4)
-            (cblas-int-arr-ptr &ct2))
+            (cinterop-u32-arr-ptr gpu-headers)
+            (cinterop-u8-arr-ptr dirty-mask)
+            (cinterop-i32-arr-ptr &dpids) 512
+            (cinterop-i32-arr-ptr &fed4) 256
+            (cinterop-i32-arr-ptr &sev3) 512
+            (cinterop-f64-arr-ptr &st4)
+            (cinterop-i32-arr-ptr &ct2))
           (let [ndirty @(Array.unsafe-nth &ct2 0)
                 nfold  @(Array.unsafe-nth &ct2 1)
                 pkv    @(Array.unsafe-nth &st4 0)
@@ -469,11 +459,4 @@
                       (PdeSolidGrid.set-awake! sol false))))
                 (PdeSolidGrid.set-calm-ticks! sol 0))
               nsev))))))
-
-  (defn step-and-harvest! [sol blas pool dt gpu-headers dirty-mask dirty-slots out-fold4 out-sever3]
-    (if (or (not @(PdeSolidGrid.awake sol)) (<= dt 0.00001))
-      0
-      (do
-        (ignore (step-only! sol dt))
-        (harvest-only! sol blas pool gpu-headers dirty-mask dirty-slots out-fold4 out-sever3))))
 )

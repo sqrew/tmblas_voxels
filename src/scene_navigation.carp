@@ -76,7 +76,7 @@
                   (TmvNavState.set-frame-inst! nav -1)
                   (TmvNavState.set-mag-boots! nav false)))
               (when (>= fiid0 0)
-                (let [riid  (resolve-root-rigid-inst sc fpid fiid0)
+                (let [riid  (TmblasPlugs.resolve-root-inst (GeodeScene.plugs sc) fpid fiid0)
                       ents  (TlasIndex.entries (TmblasPocket.tlas pock))
                       ne    (Array.length ents)
                       idag  (if (= fpid @(GeodeScene.pock-macro sc)) @(GeodeScene.dag-inst-id sc) -99)
@@ -100,7 +100,7 @@
                           (let [ent (Array.unsafe-nth ents i)]
                             (when (and @(TlasEntry.active ent)
                                        (and (/= i idag)
-                                            (and (not (is-plug-inst? sc fpid i))
+                                            (and (not (TmblasPlugs.is-plug? (GeodeScene.plugs sc) fpid i))
                                                  (and (< (find-fluid-parcel-idx sc fpid i) 0)
                                                       (not (and (= @(TmvNavState.grab-pid nav) fpid)
                                                                 (= @(TmvNavState.grab-inst nav) i)))))))
@@ -296,22 +296,9 @@
 
   ;; `F` Key / `cmd 6`: Target-aware Velocity-Matching Lock / SOI Pop-Up / Toggle Auto-SOI!
   (defn toggle-velocity-lock-ray! [sc nav cam-pos ray-dir cam-scale]
-    (let [nrd   (Vector3.normalize ray-dir)
-          shit  (TmblasWorld.raycast-pyramids
-                  (GeodeScene.world sc) (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
-                  cam-pos &nrd cam-scale 2000000.0 -14.0 20.0 TLAS_LAYER_MATTER)
-          t-sol (if @(TmblasMultiscaleHit.hit &shit) @(TmblasMultiscaleHit.t-ray-scale &shit) 2000000.0)
-          mloc  (Vector3.zero)
-          mnrm  (Vector3.init 0.0 1.0 0.0)
-          t-mng (raycast-menger-for-atmos sc cam-pos &nrd cam-scale t-sol &mloc &mnrm)
-          hpid  (if (> t-mng 0.0)
-                  @(GeodeScene.pock-macro sc)
-                  (if @(TmblasMultiscaleHit.hit &shit) @(TmblasMultiscaleHit.pocket-id &shit) -1))
-          hiid  (if (> t-mng 0.0)
-                  -2
-                  (if @(TmblasMultiscaleHit.hit &shit)
-                    (resolve-root-rigid-inst sc hpid @(TmblasMultiscaleHit.inst-id &shit))
-                    -1))
+    (let [pk    (pick-ray sc cam-pos ray-dir cam-scale TLAS_LAYER_MATTER)
+          hpid  @(TmvRayPick.pocket-id &pk)
+          hiid  @(TmvRayPick.root-iid &pk)
           held? (and (>= hpid 0) (and (= hpid @(TmvNavState.grab-pid nav)) (= hiid @(TmvNavState.grab-inst nav))))]
       (if (and (>= hpid 0)
                (and (not held?)
@@ -370,46 +357,19 @@
   ;; writes `[hit-pid, root-iid]` into `out-id2`, world hit pos into `out-wpos`, world normal into `out-wnrm`,
   ;; and returns `t-cam > 0.0` (in `cam-scale` units) or `-1.0`!
   (defn raycast-walkable-surface [sc nav origin dir cam-scale max-t-cam out-id2 out-wpos out-wnrm]
-    (let [nrd   (Vector3.normalize dir)
-          shit  (TmblasWorld.raycast-pyramids
-                  (GeodeScene.world sc) (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
-                  origin &nrd cam-scale max-t-cam -14.0 20.0 TLAS_LAYER_MATTER)
-          s-ok? (if (not @(TmblasMultiscaleHit.hit &shit))
-                  false
-                  (let [spid @(TmblasMultiscaleHit.pocket-id &shit)
-                        siid (resolve-root-rigid-inst sc spid @(TmblasMultiscaleHit.inst-id &shit))]
-                    (not (and (= spid @(TmvNavState.grab-pid nav)) (= siid @(TmvNavState.grab-inst nav))))))
-          t-sol (if s-ok? @(TmblasMultiscaleHit.t-ray-scale &shit) (+ max-t-cam 1.0))
-          mloc  (Vector3.zero)
-          mnrm  (Vector3.init 0.0 1.0 0.0)
-          t-mng (raycast-menger-for-atmos sc origin &nrd cam-scale (min max-t-cam t-sol) &mloc &mnrm)]
-      (if (> t-mng 0.0)
-        (let [pmac @(GeodeScene.pock-macro sc)
-              pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pmac)
-              wpos (TmblasWorld.pocket-local->world-pos pock &mloc)
-              wnrm (Vector3.normalize &(Quaternion.rotate (TmblasPocket.rot pock) &mnrm))]
+    (let [pk (pick-ray-ex sc origin dir cam-scale max-t-cam -14.0 20.0 TLAS_LAYER_MATTER true
+                          @(TmvNavState.grab-pid nav) @(TmvNavState.grab-inst nav))]
+      (if (not @(TmvRayPick.hit &pk))
+        -1.0
+        (let [wnrm (TmvRayPick.world-nrm &pk)]
           (do
-            (Array.aset! out-id2 0 pmac)
-            (Array.aset! out-id2 1 -2)
-            (copy-inf-pos! out-wpos &wpos)
-            (Vector3.set-x! out-wnrm @(Vector3.x &wnrm))
-            (Vector3.set-y! out-wnrm @(Vector3.y &wnrm))
-            (Vector3.set-z! out-wnrm @(Vector3.z &wnrm))
-            t-mng))
-        (if s-ok?
-          (let [spid @(TmblasMultiscaleHit.pocket-id &shit)
-                siid (resolve-root-rigid-inst sc spid @(TmblasMultiscaleHit.inst-id &shit))
-                wpos @(TmblasMultiscaleHit.world-pos &shit)
-                wnrm (Vector3.normalize (TmblasMultiscaleHit.world-norm &shit))]
-            (do
-              (Array.aset! out-id2 0 spid)
-              (Array.aset! out-id2 1 siid)
-              (copy-inf-pos! out-wpos &wpos)
-              (Vector3.set-x! out-wnrm @(Vector3.x &wnrm))
-              (Vector3.set-y! out-wnrm @(Vector3.y &wnrm))
-              (Vector3.set-z! out-wnrm @(Vector3.z &wnrm))
-              t-sol))
-          -1.0))))
+            (Array.aset! out-id2 0 @(TmvRayPick.pocket-id &pk))
+            (Array.aset! out-id2 1 @(TmvRayPick.root-iid &pk))
+            (copy-inf-pos! out-wpos (TmvRayPick.world-pos &pk))
+            (Vector3.set-x! out-wnrm @(Vector3.x wnrm))
+            (Vector3.set-y! out-wnrm @(Vector3.y wnrm))
+            (Vector3.set-z! out-wnrm @(Vector3.z wnrm))
+            @(TmvRayPick.t-cam &pk))))))
 
   ;; Engage or disengage Mag-Boots (`Tab` / `Shift+F` / `cmd 27`)!
   ;; Probes underfoot (`-cam-up`) first, then forward aim ray (`ray-dir`), then 6 cardinal directions within `20 * cam-scale`.
@@ -666,18 +626,12 @@
   ;; Latch Tractor Beam onto aimed 6-DOF `DynBody` (resolving any `TelescopingPlug` to root `DynBody`,
   ;; occluded by closer Menger pillars, and auto-unlocking velocity lock if camera was locked to that same body!)
   (defn tractor-grab-ray! [sc nav cam-pos cam-fwd cam-up ray-dir cam-scale]
-    (let [nrd   (Vector3.normalize ray-dir)
-          shit  (TmblasWorld.raycast-pyramids
-                  (GeodeScene.world sc) (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
-                  cam-pos &nrd cam-scale 220.0 -14.0 20.0 TLAS_LAYER_MATTER)
-          t-sol (if @(TmblasMultiscaleHit.hit &shit) @(TmblasMultiscaleHit.t-ray-scale &shit) 250.0)
-          mloc  (Vector3.zero)
-          mnrm  (Vector3.init 0.0 1.0 0.0)
-          t-mng (raycast-menger-for-atmos sc cam-pos &nrd cam-scale t-sol &mloc &mnrm)]
-      (if (or (> t-mng 0.0) (not @(TmblasMultiscaleHit.hit &shit)))
+    (let [nrd (Vector3.normalize ray-dir)
+          pk  (pick-ray-ex sc cam-pos &nrd cam-scale 220.0 -14.0 20.0 TLAS_LAYER_MATTER true -1 -1)]
+      (if (or (not @(TmvRayPick.hit &pk)) @(TmvRayPick.is-menger &pk))
         false
-        (let [pid @(TmblasMultiscaleHit.pocket-id &shit)
-              iid (resolve-root-rigid-inst sc pid @(TmblasMultiscaleHit.inst-id &shit))
+        (let [pid @(TmvRayPick.pocket-id &pk)
+              iid @(TmvRayPick.root-iid &pk)
               di  (find-dyn-body-idx sc pid iid)]
           (if (< di 0)
             false

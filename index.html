@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="icon" href="data:," />
-  <title>TMBLAS Voxels — Multiscale CWBVH8 + Cyclic HashDAG + LBM/FVM Sandbox</title>
-  <meta name="description" content="Real-time bi-infinite multiscale 6-DOF voxel, fluid & PDE sandbox compiled from Carp Lisp to WebAssembly + WebGPU. 80-byte CWBVH8, 16-byte 68.7B-voxel cyclic HashDAG fractals, Dual-Tree FMM + O(1) Taylor fields, 3D Kelvin vortex rings, and refractive D3Q19 LBM/FVM multiphase fluids from 1.2 km down to 10^-6 m (1 µm)." />
+  <title>TMBLAS Voxels — Multiscale CWBVH8 + Cyclic HashDAG + PDE/FVM Sandbox</title>
+  <meta name="description" content="Real-time bi-infinite multiscale 6-DOF voxel, fluid & PDE sandbox compiled from Carp Lisp to WebAssembly + WebGPU. 80-byte CWBVH8, 16-byte 68.7B-voxel cyclic HashDAG fractals, Dual-Tree FMM + O(1) Taylor fields, 3D Kelvin vortex rings, and refractive FVM/VOF multiphase fluids from 1.2 km down to 10^-6 m (1 µm)." />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
     html, body { width: 100%; height: 100%; overflow: hidden; background: #04070e; font-family: 'Inter', system-ui, -apple-system, sans-serif; color: #e2ecff; }
@@ -87,7 +87,7 @@
 
   <div id="hud">
     <div class="title-row">
-      <div class="title">TMBLAS · FMM + LBM + SS13 ATMOS</div>
+      <div class="title">TMBLAS · FMM + PDE + SS13 ATMOS</div>
       <div class="fps-badge" id="st-fps">-- FPS</div>
     </div>
 
@@ -267,7 +267,7 @@
     hud.addEventListener('mouseenter', () => setParam(8, 1));
     hud.addEventListener('mouseleave', () => setParam(8, 0));
 
-    window.tmv_on_stats = function(fps, scaleStr, visPock, nInst, nBvh, nMlas, poolUsed, folded, dagNodes, bounces, fractures, fluidCnt, lbmBricks, toolMode, locked, sdfSmooth, gx, gy, gz, maxKpa, atmosBricks, shadeMode, log10Scale, paused, jKind, jPend, jCnt, bpIdx, bpCnt, bpName, locTs, pdeReady, pdeDisp) {
+    window.tmv_on_stats = function(fps, scaleStr, visPock, nInst, nBvh, nMlas, poolUsed, folded, dagNodes, bounces, fractures, fluidCnt, fluidBricks, toolMode, locked, sdfSmooth, gx, gy, gz, maxKpa, atmosBricks, shadeMode, log10Scale, paused, jKind, jPend, jCnt, bpIdx, bpCnt, bpName, locTs, pdeReady, pdeDisp) {
       document.getElementById('st-fps').textContent   = fps.toFixed(0) + ' FPS';
       document.getElementById('st-scale').textContent = scaleStr;
       const timeEl = document.getElementById('st-time');
@@ -305,7 +305,7 @@
       document.getElementById('st-pock').textContent  = visPock;
       document.getElementById('st-inst').textContent  = `${nInst}i / ${nBvh}n`;
       const ab = (typeof atmosBricks === 'number') ? atmosBricks : 0;
-      document.getElementById('st-mlas').textContent  = `${fluidCnt}f / ${lbmBricks + ab}b`;
+      document.getElementById('st-mlas').textContent  = `${fluidCnt}f / ${fluidBricks + ab}b`;
       const kp = (typeof maxKpa === 'number') ? maxKpa : 0.0;
       const presEl = document.getElementById('st-pres');
       presEl.textContent = `${kp.toFixed(1)} kPa`;

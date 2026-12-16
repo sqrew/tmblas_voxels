@@ -29,9 +29,9 @@
   (Fn [(Ptr TmvGPU)
        (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Uint32)
        (Ptr Float) (Ptr Float) (Ptr Float)
-       Int Int Double Double Double
+       Int Double Double Double
        (Ptr Double) Double Int
-       (Ptr Int) Int Int Int] ())
+       (Ptr Int) Int Int] ())
   "tmv_pde_acou_queue_step")
 
 (register tmv-pde-atmos-reset-slot
@@ -48,7 +48,7 @@
 
 (register tmv-pde-atmos-harvest
   (Fn [(Ptr TmvGPU) Int Int
-       (Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       (Ptr Uint32) (Ptr Float)
        (Ptr Float) (Ptr Float) (Ptr Double)
        (Ptr Int) (Ptr Int) (Ptr Double) Int] Int)
   "tmv_pde_atmos_harvest")
@@ -59,7 +59,7 @@
        (Ptr Float) Double Int
        Double Double Double Double
        Double Int
-       (Ptr Int) Int Int Int] ())
+       (Ptr Int) Int Int] ())
   "tmv_pde_atmos_queue_step")
 
 (register tmv-pde-solid-reset-slot
@@ -138,9 +138,9 @@
               ;; 1. Harvest `TmvAcousticPde` (`64^3` `:f16 :rk2`) metadata
               (let [na-ac (tmv-pde-acou-harvest
                             gpu @(GeodeScene.acou-epoch sc)
-                            (cblas-int-arr-ptr &act)
-                            (cblas-int-arr-ptr &dil)
-                            (cblas-dbl-arr-ptr &pks)
+                            (cinterop-i32-arr-ptr &act)
+                            (cinterop-i32-arr-ptr &dil)
+                            (cinterop-f64-arr-ptr &pks)
                             1024)]
                 (when (> na-ac 0)
                   (do
@@ -163,15 +163,14 @@
                           (Array.push-back! &act 0))
                         (let [na-at (tmv-pde-atmos-harvest
                                       gpu slot ep
-                                      (cslab-arr-ptr (PyramidBlas64.dir blas))
-                                      (cslab-arr-ptr (PyramidBlas64.headers blas))
-                                      (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-                                      (cpde-flt-arr-ptr (PdeAtmosGrid.dyn-force atm))
-                                      (cpde-flt-arr-ptr (PdeAtmosGrid.dyn-torque atm))
-                                      (cblas-dbl-arr-ptr &st5)
-                                      (cblas-int-arr-ptr &act)
-                                      (cblas-int-arr-ptr &dil)
-                                      (cblas-dbl-arr-ptr &pks)
+                                      (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                                      (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                                      (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-force atm))
+                                      (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-torque atm))
+                                      (cinterop-f64-arr-ptr &st5)
+                                      (cinterop-i32-arr-ptr &act)
+                                      (cinterop-i32-arr-ptr &dil)
+                                      (cinterop-f64-arr-ptr &pks)
                                       512)]
                           (when (> na-at 0)
                             (let [pkpa  @(Array.unsafe-nth &st5 0)
@@ -216,13 +215,13 @@
                           (Array.push-back! &act 0))
                         (let [na-so (tmv-pde-solid-harvest
                                       gpu slot ep
-                                      (cslab-arr-ptr (PyramidBlas64.dir blas))
-                                      (cslab-arr-ptr (PdeGrid.src-f16 sg))
-                                      (cpde-flt-arr-ptr (PdeGrid.src-buf sg))
-                                      (cpde-flt-arr-ptr (PdeGrid.dst-buf sg))
-                                      (cblas-int-arr-ptr &act)
-                                      (cblas-int-arr-ptr &dil)
-                                      (cblas-dbl-arr-ptr &pks)
+                                      (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                                      (cinterop-u32-arr-ptr (PdeGrid.src-f16 sg))
+                                      (cinterop-f32-arr-ptr (PdeGrid.src-buf sg))
+                                      (cinterop-f32-arr-ptr (PdeGrid.dst-buf sg))
+                                      (cinterop-i32-arr-ptr &act)
+                                      (cinterop-i32-arr-ptr &dil)
+                                      (cinterop-f64-arr-ptr &pks)
                                       512)]
                           (when (> na-so 0)
                             (do
@@ -252,22 +251,20 @@
               (do
                 (tmv-pde-acou-queue-step
                   gpu
-                  (cslab-arr-ptr (PyramidBlas64.dir blas))
-                  (cslab-arr-ptr (PyramidBlas64.headers blas))
-                  (cpde-u8-arr-ptr (PdeGrid.mat-pool pg))
-                  (cslab-arr-ptr (PdeGrid.src-f16 pg))
-                  (cpde-flt-arr-ptr (PdeGrid.mat-lut pg))
-                  (cpde-flt-arr-ptr (PdeGrid.fold-pal pg))
-                  (cpde-flt-arr-ptr (PdeGrid.solid-ambient pg))
-                  @(PyramidBlas64.bdim blas)
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                  (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
+                  (cinterop-u32-arr-ptr (PdeGrid.src-f16 pg))
+                  (cinterop-f32-arr-ptr (PdeGrid.mat-lut pg))
+                  (cinterop-f32-arr-ptr (PdeGrid.fold-pal pg))
+                  (cinterop-f32-arr-ptr (PdeGrid.solid-ambient pg))
                   @(PdeGrid.wall-mode pg)
                   @(PdeGrid.cell-h pg)
                   @(PdeGrid.wake-eps pg)
                   @(PdeGrid.fold-eps pg)
-                  (cblas-dbl-arr-ptr &wparams)
+                  (cinterop-f64-arr-ptr &wparams)
                   dt-ac 4
-                  (cblas-int-arr-ptr us) (Array.length us)
-                  (if @(GeodeScene.acou-cpu-dirty sc) 1 0)
+                  (cinterop-i32-arr-ptr us) (Array.length us)
                   @(GeodeScene.acou-epoch sc))
                 (trim-int-arr-to! us 0)
                 (GeodeScene.set-acou-cpu-dirty! sc false)
@@ -299,21 +296,21 @@
                     (AtmosVolume.set-gpu-reset-pend! av false)))
                 (when @(PdeAtmosGrid.solids-gpu-dirty atm)
                   (do
-                    (tmv-pde-atmos-sync-solids gpu slot (cpde-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm)))
+                    (tmv-pde-atmos-sync-solids gpu slot (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm)))
                     (PdeAtmosGrid.set-solids-gpu-dirty! atm false)))
                 (when @(PdeAtmosGrid.arc-gpu-dirty atm)
                   (do
-                    (tmv-pde-atmos-sync-arc gpu slot (cpde-flt-arr-ptr (PdeAtmosGrid.arc-glow atm)))
+                    (tmv-pde-atmos-sync-arc gpu slot (cinterop-f32-arr-ptr (PdeAtmosGrid.arc-glow atm)))
                     (PdeAtmosGrid.set-arc-gpu-dirty! atm false)))
                 (if (or need-step? need-pack?)
                   (do
                     (tmv-pde-atmos-queue-step
                       gpu slot ep
-                      (cslab-arr-ptr (PyramidBlas64.dir blas))
-                      (cslab-arr-ptr (PyramidBlas64.headers blas))
-                      (cpde-u8-arr-ptr (PdeGrid.mat-pool pg))
-                      (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
-                      (cpde-flt-arr-ptr (PdeGrid.mat-lut pg))
+                      (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                      (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                      (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
+                      (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                      (cinterop-f32-arr-ptr (PdeGrid.mat-lut pg))
                       @(PdeAtmosGrid.cs atm)
                       @(AtmosVolume.gpu-pend-vrim av)
                       @(PdeAtmosGrid.peak-pres atm)
@@ -322,8 +319,7 @@
                       @(PdeAtmosGrid.peak-arc atm)
                       (if need-step? pdt 0.0)
                       @(AtmosVolume.gpu-pend-msub av)
-                      (cblas-int-arr-ptr us) (Array.length us)
-                      (if cdirty? 1 0)
+                      (cinterop-i32-arr-ptr us) (Array.length us)
                       (if need-pack? 1 0))
                     (trim-int-arr-to! us 0)
                     (PdeAtmosGrid.set-cpu-dirty! atm false)
@@ -355,21 +351,21 @@
                   (do
                     (tmv-pde-solid-queue-step
                       gpu slot ep
-                      (cslab-arr-ptr (PyramidBlas64.dir blas))
-                      (cslab-arr-ptr (PyramidBlas64.headers blas))
-                      (cpde-u8-arr-ptr (PdeGrid.mat-pool sg))
-                      (cslab-arr-ptr (PdeGrid.src-f16 sg))
-                      (cpde-flt-arr-ptr (PdeGrid.mat-lut sg))
-                      (cpde-flt-arr-ptr (PdeGrid.fold-pal sg))
-                      (cpde-flt-arr-ptr (PdeGrid.solid-ambient sg))
+                      (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                      (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                      (cinterop-u8-arr-ptr (PdeGrid.mat-pool sg))
+                      (cinterop-u32-arr-ptr (PdeGrid.src-f16 sg))
+                      (cinterop-f32-arr-ptr (PdeGrid.mat-lut sg))
+                      (cinterop-f32-arr-ptr (PdeGrid.fold-pal sg))
+                      (cinterop-f32-arr-ptr (PdeGrid.solid-ambient sg))
                       @(PdeGrid.wall-mode sg)
                       @(PdeGrid.cell-h sg)
                       @(PdeGrid.wake-eps sg)
                       @(PdeGrid.fold-eps sg)
-                      (cblas-dbl-arr-ptr &sparams)
+                      (cinterop-f64-arr-ptr &sparams)
                       pdt
                       @(SolidVolume.gpu-pend-msub sv)
-                      (cblas-int-arr-ptr us) (Array.length us)
+                      (cinterop-i32-arr-ptr us) (Array.length us)
                       (if @(PdeSolidGrid.cpu-dirty sgrd) 1 0))
                     (trim-int-arr-to! us 0)
                     (PdeSolidGrid.set-cpu-dirty! sgrd false)

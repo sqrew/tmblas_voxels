@@ -295,6 +295,36 @@
                                 (Vector3.set-z! out-loc @(Vector3.z &cpt))))))))))))))
         (if found? best-t -1.0))))
 
+  ;; Unified Multiscale Raycast with Hollow Bore/Mouth Window Capture (`prefer-closer-window? = true` checks windows
+  ;; closer than solid hits, e.g. looking through an open shard Z-bore; `false` uses windows only on open-sky miss)!
+  (defn pick-ray-or-window [sc ray-origin ray-dir cam-scale min-oct max-oct layer-mask prefer-closer-window?]
+    (let [nrd   (Vector3.normalize ray-dir)
+          pyr   (pick-ray-ex sc ray-origin &nrd cam-scale 2000000.0 min-oct max-oct layer-mask false -1 -1)
+          t-sol (if @(TmvRayPick.hit &pyr) @(TmvRayPick.t-cam &pyr) 2000000.0)
+          winfo [-1 -1 -1]
+          wloc  (Vector3.zero)
+          t-win (if (or prefer-closer-window? (not @(TmvRayPick.hit &pyr)))
+                  (find-hollow-window-blas-on-ray sc ray-origin &nrd cam-scale t-sol &winfo &wloc)
+                  -1.0)
+          t-cap (if (> t-win 0.0) t-win t-sol)
+          mpick (pick-menger-cone sc ray-origin &nrd cam-scale t-cap)]
+      (if @(TmvRayPick.hit &mpick)
+        mpick
+        (if (> t-win 0.0)
+          (let [wpid  @(Array.unsafe-nth &winfo 0)
+                wiid  @(Array.unsafe-nth &winfo 1)
+                wbid  @(Array.unsafe-nth &winfo 2)
+                wroot (TmblasPlugs.resolve-root-inst (GeodeScene.plugs sc) wpid wiid)
+                pock  (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) wpid)
+                wpos  (TmblasWorld.pocket-local->world-pos pock &wloc)
+                wnrm  (Vector3.mul &nrd -1.0)
+                lnrm  (Quaternion.rotate (TmblasPocket.inv-rot pock) &wnrm)]
+            (TmvRayPick.init
+              true false true wpid wiid wroot wbid t-win
+              wpos wnrm wloc lnrm (Vector3.init -1 -1 -1)
+              (Vector3.zero) (Vector3.init 0.0 1.0 0.0) 0 0.0))
+          pyr))))
+
   ;; Rasterize all overlapping `StaticBody`s, 6-DOF `DynBody`s (including the host `DynBody` itself for 6-DOF cold-gas
   ;; thruster recoil!), and `HashDag64` Menger fractal walls into `AtmosVolume` `vi`'s co-rotating local frame!
   (defn sync-atmos-vol-solids! [sc vi]
@@ -366,16 +396,16 @@
                                   (Array.aset! &aff12 10 @(Vector3.y &ez))
                                   (Array.aset! &aff12 11 @(Vector3.z &ez))
                                   (tmv-patm-raster-blas-c
-                                    (cslab-arr-ptr (PyramidBlas64.dir sblas))
-                                    (cslab-arr-ptr (PyramidBlas64.headers sblas))
+                                    (cinterop-u32-arr-ptr (PyramidBlas64.dir sblas))
+                                    (cinterop-u32-arr-ptr (PyramidBlas64.headers sblas))
                                     (RingPool.raw-ptr pool)
                                     @(PyramidBlas64.dim sblas)
                                     @(PyramidBlas64.bdim sblas)
-                                    (cpde-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
-                                    (cpde-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
-                                    (cpde-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                    (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+                                    (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
+                                    (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
                                     1 30 1 30 1 30
-                                    1 0 thr-v (cblas-dbl-arr-ptr &aff12)))))))))
+                                    1 0 thr-v (cinterop-f64-arr-ptr &aff12)))))))))
 
                     ;; 2. Rasterize host `DynBody` + any large overlapping `DynBody`s (`dyn-owner = di + 1`) in `-O3` C!
                     (when (not @(AtmosVolume.is-wake-trail av))
@@ -436,16 +466,16 @@
                                       (Array.aset! &aff12 10 @(Vector3.y &ez))
                                       (Array.aset! &aff12 11 @(Vector3.z &ez))
                                       (tmv-patm-raster-blas-c
-                                        (cslab-arr-ptr (PyramidBlas64.dir dblas))
-                                        (cslab-arr-ptr (PyramidBlas64.headers dblas))
+                                        (cinterop-u32-arr-ptr (PyramidBlas64.dir dblas))
+                                        (cinterop-u32-arr-ptr (PyramidBlas64.headers dblas))
                                         (RingPool.raw-ptr pool)
                                         @(PyramidBlas64.dim dblas)
                                         @(PyramidBlas64.bdim dblas)
-                                        (cpde-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
-                                        (cpde-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
-                                        (cpde-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                        (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+                                        (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
+                                        (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
                                         gx0 gx1 gy0 gy1 gz0 gz1
-                                        2 (+ di 1) thr-d (cblas-dbl-arr-ptr &aff12)))))))))))))
+                                        2 (+ di 1) thr-d (cinterop-f64-arr-ptr &aff12)))))))))))))
 
                 ;; 3. Rasterize overlapping `HashDag64` Menger Megastructure fractal walls in `pock-macro`!
                 (when (and (= pid @(GeodeScene.pock-macro sc)) (sphere-overlaps-menger-pillars? sc &vpos r-vol))
@@ -530,22 +560,8 @@
                           (do
                             (set! hit? true)
                             (if (> d-new 1.20)
-                              (let [bx (/ vx 4) by (/ vy 4) bz (/ vz 4)
-                                    ep (PyramidBlas64.ensure-unfolded-brick! blas pool bx by bz true)]
-                                (when (> ep 0)
-                                  (let [bit (PyramidBlas64.local-bit vx vy vz)
-                                        hb  (* ep 8)
-                                        olo @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 0))
-                                        ohi @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 1))
-                                        slo @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 2))
-                                        shi @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 3))]
-                                    (do
-                                      (RingPool.write-word! pool ep bit z-u32)
-                                      (Array.aset! (PyramidBlas64.headers blas) (+ hb 0) (cblas-clr-lo olo bit))
-                                      (Array.aset! (PyramidBlas64.headers blas) (+ hb 1) (cblas-clr-hi ohi bit))
-                                      (Array.aset! (PyramidBlas64.headers blas) (+ hb 2) (cblas-clr-lo slo bit))
-                                      (Array.aset! (PyramidBlas64.headers blas) (+ hb 3) (cblas-clr-hi shi bit))))))
-                              (let [c-mat (Int.bit-and (cslab-u2i curw) 255)
+                              (ignore (PyramidBlas64.clear-u32! blas pool vx vy vz))
+                              (let [c-mat (Int.bit-and (cinterop-u2i curw) 255)
                                     c-tk  (cblas-get-voxel-temp-k curw)]
                                 (PyramidBlas64.set-u32!
                                   blas pool vx vy vz
@@ -554,14 +570,15 @@
         (when hit?
           (let [frc0 @(GeodeScene.fracture-count sc)]
             (do
-              (for [bz (/ z0 4) (min bd (+ (/ z1 4) 1))]
-                (for [by (/ y0 4) (min bd (+ (/ y1 4) 1))]
-                  (for [bx (/ x0 4) (min bd (+ (/ x1 4) 1))]
-                    (ignore (PyramidBlas64.try-fold-or-free-brick! blas pool bx by bz)))))
+              (ignore (PyramidBlas64.fold-or-free-box!
+                        blas pool
+                        (/ x0 4) (+ (/ x1 4) 1)
+                        (/ y0 4) (+ (/ y1 4) 1)
+                        (/ z0 4) (+ (/ z1 4) 1)))
               (handle-post-carve-fracture-ex! sc pid iid bid 12 false)
               (when (/= @(GeodeScene.fracture-count sc) frc0)
                 (GeodeScene.set-pool-dirty! sc true))
-              (when (> (count-solid-voxels-capped (Array.unsafe-nth (GeodeScene.blas-list sc) bid) 1) 0)
+              (when (> (PyramidBlas64.count-solid-capped (Array.unsafe-nth (GeodeScene.blas-list sc) bid) 1) 0)
                 (do
                   (TmblasWorld.refresh-blas-moments!
                     (GeodeScene.world sc) bid (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
@@ -745,22 +762,13 @@
   ;; Seals & pressurizes WHATEVER BLAS (`Geode`, `Grotto`, orbiting `Shard #0..#3`, thrown `Boulder`, `Micro-Vault`,
   ;; `10^-60 m` `Astrolabe`, or `HashDag64` `Menger Sponge`!) your crosshair is targeting (even right through hollow windows)!
   (defn seal-and-pressurize-ray! [sc ray-origin ray-dir cam-scale plasma?]
-    (let [w     (GeodeScene.world sc)
-          shit  (TmblasWorld.raycast-pyramids
-                  w (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
-                  ray-origin ray-dir cam-scale 2000000.0 -2.2 9.0 TLAS_LAYER_MATTER)
-          t-sol (if @(TmblasMultiscaleHit.hit &shit) @(TmblasMultiscaleHit.t-ray-scale &shit) 2000000.0)
-          winfo [-1 -1 -1]
-          wloc  (Vector3.init 0.0 0.0 0.0)
-          t-win (find-hollow-window-blas-on-ray sc ray-origin ray-dir cam-scale t-sol &winfo &wloc)
-          t-b1  (if (> t-win 0.0) t-win t-sol)
-          mloc  (Vector3.init 0.0 0.0 0.0)
-          mnrm  (Vector3.init 0.0 0.0 0.0)
-          t-mng (raycast-menger-for-atmos sc ray-origin ray-dir cam-scale t-b1 &mloc &mnrm)
-          mk    (if plasma? TMV_ATMOS_PLASMA TMV_ATMOS_N2)]
-      (if (> t-mng 0.0)
-        ;; 1. Targeted the `1,024^3` `HashDag64` Menger Sponge: pressurize its targeted fractal corridors!
-        (let [vi (find-or-create-atmos-for-menger! sc &mloc cam-scale)]
+    (let [w  (GeodeScene.world sc)
+          pk (pick-ray-or-window sc ray-origin ray-dir cam-scale -2.2 9.0 TLAS_LAYER_MATTER true)
+          mk (if plasma? TMV_ATMOS_PLASMA TMV_ATMOS_N2)]
+      (if @(TmvRayPick.is-menger &pk)
+        (let [mloc (TmvRayPick.pocket-pt &pk)
+              mnrm (TmvRayPick.pocket-nrm &pk)
+              vi   (find-or-create-atmos-for-menger! sc mloc cam-scale)]
           (if (< vi 0)
             false
             (do
@@ -770,7 +778,7 @@
                     atm  (AtmosVolume.grid av)
                     cs   (PdeAtmosGrid.cell-size atm)
                     irot (Quaternion.conjugate (AtmosVolume.local-rot av))
-                    pt   (Vector3.add &mloc &(Vector3.mul &mnrm (* 0.90 cs)))
+                    pt   (Vector3.add mloc &(Vector3.mul mnrm (* 0.90 cs)))
                     rel  (Quaternion.rotate &irot &(Vector3.sub &pt (AtmosVolume.local-pos av)))
                     sx   (Int.clamp 2 29 (Double.to-int (Double.floor (+ (/ @(Vector3.x &rel) cs) 16.0))))
                     sy   (Int.clamp 2 29 (Double.to-int (Double.floor (+ (/ @(Vector3.y &rel) cs) 16.0))))
@@ -781,50 +789,36 @@
                   (> (PdeAtmosGrid.inject-sphere!
                        atm (Double.from-int sx) (Double.from-int sy) (Double.from-int sz) 5.2 mk 460.0 298.0)
                      0))))))
-        (if (> t-win 0.0)
-          ;; 2A. Targeted a hollow `PyramidBlas64` right through an open bore/window (`Shard #0..#2`, `Vault`, `Geode`)!
+        (if @(TmvRayPick.hit &pk)
           (seal-and-pressurize-blas-inst!
-            sc
-            @(Array.unsafe-nth &winfo 0)
-            @(Array.unsafe-nth &winfo 1)
-            @(Array.unsafe-nth &winfo 2)
-            plasma?)
-          (if @(TmblasMultiscaleHit.hit &shit)
-            ;; 2B. Targeted a `PyramidBlas64` solid surface (`StaticBody` OR orbiting 6-DOF `DynBody` shard/boulder!)
-            (seal-and-pressurize-blas-inst!
-              sc
-              @(TmblasMultiscaleHit.pocket-id &shit)
-              @(TmblasMultiscaleHit.inst-id &shit)
-              @(TmblasMultiscaleHit.blas-id &shit)
-              plasma?)
-            ;; 3. Open-space fallback: if camera sits near a pocket's primary static chamber, seal it; else puff free-space dome!
-            (let [pid   (best-pocket-for-pos-and-scale w ray-origin cam-scale)
-                  pock  (Array.unsafe-nth (TmblasWorld.pockets w) pid)
-                  lcam  (TmblasWorld.world-pos->pocket-local pock ray-origin)
-                  slist (GeodeScene.static-bodies sc)
-                  sb-i  -1]
-              (do
-                (for [si 0 (Array.length slist)]
-                  (when (and (< sb-i 0) (= @(StaticBody.pocket-id (Array.unsafe-nth slist si)) pid))
-                    (set! sb-i si)))
-                (if (and (>= sb-i 0) (< (Vector3.mag &lcam) 96.0))
-                  (let [sbody (StaticBody.body (Array.unsafe-nth slist sb-i))]
-                    (seal-and-pressurize-blas-inst!
-                      sc pid @(BlasRigidBody.inst-id sbody) @(BlasRigidBody.blas-id sbody) plasma?))
-                  (let [nfwd  (Vector3.normalize ray-dir)
-                        s-rat (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock))
-                        wp    (InfinitePos.add-scaled ray-origin &(Vector3.mul &nfwd 12.0) cam-scale)
-                        lpt   (TmblasWorld.world-pos->pocket-local pock &wp)
-                        vi    (find-or-create-atmos-at-point! sc pid &lpt (* 1.15 s-rat))]
-                    (if (< vi 0)
-                      false
-                      (do
-                        (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
-                          (sync-atmos-vol-solids! sc vi))
-                        (> (PdeAtmosGrid.inject-sphere!
-                             (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
-                             16.0 16.0 16.0 5.5 mk 460.0 298.0)
-                           0))))))))))))
+            sc @(TmvRayPick.pocket-id &pk) @(TmvRayPick.inst-id &pk) @(TmvRayPick.blas-id &pk) plasma?)
+          (let [pid   (best-pocket-for-pos-and-scale w ray-origin cam-scale)
+                pock  (Array.unsafe-nth (TmblasWorld.pockets w) pid)
+                lcam  (TmblasWorld.world-pos->pocket-local pock ray-origin)
+                slist (GeodeScene.static-bodies sc)
+                sb-i  -1]
+            (do
+              (for [si 0 (Array.length slist)]
+                (when (and (< sb-i 0) (= @(StaticBody.pocket-id (Array.unsafe-nth slist si)) pid))
+                  (set! sb-i si)))
+              (if (and (>= sb-i 0) (< (Vector3.mag &lcam) 96.0))
+                (let [sbody (StaticBody.body (Array.unsafe-nth slist sb-i))]
+                  (seal-and-pressurize-blas-inst!
+                    sc pid @(BlasRigidBody.inst-id sbody) @(BlasRigidBody.blas-id sbody) plasma?))
+                (let [nfwd  (Vector3.normalize ray-dir)
+                      s-rat (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock))
+                      wp    (InfinitePos.add-scaled ray-origin &(Vector3.mul &nfwd 12.0) cam-scale)
+                      lpt   (TmblasWorld.world-pos->pocket-local pock &wp)
+                      vi    (find-or-create-atmos-at-point! sc pid &lpt (* 1.15 s-rat))]
+                  (if (< vi 0)
+                    false
+                    (do
+                      (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+                        (sync-atmos-vol-solids! sc vi))
+                      (> (PdeAtmosGrid.inject-sphere!
+                           (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+                           16.0 16.0 16.0 5.5 mk 460.0 298.0)
+                         0)))))))))))
 
   ;; Backwards-compatible pocket helper (aims from `cam-pos` toward nearest pocket center)
   (defn seal-and-pressurize-pocket! [sc cam-pos cam-scale plasma?]
@@ -838,114 +832,48 @@
           wdir (Quaternion.rotate (TmblasPocket.rot pock) &ldir)]
       (seal-and-pressurize-ray! sc cam-pos &wdir cam-scale plasma?)))
 
+  (defn- pump-into-atmos-vol-at! [sc vi pt nrm push-cs gas-kind]
+    (if (< vi 0)
+      false
+      (do
+        (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+          (sync-atmos-vol-solids! sc vi))
+        (let [av   (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi)
+              atm  (AtmosVolume.grid av)
+              cs   (PdeAtmosGrid.cell-size atm)
+              irot (Quaternion.conjugate (AtmosVolume.local-rot av))
+              spt  (Vector3.add pt &(Vector3.mul nrm (* push-cs cs)))
+              rel  (Quaternion.rotate &irot &(Vector3.sub &spt (AtmosVolume.local-pos av)))
+              gx   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.x &rel) cs) 16.0))
+              gy   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.y &rel) cs) 16.0))
+              gz   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.z &rel) cs) 16.0))]
+          (if (< gas-kind 0)
+            (> (PdeAtmosGrid.spark-sphere! atm gx gy gz 3.4 1720.0) 0)
+            (> (PdeAtmosGrid.inject-sphere! atm gx gy gz 3.8 gas-kind 280.0 298.0) 0))))))
+
   ;; Target-Aware Gas Canister Pump / SS13 Plasma Leak / Igniter Wand (`Z` = Air, `Y` = Purple Plasma, `-1` = Spark)!
   ;; Casts directly onto WHATEVER BLAS (`StaticBody`, 6-DOF `DynBody` shard/boulder, `HashDag64` Menger Sponge,
   ;; including straight into hollow windows & tunnels!) or open-space coordinate your crosshair targets!
   (defn pump-gas-ray! [sc ray-origin ray-dir cam-scale gas-kind]
-    (let [w     (GeodeScene.world sc)
-          shit  (TmblasWorld.raycast-pyramids
-                  w (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
-                  ray-origin ray-dir cam-scale 2000000.0 -2.2 9.0 TLAS_LAYER_MATTER)
-          t-sol (if @(TmblasMultiscaleHit.hit &shit) @(TmblasMultiscaleHit.t-ray-scale &shit) 2000000.0)
-          winfo [-1 -1 -1]
-          wloc  (Vector3.init 0.0 0.0 0.0)
-          t-win (find-hollow-window-blas-on-ray sc ray-origin ray-dir cam-scale t-sol &winfo &wloc)
-          t-b1  (if (> t-win 0.0) t-win t-sol)
-          mloc  (Vector3.init 0.0 0.0 0.0)
-          mnrm  (Vector3.init 0.0 0.0 0.0)
-          t-mng (raycast-menger-for-atmos sc ray-origin ray-dir cam-scale t-b1 &mloc &mnrm)]
-      (if (> t-mng 0.0)
-        ;; 1. Hit `HashDag64` Menger Sponge (fractal beam OR open central tunnel)!
-        (let [vi (find-or-create-atmos-for-menger! sc &mloc cam-scale)]
-          (if (< vi 0)
-            false
-            (do
-              (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
-                (sync-atmos-vol-solids! sc vi))
-              (let [av   (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi)
-                    atm  (AtmosVolume.grid av)
-                    cs   (PdeAtmosGrid.cell-size atm)
-                    irot (Quaternion.conjugate (AtmosVolume.local-rot av))
-                    pt   (Vector3.add &mloc &(Vector3.mul &mnrm (* 1.15 cs)))
-                    rel  (Quaternion.rotate &irot &(Vector3.sub &pt (AtmosVolume.local-pos av)))
-                    gx   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.x &rel) cs) 16.0))
-                    gy   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.y &rel) cs) 16.0))
-                    gz   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.z &rel) cs) 16.0))]
-                (if (< gas-kind 0)
-                  (> (PdeAtmosGrid.spark-sphere! atm gx gy gz 3.4 1720.0) 0)
-                  (> (PdeAtmosGrid.inject-sphere! atm gx gy gz 3.8 gas-kind 280.0 298.0) 0))))))
-        (if (> t-win 0.0)
-          ;; 2A. Shot straight through an open window/bore into a hollow `PyramidBlas64` (`Shard #0..#2`, `Vault`, `Geode`)!
-          (let [pid  @(Array.unsafe-nth &winfo 0)
-                iid  @(Array.unsafe-nth &winfo 1)
-                rbid @(Array.unsafe-nth &winfo 2)
-                vi   (find-or-create-atmos-for-blas! sc pid iid rbid)]
-            (if (< vi 0)
-              false
-              (do
-                (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
-                  (sync-atmos-vol-solids! sc vi))
-                (let [av   (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi)
-                      atm  (AtmosVolume.grid av)
-                      cs   (PdeAtmosGrid.cell-size atm)
-                      irot (Quaternion.conjugate (AtmosVolume.local-rot av))
-                      rel  (Quaternion.rotate &irot &(Vector3.sub &wloc (AtmosVolume.local-pos av)))
-                      gx   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.x &rel) cs) 16.0))
-                      gy   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.y &rel) cs) 16.0))
-                      gz   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.z &rel) cs) 16.0))]
-                  (if (< gas-kind 0)
-                    (> (PdeAtmosGrid.spark-sphere! atm gx gy gz 3.4 1720.0) 0)
-                    (> (PdeAtmosGrid.inject-sphere! atm gx gy gz 3.8 gas-kind 280.0 298.0) 0))))))
-          (if @(TmblasMultiscaleHit.hit &shit)
-            ;; 2B. Hit ANY `PyramidBlas64` solid surface (`StaticBody` OR orbiting/tumbling 6-DOF `DynBody` shard/boulder!)
-            (let [pid  @(TmblasMultiscaleHit.pocket-id &shit)
-                  iid  @(TmblasMultiscaleHit.inst-id &shit)
-                  rbid @(TmblasMultiscaleHit.blas-id &shit)
-                  vi   (find-or-create-atmos-for-blas! sc pid iid rbid)]
-              (if (< vi 0)
-                false
-                (do
-                  (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
-                    (sync-atmos-vol-solids! sc vi))
-                  (let [pock (Array.unsafe-nth (TmblasWorld.pockets w) pid)
-                        av   (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi)
-                        atm  (AtmosVolume.grid av)
-                        cs   (PdeAtmosGrid.cell-size atm)
-                        lh   (TmblasWorld.world-pos->pocket-local pock (TmblasMultiscaleHit.world-pos &shit))
-                        ln   (Quaternion.rotate (TmblasPocket.inv-rot pock) (TmblasMultiscaleHit.world-norm &shit))
-                        pt   (Vector3.add &lh &(Vector3.mul &ln (* 1.25 cs)))
-                        irot (Quaternion.conjugate (AtmosVolume.local-rot av))
-                        rel  (Quaternion.rotate &irot &(Vector3.sub &pt (AtmosVolume.local-pos av)))
-                        gx   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.x &rel) cs) 16.0))
-                        gy   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.y &rel) cs) 16.0))
-                        gz   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.z &rel) cs) 16.0))]
-                    (if (< gas-kind 0)
-                      (> (PdeAtmosGrid.spark-sphere! atm gx gy gz 3.4 1720.0) 0)
-                      (> (PdeAtmosGrid.inject-sphere! atm gx gy gz 3.8 gas-kind 280.0 298.0) 0))))))
-            ;; 3. Open space: cast gas/plasma cloud directly in front of crosshair at `cam-scale`!
-            (let [pid   (best-pocket-for-pos-and-scale w ray-origin cam-scale)
-                  pock  (Array.unsafe-nth (TmblasWorld.pockets w) pid)
-                  s-rat (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock))
-                  nfwd  (Vector3.normalize ray-dir)
-                  wp    (InfinitePos.add-scaled ray-origin &(Vector3.mul &nfwd 12.0) cam-scale)
-                  lpt   (TmblasWorld.world-pos->pocket-local pock &wp)
-                  vi    (find-or-create-atmos-at-point! sc pid &lpt (* 1.15 s-rat))]
-              (if (< vi 0)
-                false
-                (do
-                  (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
-                    (sync-atmos-vol-solids! sc vi))
-                  (let [av   (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi)
-                        atm  (AtmosVolume.grid av)
-                        cs   (PdeAtmosGrid.cell-size atm)
-                        irot (Quaternion.conjugate (AtmosVolume.local-rot av))
-                        rel  (Quaternion.rotate &irot &(Vector3.sub &lpt (AtmosVolume.local-pos av)))
-                        gx   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.x &rel) cs) 16.0))
-                        gy   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.y &rel) cs) 16.0))
-                        gz   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.z &rel) cs) 16.0))]
-                    (if (< gas-kind 0)
-                      (> (PdeAtmosGrid.spark-sphere! atm gx gy gz 3.4 1720.0) 0)
-                      (> (PdeAtmosGrid.inject-sphere! atm gx gy gz 3.8 gas-kind 280.0 298.0) 0)))))))))))
+    (let [w  (GeodeScene.world sc)
+          pk (pick-ray-or-window sc ray-origin ray-dir cam-scale -2.2 9.0 TLAS_LAYER_MATTER true)]
+      (if @(TmvRayPick.is-menger &pk)
+        (let [vi (find-or-create-atmos-for-menger! sc (TmvRayPick.pocket-pt &pk) cam-scale)]
+          (pump-into-atmos-vol-at! sc vi (TmvRayPick.pocket-pt &pk) (TmvRayPick.pocket-nrm &pk) 1.15 gas-kind))
+        (if @(TmvRayPick.hit &pk)
+          (let [vi   (find-or-create-atmos-for-blas!
+                       sc @(TmvRayPick.pocket-id &pk) @(TmvRayPick.inst-id &pk) @(TmvRayPick.blas-id &pk))
+                push (if @(TmvRayPick.is-window &pk) 0.0 1.25)]
+            (pump-into-atmos-vol-at! sc vi (TmvRayPick.pocket-pt &pk) (TmvRayPick.pocket-nrm &pk) push gas-kind))
+          (let [pid   (best-pocket-for-pos-and-scale w ray-origin cam-scale)
+                pock  (Array.unsafe-nth (TmblasWorld.pockets w) pid)
+                s-rat (InfiniteScale.ratio-f64 cam-scale (TmblasPocket.scale pock))
+                nfwd  (Vector3.normalize ray-dir)
+                wp    (InfinitePos.add-scaled ray-origin &(Vector3.mul &nfwd 12.0) cam-scale)
+                lpt   (TmblasWorld.world-pos->pocket-local pock &wp)
+                vi    (find-or-create-atmos-at-point! sc pid &lpt (* 1.15 s-rat))
+                z3    (Vector3.zero)]
+            (pump-into-atmos-vol-at! sc vi &lpt &z3 0.0 gas-kind))))))
 
   ;; Analytical Ray-OBB spark across ALL active `AtmosVolume`s at ANY distance (`Hold H` ignites plasma on distant shards & Menger!)
   (defn spark-atmos-along-ray! [sc ray-origin ray-dir cam-scale]
@@ -1030,19 +958,19 @@
             st4    [@(PdeAtmosGrid.peak-temp atm) @(PdeAtmosGrid.peak-pres atm) 0.0 0.0]]
         (do
           (tmv-patm-couple-hot-blas-c
-            (cslab-arr-ptr (PyramidBlas64.dir blas))
-            (cslab-arr-ptr (PyramidBlas64.headers blas))
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
             (RingPool.raw-ptr pool)
             bd
-            (cpde-flt-arr-ptr lut)
-            (cpde-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
-            (cslab-arr-ptr (PyramidBlas64.dir pblas))
-            (cslab-arr-ptr (PyramidBlas64.headers pblas))
-            (cpde-flt-arr-ptr (PdeGrid.src-buf pg))
+            (cinterop-f32-arr-ptr lut)
+            (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir pblas))
+            (cinterop-u32-arr-ptr (PyramidBlas64.headers pblas))
+            (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
             dt-th
-            (cblas-dbl-arr-ptr &aff12)
-            (cblas-dbl-arr-ptr &st4)
-            (cslab-arr-ptr &dbm16))
+            (cinterop-f64-arr-ptr &aff12)
+            (cinterop-f64-arr-ptr &st4)
+            (cinterop-u32-arr-ptr &dbm16))
           (when (> @(Array.unsafe-nth &st4 2) 0.5)
             (do
               (for [wi 0 16]
@@ -1847,8 +1775,8 @@
                                                                           (FluidParcel.set-slab-dirty! fp true))))))))))))
                                                       (when gpu?
                                                         (do
-                                                          (tmv-patm-zero-f32! (cpde-flt-arr-ptr (PdeAtmosGrid.dyn-force atm-cur))  192)
-                                                          (tmv-patm-zero-f32! (cpde-flt-arr-ptr (PdeAtmosGrid.dyn-torque atm-cur)) 192)))))))))))))))))))))))))))
+                                                          (tmv-patm-zero-f32! (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-force atm-cur))  192)
+                                                          (tmv-patm-zero-f32! (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-torque atm-cur)) 192)))))))))))))))))))))))))))
 
         ;; 3. Shed continuous capsule-swept flame-and-charcoal-smoke blowout streamers behind 6-DOF projectiles
         ;;    emerging from ANY fiery/smoky cloud (capped to 4 active streamers/frame so 30+ boulders stay 60 FPS)!
@@ -2067,17 +1995,8 @@
               p-beg (Vector3.add src-pt &(Vector3.mul &ldir margin))
               w-beg (TmblasWorld.pocket-local->world-pos pock &p-beg)
               w-dir (Quaternion.rotate (TmblasPocket.rot pock) &ldir)
-              t-lim (- dist (* 2.0 margin))
-              sh    (TmblasWorld.raycast-pyramids
-                      w (GeodeScene.blas-list sc) (GeodeScene.ring-pool sc)
-                      &w-beg &w-dir pscl t-lim -0.5 0.5 TLAS_LAYER_MATTER)]
-          (if @(TmblasMultiscaleHit.hit &sh)
-            false
-            (if (= pid @(GeodeScene.pock-macro sc))
-              (let [mloc (Vector3.zero)
-                    mnrm (Vector3.init 0.0 1.0 0.0)]
-                (<= (raycast-menger-for-atmos sc &w-beg &w-dir pscl t-lim &mloc &mnrm) 0.0))
-              true))))))
+              t-lim (- dist (* 2.0 margin))]
+          (not @(TmvRayPick.hit &(pick-ray-ex sc &w-beg &w-dir pscl t-lim -0.5 0.5 TLAS_LAYER_MATTER (= pid @(GeodeScene.pock-macro sc)) -1 -1)))))))
 
   ;; Radiate Stefan-Boltzmann `T^4 / r^2` thermal flux across `P = 0` vacuum from incandescent emitter `(src-pt, t-src)`
   ;; in pocket `pid` (`t-src > 1,350 K`) onto unshielded solid faces, `FluidParcel`s & `AtmosVolume` clouds,

@@ -191,7 +191,7 @@
                   (HashDag64.compact-pool! (GeodeScene.menger-dag &sc) (GeodeScene.dag-pool &sc))
                   (let [post-gc (HashDagPool64.node-count (GeodeScene.dag-pool &sc))
                         ch-used (HashDagPool64.child-ptr-count (GeodeScene.dag-pool &sc))
-                        far-mat (cslab-u2i (HashDag64.get-voxel
+                        far-mat (cinterop-u2i (HashDag64.get-voxel
                                              (GeodeScene.menger-dag &sc) (GeodeScene.dag-pool &sc) 0 0 0))]
                     (do
                       (set! state (Test.assert-true &state (< post-gc pre-gc)
@@ -516,30 +516,30 @@
                                      (< (Double.abs (- vol1 vol0)) (* 0.002 vol0)))))
                       "PdeParcelGrid.adapt-scale! expands wide splash 1.26x once (<0.2% drift) & halts without runaway ballooning!")))))
 
-              ;; Regression check (6): Hybrid `FVM` (Coarse Interior) + `D3Q19 LBM` (Active `4x4x4` Leaf Bricks)
-              ;; & `K`-wand radial acoustic shockwave (`0.000` conjured water, dynamic calm->LBM promotion)!
+              ;; Regression check (6): Hybrid Coarse-Core + Fine-Boundary `PdeParcelGrid` (`4x4x4` Leaf Bricks)
+              ;; & `K`-wand radial acoustic shockwave (`0.000` conjured water, dynamic calm->fine promotion)!
               (let [hg  (PdeParcelGrid.new)
                     z3  (Vector3.init 0.0 0.0 0.0)]
                 (do
                   ;; Stamp a deep 19-cell-wide water pool (`rad = 9.6` around `(16,16,16)`) so deep core bricks are calm!
                   (PdeParcelGrid.stamp-sphere! &hg 16.0 16.0 16.0 9.6 PDE_PARCEL_WATER 300.0 &z3)
                   (ignore (PdeParcelGrid.step! &hg 0.016 &z3 12.0))
-                  (let [fvm-b0 (PdeParcelGrid.active-coarse-bricks &hg)
-                        lbm-b0 (PdeParcelGrid.active-fine-bricks &hg)
-                        m-pre  (PdeParcelGrid.total-mass &hg)
-                        nhit   (PdeParcelGrid.shockwave-pulse! &hg 16.0 16.0 16.0 4.8 0.40 15.0)
-                        ac0    (PdeParcelGrid.max-acoustic-deviation &hg)]
+                  (let [fvm-b0  (PdeParcelGrid.active-coarse-bricks &hg)
+                        fine-b0 (PdeParcelGrid.active-fine-bricks &hg)
+                        m-pre   (PdeParcelGrid.total-mass &hg)
+                        nhit    (PdeParcelGrid.shockwave-pulse! &hg 16.0 16.0 16.0 4.8 0.40 15.0)
+                        ac0     (PdeParcelGrid.max-acoustic-deviation &hg)]
                     (do
                       (ignore (PdeParcelGrid.step! &hg 0.016 &z3 12.0))
-                      (let [lbm-b1 (PdeParcelGrid.active-fine-bricks &hg)
-                            m-post (PdeParcelGrid.total-mass &hg)]
+                      (let [fine-b1 (PdeParcelGrid.active-fine-bricks &hg)
+                            m-post  (PdeParcelGrid.total-mass &hg)]
                         (do
-                          (set! state (Test.assert-true &state (and (> fvm-b0 0) (> lbm-b0 0))
-                            "Hybrid FVM+LBM keeps calm core 4x4x4 bricks in Coarse FVM while running D3Q19 LBM on leaf boundary bricks!"))
-                          (set! state (Test.assert-true &state (and (> nhit 0) (and (> ac0 0.15) (> lbm-b1 lbm-b0)))
-                            "Central D3Q19 acoustic shockwave dynamically promotes calm interior FVM bricks into active LBM leaf bricks!"))
+                          (set! state (Test.assert-true &state (and (> fvm-b0 0) (> fine-b0 0))
+                            "PdeParcelGrid keeps calm core 4x4x4 bricks in Coarse FVM while running fine 19-pt stencil on leaf boundary bricks!"))
+                          (set! state (Test.assert-true &state (and (> nhit 0) (and (> ac0 0.15) (> fine-b1 fine-b0)))
+                            "Central 19-pt acoustic shockwave dynamically promotes calm interior coarse bricks into active fine leaf bricks!"))
                           (set! state (Test.assert-true &state (< (Double.abs (- m-post m-pre)) (* 0.0001 m-pre))
-                            "Hybrid FVM <-> D3Q19 LBM shockwave step conserves 100.00% of fluid mass (zero conjured/leaked water)"))))))))
+                            "PdeParcelGrid coarse <-> fine shockwave step conserves 100.00% of fluid mass (zero conjured/leaked water)"))))))))
 
               ;; Regression check (7): 27-Tap `[1/6, 4/6, 1/6]^3` Isotropic Droplet Halo (eliminates Sims-Plumbob
               ;; Manhattan octahedrons!) & Free-Slip Specular `D3Q19` Wall Glide!
@@ -575,7 +575,7 @@
                       "85% free-slip specular D3Q19 wall reflection lets tangential stream glide along rock (>11.5 cells/s) without Velcro stall!")))
                   (PyramidBlas64.clear! &dbls &pool)))
 
-              ;; Verify live `force-kick-ray!` (`K` wand) hitting a `FluidParcel` detonates an LBM shockwave with 0 conjured mass!
+              ;; Verify live `force-kick-ray!` (`K` wand) hitting a `FluidParcel` detonates an acoustic shockwave with 0 conjured mass!
               (let [fls-k  (GeodeScene.fluids &sc)
                     best-f (- (Array.length fls-k) 1)
                     best-m -1.0]
@@ -963,9 +963,9 @@
                         id-gold (+ (* (+ (* 16 32) 16) 32) 12)
                         id-obs  (+ (* (+ (* 16 32) 16) 32) 15)
                         id-bas  (+ (* (+ (* 16 32) 15) 32) 15)
-                        dt-gold (cpde-f2d @(Array.unsafe-nth jsol id-gold))
-                        dt-obs  (cpde-f2d @(Array.unsafe-nth jsol id-obs))
-                        dt-bas  (cpde-f2d @(Array.unsafe-nth jsol id-bas))]
+                        dt-gold (cinterop-f2d @(Array.unsafe-nth jsol id-gold))
+                        dt-obs  (cinterop-f2d @(Array.unsafe-nth jsol id-obs))
+                        dt-bas  (cinterop-f2d @(Array.unsafe-nth jsol id-bas))]
                     (do
                       (set! state (Test.assert-true &state (and (> nen 8) (= 0.0 dt-bas))
                         "3D circuit discharge energizes connected wire with exact 0.0 electrical leakage into Basalt insulator!"))
@@ -1040,18 +1040,18 @@
                       (let [blas (Array.unsafe-nth blst b)]
                         (tmv-upload-blas-topo
                           gpu b
-                          (cslab-arr-ptr (PyramidBlas64.s1-occ blas))
-                          (cslab-arr-ptr (PyramidBlas64.dir blas))))))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.s1-occ blas))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))))))
                   (let [pool (GeodeScene.ring-pool &sc)]
                     (do
                       (tmv-upload-pool
                         gpu
-                        (cslab-arr-ptr (GeodeScene.gpu-headers &sc))
+                        (cinterop-u32-arr-ptr (GeodeScene.gpu-headers &sc))
                         (RingPool.raw-ptr pool)
                         @(RingPool.cap-pow2 pool))
                       (tmv-upload-pool-slot
                         gpu 1
-                        (cslab-arr-ptr (GeodeScene.gpu-headers &sc))
+                        (cinterop-u32-arr-ptr (GeodeScene.gpu-headers &sc))
                         (RingPool.raw-ptr pool))))
 
                   ;; Live Radeon RX 580 `@workgroup_size(4, 4, 4)` Active-Brick Compute Dispatch + VRAM `RingPool` Readback!
@@ -1073,9 +1073,9 @@
                             c-bi  (PyramidBlas64.brick-index &tblas 7 7 7)
                             c-pid (cblas-payload-int @(Array.unsafe-nth (PyramidBlas64.dir &tblas) c-bi))]
                         (do
-                          (tmv-upload-fluid-parcel-slab gpu 0 @(Array.unsafe-nth &z2c 0) @(Array.unsafe-nth &z2c 1) (cslab-arr-ptr &slab-u32))
-                          (tmv-set-active-fluid-bricks gpu (cslab-arr-ptr &ab-u32) n-ab)
-                          (let [ok-rb  (tmv-verify-fluid-compute-readback gpu c-pid (cslab-arr-ptr &out-hdr8) (cslab-arr-ptr &out-c64))
+                          (tmv-upload-fluid-parcel-slab gpu 0 @(Array.unsafe-nth &z2c 0) @(Array.unsafe-nth &z2c 1) (cinterop-u32-arr-ptr &slab-u32))
+                          (tmv-set-active-fluid-bricks gpu (cinterop-u32-arr-ptr &ab-u32) n-ab)
+                          (let [ok-rb  (tmv-verify-fluid-compute-readback gpu c-pid (cinterop-u32-arr-ptr &out-hdr8) (cinterop-u32-arr-ptr &out-c64))
                                 olo    @(Array.unsafe-nth &out-hdr8 0)
                                 ohi    @(Array.unsafe-nth &out-hdr8 1)
                                 slo    @(Array.unsafe-nth &out-hdr8 2)
@@ -1101,8 +1101,8 @@
                         gchild (HashDagPool64.pack-gpu-children! (GeodeScene.dag-pool &sc))]
                     (tmv-upload-hashdag
                       gpu
-                      (cslab-arr-ptr &gnodes) (Array.length &gnodes)
-                      (cslab-arr-ptr &gchild) (Array.length &gchild)))
+                      (cinterop-u32-arr-ptr &gnodes) (Array.length &gnodes)
+                      (cinterop-u32-arr-ptr &gchild) (Array.length &gchild)))
 
                   (let [s1      (InfiniteScale.from-meters 1.0)
                         p1      (InfinitePos.from-scaled-vec3 &(Vector3.init 18.0 12.0 -68.0) &s1)
@@ -1157,29 +1157,29 @@
                             atm-xf (the (Array Float) [])]
                         (do
                           (while (GeodeScene.pack-next-dirty-atmos-slot! &sc &slot-g &atm-w)
-                            (tmv-upload-atmos-vol gpu @(Array.unsafe-nth &slot-g 0) (cslab-arr-ptr &atm-w)))
+                            (tmv-upload-atmos-vol gpu @(Array.unsafe-nth &slot-g 0) (cinterop-u32-arr-ptr &atm-w)))
                           (GeodeScene.pack-atmos-xforms-gpu! &sc &p1 &s1 &atm-xf)
                           (tmv-set-atmos-xform
-                            (ccoords-flt-arr-ptr &atm-xf)
+                            (cinterop-f32-arr-ptr &atm-xf)
                             (GeodeScene.active-pocket-max-pres-kpa &sc &p1 &s1)
                             (GeodeScene.total-active-atmos-bricks &sc))))
                       (let [n-mlas (MlasTree.pack-gpu-nodes! &mtree &mlas-fl)
                             ok-drw (tmv-headless-draw-verify
                                      gpu
-                                     (ccoords-flt-arr-ptr &tlas-fl) n-inst
-                                     (ccoords-flt-arr-ptr &mlas-fl) n-mlas
-                                     (ccoords-flt-arr-ptr &tay-fl) 160.0
-                                     (cslab-arr-ptr &bvh-w) n-bvh
-                                     (cslab-arr-ptr &bvh-p) n-prim
+                                     (cinterop-f32-arr-ptr &tlas-fl) n-inst
+                                     (cinterop-f32-arr-ptr &mlas-fl) n-mlas
+                                     (cinterop-f32-arr-ptr &tay-fl) 160.0
+                                     (cinterop-u32-arr-ptr &bvh-w) n-bvh
+                                     (cinterop-u32-arr-ptr &bvh-p) n-prim
                                      n-dag)
                             _      (do (tmv-cycle-shade) (tmv-cycle-shade) (tmv-cycle-shade) (tmv-cycle-shade))
                             ok-iso (tmv-headless-draw-verify
                                      gpu
-                                     (ccoords-flt-arr-ptr &tlas-fl) n-inst
-                                     (ccoords-flt-arr-ptr &mlas-fl) n-mlas
-                                     (ccoords-flt-arr-ptr &tay-fl) 160.0
-                                     (cslab-arr-ptr &bvh-w) n-bvh
-                                     (cslab-arr-ptr &bvh-p) n-prim
+                                     (cinterop-f32-arr-ptr &tlas-fl) n-inst
+                                     (cinterop-f32-arr-ptr &mlas-fl) n-mlas
+                                     (cinterop-f32-arr-ptr &tay-fl) 160.0
+                                     (cinterop-u32-arr-ptr &bvh-w) n-bvh
+                                     (cinterop-u32-arr-ptr &bvh-p) n-prim
                                      n-dag)]
                         (set! state (Test.assert-equal &state 1 (if (and (= ok-drw 1) (= ok-iso 1)) 1 0)
                           "Radeon RX 580 executes 64x64 offscreen CWBVH8 + 256KB Atmos Venturi/Plasma + Mode 4 Isobar pass cleanly")))
@@ -1692,10 +1692,10 @@
       ;;    Multi-Hit Phase-Field 6-DOF Cleavage (`split-pyramid-islands!`), & Cold-Water Thermal Quench Spalling!
       (let [st-sc  (GeodeScene.build)
             pmac-s @(GeodeScene.pock-macro &st-sc)
-            w-raw  (tmv-blas-raw-set-damage-q5 (cblas-pack-solid-sdf-word 3 -1.0 295.0) 19)
+            w-raw  (cblas-set-voxel-damage-q5 (cblas-pack-solid-sdf-word 3 -1.0 295.0) 19)
             w-hot  (cblas-set-solid-temp-word w-raw 1850.0)
-            dq-pre (tmv-blas-raw-damage-q5 w-raw)
-            dq-pst (tmv-blas-raw-damage-q5 w-hot)]
+            dq-pre (cblas-get-voxel-damage-q5 w-raw)
+            dq-pst (cblas-get-voxel-damage-q5 w-hot)]
         (do
           (set! state (Test.assert-true &state
             (and (= dq-pre 19) (and (= dq-pst 19) (> (cblas-get-voxel-temp-k w-hot) 1800.0)))
@@ -1917,21 +1917,7 @@
           (for [vz 25 40]
             (for [vy 25 40]
               (for [vx 54 64]
-                (let [bx (/ vx 4) by (/ vy 4) bz (/ vz 4)
-                      ep (PyramidBlas64.ensure-unfolded-brick! gblas fpool bx by bz true)]
-                  (when (> ep 0)
-                    (let [bit (PyramidBlas64.local-bit vx vy vz)
-                          hb  (* ep 8)
-                          olo @(Array.unsafe-nth (PyramidBlas64.headers gblas) (+ hb 0))
-                          ohi @(Array.unsafe-nth (PyramidBlas64.headers gblas) (+ hb 1))
-                          slo @(Array.unsafe-nth (PyramidBlas64.headers gblas) (+ hb 2))
-                          shi @(Array.unsafe-nth (PyramidBlas64.headers gblas) (+ hb 3))]
-                      (do
-                        (RingPool.write-word! fpool ep bit z-u32)
-                        (Array.aset! (PyramidBlas64.headers gblas) (+ hb 0) (cblas-clr-lo olo bit))
-                        (Array.aset! (PyramidBlas64.headers gblas) (+ hb 1) (cblas-clr-hi ohi bit))
-                        (Array.aset! (PyramidBlas64.headers gblas) (+ hb 2) (cblas-clr-lo slo bit))
-                        (Array.aset! (PyramidBlas64.headers gblas) (+ hb 3) (cblas-clr-hi shi bit)))))))))
+                (ignore (PyramidBlas64.clear-u32! gblas fpool vx vy vz)))))
           ;; Ensure solid anchor wall at `vx = 53..55, vy = 30..34, vz = 30..34`, 2-voxel neck `vx = 55..58, vy = 31..33, vz = 31..33`,
           ;; and `4x4x4` overhang knob at `vx = 58..62, vy = 30..34, vz = 30..34`!
           (let [w-gold (cblas-pack-solid-sdf-word 7 -0.85 295.0)]
@@ -1948,11 +1934,8 @@
                 (for [vy 30 34]
                   (for [vx 58 62]
                     (PyramidBlas64.set-u32! gblas fpool vx vy vz w-gold true false))))))
-          (for [bz 6 11]
-            (for [by 6 11]
-              (for [bx 13 16]
-                (ignore (PyramidBlas64.try-fold-or-free-brick! gblas fpool bx by bz)))))
-          (GeodeScene.refresh-sdf-narrowband-halo! gblas fpool)
+          (ignore (PyramidBlas64.fold-or-free-box! gblas fpool 13 16 6 11 6 11))
+          (PyramidBlas64.refresh-sdf-halo! gblas fpool)
 
           ;; Laser-carve right through the 2-voxel neck at `x = +24.5 m, y = 0.0, z = 0.0` (`vx ~ 56.5, vy = 32, vz = 32`)!
           (let [nsh-pre (Array.length (GeodeScene.shards &fr-sc))
@@ -1992,7 +1975,7 @@
                 ubid2  (GeodeScene.ensure-unique-blas! &fr-sc pm-f iid2 rbid2)
                 vs2-0  @(BlasRigidBody.voxel-size (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fr-sc) 2)))
                 nsh-w0 (Array.length (GeodeScene.shards &fr-sc))
-                hw-cr  (tmv-blas-raw-set-damage-q5 (cblas-pack-solid-sdf-word 3 -0.90 1650.0) 19)]
+                hw-cr  (cblas-set-voxel-damage-q5 (cblas-pack-solid-sdf-word 3 -0.90 1650.0) 19)]
             (do
               (PyramidBlas64.clear! (Array.unsafe-nth (GeodeScene.blas-list &fr-sc) ubid2) (GeodeScene.ring-pool &fr-sc))
               (for [vz 28 36]
@@ -2002,7 +1985,7 @@
                       (Array.unsafe-nth (GeodeScene.blas-list &fr-sc) ubid2)
                       (GeodeScene.ring-pool &fr-sc)
                       vx vy vz hw-cr true false))))
-              (GeodeScene.refresh-sdf-narrowband-halo!
+              (PyramidBlas64.refresh-sdf-halo!
                 (Array.unsafe-nth (GeodeScene.blas-list &fr-sc) ubid2) (GeodeScene.ring-pool &fr-sc))
               (GeodeScene.handle-post-carve-fracture! &fr-sc pm-f iid2 ubid2)
               (let [di2-n  (GeodeScene.find-dyn-body-idx &fr-sc pm-f iid2)
@@ -2048,7 +2031,7 @@
                       (Array.unsafe-nth (GeodeScene.blas-list &fr-sc) ubid1)
                       (GeodeScene.ring-pool &fr-sc)
                       vx vy vz w-au true false))))
-              (GeodeScene.refresh-sdf-narrowband-halo!
+              (PyramidBlas64.refresh-sdf-halo!
                 (Array.unsafe-nth (GeodeScene.blas-list &fr-sc) ubid1) (GeodeScene.ring-pool &fr-sc))
               (BlasDynamics.refresh-inertia-from-pyramid!
                 (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fr-sc) di1))
@@ -2127,8 +2110,8 @@
                     (do
                       (PyramidBlas64.set-u32! &bem bpool vx vy vz w-em true false)
                       (PyramidBlas64.set-u32! &bau bpool vx vy vz w-au true false)))))
-              (GeodeScene.refresh-sdf-narrowband-halo! &bem bpool)
-              (GeodeScene.refresh-sdf-narrowband-halo! &bau bpool)
+              (PyramidBlas64.refresh-sdf-halo! &bem bpool)
+              (PyramidBlas64.refresh-sdf-halo! &bau bpool)
               (let [pem    (Vector3.init -0.85 20.0 0.0)
                     pau    (Vector3.init  0.85 20.0 0.0)
                     bid-em (GeodeScene.alloc-dynamic-blas-slot! &bu-sc bem)
@@ -2174,8 +2157,8 @@
                       (do
                         (PyramidBlas64.set-u32! &b-obs fpool vx vy vz (if mid? w-fobs w-cold) true false)
                         (PyramidBlas64.set-u32! &b-gld fpool vx vy vz (if mid? w-fgld w-cold) true false))))))
-              (GeodeScene.refresh-sdf-narrowband-halo! &b-obs fpool)
-              (GeodeScene.refresh-sdf-narrowband-halo! &b-gld fpool)
+              (PyramidBlas64.refresh-sdf-halo! &b-obs fpool)
+              (PyramidBlas64.refresh-sdf-halo! &b-gld fpool)
               (let [po    (Vector3.init -8.0 21.0 0.0)
                     pg    (Vector3.init  8.0 21.0 0.0)
                     bid-o (GeodeScene.alloc-dynamic-blas-slot! &fu-sc b-obs)
@@ -2222,9 +2205,9 @@
                 (for [vy 28 36]
                   (for [vx 24 40]
                     (PyramidBlas64.set-u32! &b-blk jpool vx vy vz w-bas true false))))
-              (GeodeScene.refresh-sdf-narrowband-halo! &b-blk jpool)
-              (let [bid-1 (GeodeScene.alloc-dynamic-blas-slot! &jn-sc (GeodeScene.clone-pyramid-blas! &b-blk jpool))
-                    bid-2 (GeodeScene.alloc-dynamic-blas-slot! &jn-sc (GeodeScene.clone-pyramid-blas! &b-blk jpool))
+              (PyramidBlas64.refresh-sdf-halo! &b-blk jpool)
+              (let [bid-1 (GeodeScene.alloc-dynamic-blas-slot! &jn-sc (PyramidBlas64.clone! &b-blk jpool))
+                    bid-2 (GeodeScene.alloc-dynamic-blas-slot! &jn-sc (PyramidBlas64.clone! &b-blk jpool))
                     bid-3 (GeodeScene.alloc-dynamic-blas-slot! &jn-sc b-blk)
                     p-rot (Vector3.init  0.60 22.0 0.0)
                     piv-h (Vector3.init  0.00 22.0 0.0)
@@ -2380,7 +2363,7 @@
                       (PyramidBlas64.set-u32! &cbar epool vx vy vz w-gold true false)))))
               (PyramidBlas64.set-u32! &cbar epool 31 32 32 w-fuse true false)
               (PyramidBlas64.set-u32! &cbar epool 32 32 32 w-fuse true false)
-              (GeodeScene.refresh-sdf-narrowband-halo! &cbar epool)
+              (PyramidBlas64.refresh-sdf-halo! &cbar epool)
               (let [bpos  (Vector3.init 0.0 46.0 0.0)
                     cbid  (GeodeScene.alloc-dynamic-blas-slot! &ef-sc cbar)
                     ciid  (TmblasWorld.add-pyramid-instance!
@@ -2676,7 +2659,7 @@
                 (for [vy 29 35]
                   (for [vx 18 46]
                     (PyramidBlas64.set-u32! &lbar lpool vx vy vz w-bas true false))))
-              (GeodeScene.refresh-sdf-narrowband-halo! &lbar lpool)
+              (PyramidBlas64.refresh-sdf-halo! &lbar lpool)
               (let [bpos  (Vector3.init 0.0 46.0 0.0)
                     lbid  (GeodeScene.alloc-dynamic-blas-slot! &ls-sc lbar)
                     liid  (TmblasWorld.add-pyramid-instance!
@@ -2726,7 +2709,52 @@
                                         (and (> max-rim-t 1400.0)
                                              (and (> nfr1 nfr0)
                                                   (> nsh1 (+ nsh0 1))))))
-                              "Swept 3D planar laser cuts razor kerf with >1,400K incandescent slag rim, defers fracture during 60-FPS drag, & cleaves 6-DOF beam on trigger release!")))))))))))))
+                              "Swept 3D planar laser cuts razor kerf with >1,400K incandescent slag rim, defers fracture during 60-FPS drag, & cleaves 6-DOF beam on trigger release!"))))))))))))
+
+          ;; 23A. 3D Kelvin Vortex Ring <-> `AtmosVolume` Biot-Savart Toroidal Rollup, Central Bore Punch-Through & Emerging Hollow Plasma Ring!
+          (let [vr-sc  (GeodeScene.build)
+                pm     @(GeodeScene.pock-macro &vr-sc)
+                c-cld  (Vector3.init 0.0 48.0 0.0)
+                avi    (GeodeScene.find-or-create-fireball-atmos! &vr-sc pm &c-cld 1.0)]
+            (do
+              (ignore (GeodeScene.set-menger-active! &vr-sc false))
+              (GeodeScene.sync-atmos-vol-solids! &vr-sc avi)
+              (let [atm0 (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &vr-sc) avi))]
+                (do
+                  (ignore (PdeAtmosGrid.inject-sphere! atm0 16.0 16.0 16.0 6.2 TMV_ATMOS_PLASMA 160.0 360.0))
+                  ;; Put cloud to sleep first to prove an incoming 3D Kelvin Vortex Ring wakes quiescent gas!
+                  (PdeAtmosGrid.set-awake! atm0 false)))
+              (let [ro-vr (InfinitePos.from-scaled-vec3 &(Vector3.init 0.0 48.0 -9.0) &s-1m)
+                    rd-vr (Vector3.init 0.0 0.0 1.0)
+                    ok-vr (GeodeScene.launch-vortex-ring! &vr-sc &ro-vr &rd-vr &s-1m)
+                    bore-punched? false
+                    jet-vz-max    0.0
+                    puff-latched? false]
+                (do
+                  (for [vf 0 42]
+                    (do
+                      (GeodeScene.step-orbits! &vr-sc 0.018)
+                      (let [atm-m (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &vr-sc) avi))
+                            pg-m  (PdeAtmosGrid.pgrid atm-m)
+                            rc    (PdeGrid.get-val pg-m 0 16 16 16)
+                            rr1   (PdeGrid.get-val pg-m 0 18 16 16)
+                            rr2   (PdeGrid.get-val pg-m 0 14 16 16)
+                            vzc   (PdeGrid.get-val pg-m 7 16 16 16)
+                            rmax  (max rr1 rr2)]
+                        (do
+                          (when (> vzc jet-vz-max) (set! jet-vz-max vzc))
+                          (when (and (> rmax 1.0) (< rc (* 0.48 rmax)))
+                            (set! bore-punched? true))
+                          (when (> (Array.length (GeodeScene.vortex-puffs &vr-sc)) 0)
+                            (set! puff-latched? true))))))
+                  (let [n-vols-1 (Array.length (GeodeScene.atmos-vols &vr-sc))]
+                    (set! state (Test.assert-true &state
+                      (and ok-vr
+                           (and bore-punched?
+                                (and (> jet-vz-max 15.0)
+                                     (and puff-latched?
+                                          (> n-vols-1 1)))))
+                      "3D Kelvin vortex ring wakes sleeping SS13 Plasma cloud, punches central Biot-Savart bore, rolls gas into torus, & sheds emerging ring!"))))))))
 
       (Test.print-test-results &state)
       (if (> @(Test.State.failed &state) 0) 1 0))))

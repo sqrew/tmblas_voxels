@@ -25,6 +25,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include "../../carp-blas/blas_bits.h"
 #include "../../carp-pde/pde_runtime.h"
 
 #ifndef M_PI
@@ -1635,7 +1636,7 @@ static inline void tmv_patm_pack_gpu_vol_c(
                         }
                     }
 
-                    out_words65536[2 * id + 0] = cpde_pack2x16(p_kpa, t_kel);
+                    out_words65536[2 * id + 0] = cinterop_pack2x16(p_kpa, t_kel);
                     out_words65536[2 * id + 1] = tmv_patm_pack_word1_u8x4(soot_v, vap_v, arc_v, c_pl, o2_f, has_rho);
                 }
             }
@@ -1647,7 +1648,7 @@ static inline void tmv_patm_pack_gpu_vol_c(
         for (int id = 0; id < 32768; id++) {
             float arc_v = arc_glow32768[id];
             if (arc_v > 0.012f && out_words65536[2 * id + 0] == 0u && out_words65536[2 * id + 1] == 0u) {
-                out_words65536[2 * id + 0] = cpde_pack2x16(0.0f, 3200.0f);
+                out_words65536[2 * id + 0] = cinterop_pack2x16(0.0f, 3200.0f);
                 out_words65536[2 * id + 1] = tmv_patm_pack_word1_u8x4(0.0f, 0.0f, arc_v, 0.0f, 0.0f, false);
             }
         }
@@ -1708,7 +1709,7 @@ static inline void tmv_patm_pack_gpu_vol_c(
                             uint32_t e_bs = (uint32_t)fminf(255.0f, roundf((float)sum_bs * inv_c * 0.94f));
                             uint32_t e_bv = (uint32_t)fminf(255.0f, roundf((float)sum_bv * inv_c * 0.94f));
                             uint32_t e_ba = (uint32_t)fminf(255.0f, roundf((float)sum_ba * inv_c * 0.94f));
-                            out_words65536[2 * nid + 0] = cpde_pack2x16(sum_p * inv_c, sum_t * inv_c);
+                            out_words65536[2 * nid + 0] = cinterop_pack2x16(sum_p * inv_c, sum_t * inv_c);
                             out_words65536[2 * nid + 1] = e_bs | (e_bv << 8u) | (e_ba << 16u) | (max_bp << 24u);
                         }
                     }
@@ -2180,135 +2181,6 @@ static inline void tmv_patm_apply_joule_and_arc_c(
  * RASTERIZATION, THERMAL BRIDGE COUPLING, & SPARSE SOLID THERMAL CONDUCTION
  * ============================================================================ */
 
-static inline bool tmv_blas_raw_inside_sdf(uint32_t raw_w) {
-    uint32_t q = (raw_w >> 8u) & 0xFFu;
-    return (raw_w != 0u) && (q <= 128u);
-}
-
-static inline float tmv_blas_raw_sdf(uint32_t raw_w) {
-    uint32_t q = (raw_w >> 8u) & 0xFFu;
-    return (q == 0u) ? -0.5f : (((float)q - 128.0f) * (1.0f / 80.0f));
-}
-
-static inline float tmv_blas_raw_temp_k(uint32_t raw_w) {
-    uint32_t tq = (raw_w >> 16u) & 0x7Fu;
-    return (tq == 0u) ? 295.0f : (300.0f + 20.0f * (float)tq);
-}
-
-static inline uint32_t tmv_blas_raw_set_temp(uint32_t raw_w, float temp_k) {
-    uint32_t base = raw_w & 0x0F80FFFFu; /* preserve mat_id, sdf_q8, and solid damage_q5 (bits 23..27)! */
-    int tq = 0;
-    if (temp_k > 315.0f) {
-        tq = (int)roundf((temp_k - 300.0f) * 0.05f);
-        if (tq < 1)   tq = 1;
-        if (tq > 127) tq = 127;
-    }
-    return base | ((uint32_t)tq << 16u);
-}
-
-static inline uint32_t tmv_blas_get_u32_fast(
-    const uint32_t* dir, const uint32_t* headers, const uint32_t* pool_cells,
-    int dim, int bdim, int vx, int vy, int vz
-) {
-    if (vx < 0 || vy < 0 || vz < 0 || vx >= dim || vy >= dim || vz >= dim) return 0u;
-    int bi = (((vz >> 2) * bdim) + (vy >> 2)) * bdim + (vx >> 2);
-    uint32_t sl = dir[bi];
-    if (sl == 0u) return 0u;
-    if ((sl & CPDE_FOLD_BIT) != 0u) return sl & CPDE_PAYLOAD30;
-    uint32_t pid = sl & CPDE_PAYLOAD30;
-    int bit = cpde_local_bit(vx & 3, vy & 3, vz & 3);
-    if (!cpde_hdr_bit(&headers[(size_t)pid * 8u], 0, bit)) return 0u;
-    return pool_cells[(size_t)pid * 64u + (size_t)bit];
-}
-
-static inline float tmv_blas_sample_sdf_cell_fast(
-    const uint32_t* dir, const uint32_t* headers, const uint32_t* pool_cells,
-    int dim, int bdim, int ix, int iy, int iz
-) {
-    if (ix < 0 || iy < 0 || iz < 0 || ix >= dim || iy >= dim || iz >= dim) return 1.25f;
-    int bi = (((iz >> 2) * bdim) + (iy >> 2)) * bdim + (ix >> 2);
-    uint32_t sl = dir[bi];
-    if (sl == 0u) return 1.25f;
-    if ((sl & CPDE_FOLD_BIT) != 0u) return tmv_blas_raw_sdf(sl & CPDE_PAYLOAD30);
-    uint32_t pid = sl & CPDE_PAYLOAD30;
-    int bit = cpde_local_bit(ix & 3, iy & 3, iz & 3);
-    if (!cpde_hdr_bit(&headers[(size_t)pid * 8u], 0, bit)) return 1.25f;
-    uint32_t raw = pool_cells[(size_t)pid * 64u + (size_t)bit];
-    return (raw == 0u) ? 1.25f : tmv_blas_raw_sdf(raw);
-}
-
-static inline float tmv_blas_sample_sdf_trilinear_fast(
-    const uint32_t* dir, const uint32_t* headers, const uint32_t* pool_cells,
-    int dim, int bdim, float px, float py, float pz
-) {
-    float dmf = (float)dim;
-    if (px < 0.0f || py < 0.0f || pz < 0.0f || px >= dmf || py >= dmf || pz >= dmf) return 1.25f;
-    int ix = (int)px, iy = (int)py, iz = (int)pz;
-    int bi = (((iz >> 2) * bdim) + (iy >> 2)) * bdim + (ix >> 2);
-    uint32_t slt = dir[bi];
-    if ((slt & CPDE_FOLD_BIT) != 0u) return -1.25f;
-
-    float qx = px - 0.5f, qy = py - 0.5f, qz = pz - 0.5f;
-    int x0 = (int)floorf(qx), y0 = (int)floorf(qy), z0 = (int)floorf(qz);
-    float fx = qx - (float)x0, fy = qy - (float)y0, fz = qz - (float)z0;
-
-    /* Intra-brick fast path when `[x0..x0+1] x [y0..y0+1] x [z0..z0+1]` sits inside a single brick! */
-    if (x0 >= 0 && y0 >= 0 && z0 >= 0 && x0 + 1 < dim && y0 + 1 < dim && z0 + 1 < dim &&
-        (x0 & 3) < 3 && (y0 & 3) < 3 && (z0 & 3) < 3) {
-        int b0 = (((z0 >> 2) * bdim) + (y0 >> 2)) * bdim + (x0 >> 2);
-        uint32_t sl0 = dir[b0];
-        if (sl0 == 0u) return 1.25f;
-        if ((sl0 & CPDE_FOLD_BIT) != 0u) return tmv_blas_raw_sdf(sl0 & CPDE_PAYLOAD30);
-    }
-
-    float c000 = tmv_blas_sample_sdf_cell_fast(dir, headers, pool_cells, dim, bdim, x0,     y0,     z0);
-    float c100 = tmv_blas_sample_sdf_cell_fast(dir, headers, pool_cells, dim, bdim, x0 + 1, y0,     z0);
-    float c010 = tmv_blas_sample_sdf_cell_fast(dir, headers, pool_cells, dim, bdim, x0,     y0 + 1, z0);
-    float c110 = tmv_blas_sample_sdf_cell_fast(dir, headers, pool_cells, dim, bdim, x0 + 1, y0 + 1, z0);
-    float c001 = tmv_blas_sample_sdf_cell_fast(dir, headers, pool_cells, dim, bdim, x0,     y0,     z0 + 1);
-    float c101 = tmv_blas_sample_sdf_cell_fast(dir, headers, pool_cells, dim, bdim, x0 + 1, y0,     z0 + 1);
-    float c011 = tmv_blas_sample_sdf_cell_fast(dir, headers, pool_cells, dim, bdim, x0,     y0 + 1, z0 + 1);
-    float c111 = tmv_blas_sample_sdf_cell_fast(dir, headers, pool_cells, dim, bdim, x0 + 1, y0 + 1, z0 + 1);
-
-    float c00 = c000 * (1.0f - fx) + c100 * fx;
-    float c10 = c010 * (1.0f - fx) + c110 * fx;
-    float c01 = c001 * (1.0f - fx) + c101 * fx;
-    float c11 = c011 * (1.0f - fx) + c111 * fx;
-    float c0  = c00  * (1.0f - fy) + c10  * fy;
-    float c1  = c01  * (1.0f - fy) + c11  * fy;
-    return c0 * (1.0f - fz) + c1 * fz;
-}
-
-static inline uint8_t tmv_blas_sample_mat_nearest_fast(
-    const uint32_t* dir, const uint32_t* headers, const uint32_t* pool_cells,
-    int dim, int bdim, float px, float py, float pz
-) {
-    int ix = (int)floorf(px), iy = (int)floorf(py), iz = (int)floorf(pz);
-    if (ix < 0) ix = 0; if (ix >= dim) ix = dim - 1;
-    if (iy < 0) iy = 0; if (iy >= dim) iy = dim - 1;
-    if (iz < 0) iz = 0; if (iz >= dim) iz = dim - 1;
-    uint32_t w0 = tmv_blas_get_u32_fast(dir, headers, pool_cells, dim, bdim, ix, iy, iz);
-    if (w0 != 0u) {
-        uint32_t m = w0 & 255u;
-        return (uint8_t)(m > 0u ? m : 1u);
-    }
-    static const int dx6[6] = {1, -1, 0, 0, 0, 0};
-    static const int dy6[6] = {0, 0, 1, -1, 0, 0};
-    static const int dz6[6] = {0, 0, 0, 0, 1, -1};
-    for (int k = 0; k < 6; k++) {
-        int nx = ix + dx6[k], ny = iy + dy6[k], nz = iz + dz6[k];
-        if (nx < 0) nx = 0; if (nx >= dim) nx = dim - 1;
-        if (ny < 0) ny = 0; if (ny >= dim) ny = dim - 1;
-        if (nz < 0) nz = 0; if (nz >= dim) nz = dim - 1;
-        uint32_t wn = tmv_blas_get_u32_fast(dir, headers, pool_cells, dim, bdim, nx, ny, nz);
-        if (wn != 0u) {
-            uint32_t m = wn & 255u;
-            return (uint8_t)(m > 0u ? m : 1u);
-        }
-    }
-    return 1u;
-}
-
 /* Precomputed affine `sv(ax, ay, az) = sv0 + ax * d_ax + ay * d_ay + az * d_az` rasterizer into `PdeAtmosGrid`! */
 static inline void tmv_patm_raster_blas_c(
     const uint32_t* dir, const uint32_t* headers, const uint32_t* pool_cells,
@@ -2344,11 +2216,11 @@ static inline void tmv_patm_raster_blas_c(
             int base_id = (az * 32 + ay) * 32;
             for (int ax = gx0; ax <= gx1; ax++) {
                 if (svx >= 0.0f && svx < dmf && svy >= 0.0f && svy < dmf && svz >= 0.0f && svz < dmf) {
-                    if (tmv_blas_sample_sdf_trilinear_fast(dir, headers, pool_cells, dim, bdim, svx, svy, svz) <= thr) {
+                    if (cblas_pyramid_sample_sdf_trilinear(dir, headers, pool_cells, dim, bdim, svx, svy, svz) <= thr) {
                         int id = base_id + ax;
                         next_solid[id] = sk;
                         dyn_owner[id]  = dw;
-                        next_mat[id]   = (sk != 0u) ? tmv_blas_sample_mat_nearest_fast(dir, headers, pool_cells, dim, bdim, svx, svy, svz) : 0u;
+                        next_mat[id]   = (sk != 0u) ? cblas_pyramid_sample_mat_nearest(dir, headers, pool_cells, dim, bdim, svx, svy, svz) : 0u;
                     }
                 }
                 svx += xx;
@@ -2419,7 +2291,7 @@ static inline void tmv_patm_couple_hot_blas_c(
             uint32_t raw = cells[bit];
             /* Fast single-mask check: `temp_q7 > 3` (`T > 360 K`) AND `inside_sdf` (`q8 <= 128`) AND `occ`! */
             if (((raw >> 16u) & 0x7Fu) <= 3u) continue;
-            if (!tmv_blas_raw_inside_sdf(raw)) continue;
+            if (!cblas_voxel_inside_sdf(raw)) continue;
             if (!cpde_hdr_bit(bh8, 0, bit)) continue;
 
             int lx = bit & 3, ly = (bit >> 2) & 3, lz = (bit >> 4) & 3;
@@ -2431,7 +2303,7 @@ static inline void tmv_patm_couple_hot_blas_c(
             int az = (int)floorf(a0z + vx * dxz + vy * dyz + vz * dzz);
             if (ax < 1 || ax > 30 || ay < 1 || ay > 30 || az < 1 || az > 30) continue;
 
-            float wall_tk = tmv_blas_raw_temp_k(raw);
+            float wall_tk = cblas_get_voxel_temp_k(raw);
             uint32_t mid = raw & 255u;
             float th_k = mat_lut ? fmaxf(0.02f, mat_lut[mid * 4u + 1u]) : 0.5f;
             float alpha = fminf(0.68f, 1.45f * th_k * (float)dt_th);
@@ -2523,11 +2395,11 @@ static inline bool tmv_blas_exchange_thermal_face_fast(
     int bxv, int byv, int bzv, bool nb_folded
 ) {
     uint32_t wa = pool_cells[(size_t)pid_a * 64u + (size_t)bit_a];
-    uint32_t wb = tmv_blas_get_u32_fast(dir, headers, pool_cells, dim, bdim, bxv, byv, bzv);
-    if (!tmv_blas_raw_inside_sdf(wa) || !tmv_blas_raw_inside_sdf(wb)) return false;
+    uint32_t wb = cblas_pyramid_get_u32(dir, headers, pool_cells, dim, bdim, bxv, byv, bzv);
+    if (!cblas_voxel_inside_sdf(wa) || !cblas_voxel_inside_sdf(wb)) return false;
 
-    float ta = tmv_blas_raw_temp_k(wa);
-    float tb = tmv_blas_raw_temp_k(wb);
+    float ta = cblas_get_voxel_temp_k(wa);
+    float tb = cblas_get_voxel_temp_k(wb);
     if (ta <= 304.0f && tb <= 304.0f) return false;
 
     float ka = mat_lut ? fmaxf(0.02f, mat_lut[(wa & 255u) * 4u + 1u]) : 0.5f;
@@ -2625,9 +2497,9 @@ static inline void tmv_step_solid_thermal_blas_c(
                             int vx = bx * 4 + lx;
 
                             /* Cool scorched `+sdf_q8` exterior narrowband halo voxels too so blast/laser crater rims cool to 295 K! */
-                            if (!tmv_blas_raw_inside_sdf(raw)) {
+                            if (!cblas_voxel_inside_sdf(raw)) {
                                 if (((raw >> 16u) & 0x7Fu) > 0u) {
-                                    float th0 = tmv_blas_raw_temp_k(raw);
+                                    float th0 = cblas_get_voxel_temp_k(raw);
                                     float thc = th0 - (th0 - 295.0f) * fminf(0.18f, 0.024f * step_sc);
                                     float dh  = tmv_patm_hash01(vx, vy, vz, th_seed);
                                     uint32_t nwh = tmv_blas_raw_set_temp_dither(raw, thc, dh);
@@ -2640,16 +2512,16 @@ static inline void tmv_step_solid_thermal_blas_c(
                                 continue;
                             }
 
-                            float t0 = tmv_blas_raw_temp_k(raw);
+                            float t0 = cblas_get_voxel_temp_k(raw);
 
                             /* 1. Hash-dithered radiative surface cooling (`0.004` buried interior, `0.016` exposed vacuum face) */
                             if (t0 > 304.0f) {
-                                bool nx_in = (vx + 1 < dim) && tmv_blas_raw_inside_sdf(tmv_blas_get_u32_fast(dir, headers, pool_cells, dim, bdim, vx + 1, vy, vz));
-                                bool px_in = (vx > 0)       && tmv_blas_raw_inside_sdf(tmv_blas_get_u32_fast(dir, headers, pool_cells, dim, bdim, vx - 1, vy, vz));
-                                bool ny_in = (vy + 1 < dim) && tmv_blas_raw_inside_sdf(tmv_blas_get_u32_fast(dir, headers, pool_cells, dim, bdim, vx, vy + 1, vz));
-                                bool py_in = (vy > 0)       && tmv_blas_raw_inside_sdf(tmv_blas_get_u32_fast(dir, headers, pool_cells, dim, bdim, vx, vy - 1, vz));
-                                bool nz_in = (vz + 1 < dim) && tmv_blas_raw_inside_sdf(tmv_blas_get_u32_fast(dir, headers, pool_cells, dim, bdim, vx, vy, vz + 1));
-                                bool pz_in = (vz > 0)       && tmv_blas_raw_inside_sdf(tmv_blas_get_u32_fast(dir, headers, pool_cells, dim, bdim, vx, vy, vz - 1));
+                                bool nx_in = (vx + 1 < dim) && cblas_voxel_inside_sdf(cblas_pyramid_get_u32(dir, headers, pool_cells, dim, bdim, vx + 1, vy, vz));
+                                bool px_in = (vx > 0)       && cblas_voxel_inside_sdf(cblas_pyramid_get_u32(dir, headers, pool_cells, dim, bdim, vx - 1, vy, vz));
+                                bool ny_in = (vy + 1 < dim) && cblas_voxel_inside_sdf(cblas_pyramid_get_u32(dir, headers, pool_cells, dim, bdim, vx, vy + 1, vz));
+                                bool py_in = (vy > 0)       && cblas_voxel_inside_sdf(cblas_pyramid_get_u32(dir, headers, pool_cells, dim, bdim, vx, vy - 1, vz));
+                                bool nz_in = (vz + 1 < dim) && cblas_voxel_inside_sdf(cblas_pyramid_get_u32(dir, headers, pool_cells, dim, bdim, vx, vy, vz + 1));
+                                bool pz_in = (vz > 0)       && cblas_voxel_inside_sdf(cblas_pyramid_get_u32(dir, headers, pool_cells, dim, bdim, vx, vy, vz - 1));
                                 bool bur   = nx_in && px_in && ny_in && py_in && nz_in && pz_in;
                                 float crate = fminf(0.15f, (bur ? 0.004f : 0.016f) * step_sc);
                                 float t_c   = t0 - (t0 - 295.0f) * crate;

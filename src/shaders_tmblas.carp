@@ -13,26 +13,16 @@
   (defn render-wgsl []
     (String.concat &[
       (BlasWGSL.common-bitmask-wgsl)
+      (BlasWGSL.voxel-matter-codec-wgsl)
       (TlasWGSL.instance-transforms-wgsl)
       (MlasWGSL.barnes-hut-wgsl "mlas_data.nodes")
       (MlasWGSL.taylor-grid-wgsl "mlas_data.tgrid")
+      (TmblasWGSL.hashdag-tag-wgsl)
       (TmblasWGSL.cwbvh8-and-hashdag-wgsl
         "cwbvh_data.nodes" "cwbvh_data.prims"
         "dag_data.nodes"   "dag_data.children")
       @"
 // --- tmblas_voxels Stage 4: Multiscale CWBVH8 + HashDag64 + ALE Fluid/Thermal Raymarcher ---
-const CTMBLAS_HASHDAG_TAG: u32 = 0x40000000u;
-
-fn ctmblas_is_hashdag_id(bid: u32) -> bool {
-    return (bid & CTMBLAS_HASHDAG_TAG) != 0u;
-}
-fn ctmblas_hashdag_depth(bid: u32) -> u32 {
-    return (bid >> 24u) & 0x3Fu;
-}
-fn ctmblas_hashdag_root(bid: u32) -> u32 {
-    return bid & 0x00FFFFFFu;
-}
-
 struct TmvUniforms {
     cam_fwd:     vec4<f32>, // xyz = forward, w = tan_half_fov
     cam_rgt:     vec4<f32>, // xyz = right,   w = aspect
@@ -123,33 +113,6 @@ struct BlasHit {
     steps:     u32,
 }
 
-fn tmv_decode_temp_k(raw: u32) -> f32 {
-    let tq = (raw >> 16u) & 0x7Fu;
-    return select(295.0, 300.0 + 20.0 * f32(tq), tq > 0u);
-}
-
-fn tmv_decode_fill(raw: u32) -> f32 {
-    if (((raw >> 28u) & 0x3u) == 0u) { return 1.0; }
-    let fq = (raw >> 23u) & 0x1Fu;
-    return select(1.0, f32(fq) / 31.0, fq > 0u);
-}
-
-fn tmv_decode_damage(raw: u32) -> f32 {
-    if (((raw >> 28u) & 0x3u) != 0u) { return 0.0; }
-    let dq = (raw >> 23u) & 0x1Fu;
-    return f32(dq) * (1.0 / 31.0);
-}
-
-fn tmv_decode_phase(raw: u32) -> u32 {
-    return (raw >> 28u) & 0x3u;
-}
-
-fn tmv_decode_sdf_raw(raw: u32) -> f32 {
-    let q8 = (raw >> 8u) & 0xFFu;
-    if (q8 == 0u) { return -0.5; }
-    return (f32(q8) - 128.0) * (1.0 / 80.0);
-}
-
 fn tmv_read_voxel_raw(blas_id: u32, vx: i32, vy: i32, vz: i32) -> u32 {
     if (vx < 0 || vy < 0 || vz < 0 || vx >= 64 || vy >= 64 || vz >= 64) { return 0u; }
     let bx   = u32(vx >> 2);
@@ -179,21 +142,21 @@ fn tmv_voxel_sdf(blas_id: u32, vx: i32, vy: i32, vz: i32) -> f32 {
     let bz   = u32(vz >> 2);
     let slot = blas_topos[blas_id].dir[(bz * 16u + by) * 16u + bx];
     if (slot == 0u) { return 1.25; }
-    if ((slot & CBLAS_FOLD_BIT) != 0u) { return tmv_decode_sdf_raw(slot & CBLAS_PAYLOAD30); }
+    if ((slot & CBLAS_FOLD_BIT) != 0u) { return cblas_voxel_sdf(slot & CBLAS_PAYLOAD30); }
     let pid  = slot & CBLAS_PAYLOAD30;
     let hdr  = pool_hdrs[pid];
     let lbit = u32((vx & 3) | ((vy & 3) << 2) | ((vz & 3) << 4));
     if (!cblas_test_u64(vec2<u32>(hdr.occ_lo, hdr.occ_hi), lbit)) { return 1.25; }
     let raw  = pool_cells[pid * 64u + lbit];
-    if (tmv_decode_phase(raw) == 2u) { return 1.25; }
-    return tmv_decode_sdf_raw(raw);
+    if (cblas_voxel_phase(raw) == 2u) { return 1.25; }
+    return cblas_voxel_sdf(raw);
 }
 
 fn tmv_cell_sdf_from_brick(occ: vec2<u32>, cell_base: u32, lbit: u32) -> f32 {
     if (!cblas_test_u64(occ, lbit)) { return 1.25; }
     let raw = pool_cells[cell_base + lbit];
-    if (tmv_decode_phase(raw) == 2u) { return 1.25; }
-    return tmv_decode_sdf_raw(raw);
+    if (cblas_voxel_phase(raw) == 2u) { return 1.25; }
+    return cblas_voxel_sdf(raw);
 }
 
 // Continuous Dual-Cell Trilinear `sdf_q8` Evaluation (`p` in `[0..64]^3` voxel coordinates)
@@ -209,7 +172,7 @@ fn tmv_sample_sdf(blas_id: u32, p: vec3<f32>) -> f32 {
         let bz   = u32(i0.z >> 2);
         let slot = blas_topos[blas_id].dir[(bz * 16u + by) * 16u + bx];
         if (slot == 0u) { return 1.25; }
-        if ((slot & CBLAS_FOLD_BIT) != 0u) { return tmv_decode_sdf_raw(slot & CBLAS_PAYLOAD30); }
+        if ((slot & CBLAS_FOLD_BIT) != 0u) { return cblas_voxel_sdf(slot & CBLAS_PAYLOAD30); }
         let pid  = slot & CBLAS_PAYLOAD30;
         let hdr  = pool_hdrs[pid];
         let occ  = vec2<u32>(hdr.occ_lo, hdr.occ_hi);
@@ -290,7 +253,7 @@ fn tmv_pick_sdf_material_and_temp(
             for (var dx: i32 = 0; dx <= 1; dx = dx + 1) {
                 let rw = tmv_read_voxel_raw(blas_id, i0.x + dx, i0.y + dy, i0.z + dz);
                 if (rw != 0u) {
-                    let ph = tmv_decode_phase(rw);
+                    let ph = cblas_voxel_phase(rw);
                     if (ph != 2u) {
                         let q8   = (rw >> 8u) & 0xFFu;
                         let w_tr = wyz * select(1.0 - f.x, f.x, dx == 1);
@@ -302,10 +265,10 @@ fn tmv_pick_sdf_material_and_temp(
                         }
                         if (q8 <= 168u) {
                             let tw = w_tr * (1.0 - 0.55 * smoothstep(126.0, 166.0, f32(q8)));
-                            t_sum += tw * tmv_decode_temp_k(rw);
+                            t_sum += tw * cblas_voxel_temp_k(rw);
                             w_sum += tw;
                             if (ph == 0u) {
-                                let dm = tmv_decode_damage(rw);
+                                let dm = cblas_voxel_damage01(rw);
                                 d_sum += tw * dm;
                                 d_max  = max(d_max, dm);
                                 dw_sum += tw;
@@ -316,7 +279,7 @@ fn tmv_pick_sdf_material_and_temp(
             }
         }
     }
-    *out_temp = select(tmv_decode_temp_k(best_raw), t_sum / max(w_sum, 1.0e-5), w_sum > 1.0e-4);
+    *out_temp = select(cblas_voxel_temp_k(best_raw), t_sum / max(w_sum, 1.0e-5), w_sum > 1.0e-4);
     *out_dmg  = select(0.0, mix(d_sum / max(dw_sum, 1.0e-5), d_max, 0.35), dw_sum > 1.0e-4 && d_max > 0.0);
     return best_raw;
 }
@@ -338,8 +301,8 @@ fn tmv_fluid_density(blas_id: u32, vx: i32, vy: i32, vz: i32) -> f32 {
     let raw = tmv_read_voxel_raw(blas_id, vx, vy, vz);
     if (raw == 0u) { return 0.0; }
     let q8 = (raw >> 8u) & 0xFFu;
-    if (tmv_decode_phase(raw) == 1u && q8 > 132u) { return 0.0; }
-    return tmv_decode_fill(raw);
+    if (cblas_voxel_phase(raw) == 1u && q8 > 132u) { return 0.0; }
+    return cblas_voxel_fill01(raw);
 }
 
 // Smooth `3x3x3` Isotropic Density-Gradient Surface Normal for Liquid (`Water = 9`, `Magma = 10`)
@@ -426,8 +389,8 @@ fn tmv_measure_fluid_slab(inst: TlasInstanceGPU, ro_cam: vec3<f32>, rd_cam: vec3
 
 fn tmv_steam_cell(blas_id: u32, vx: i32, vy: i32, vz: i32) -> f32 {
     let raw = tmv_read_voxel_raw(blas_id, vx, vy, vz);
-    if (raw == 0u || tmv_decode_phase(raw) != 2u) { return 0.0; }
-    return tmv_decode_fill(raw);
+    if (raw == 0u || cblas_voxel_phase(raw) != 2u) { return 0.0; }
+    return cblas_voxel_fill01(raw);
 }
 
 fn tmv_sample_steam(blas_id: u32, p: vec3<f32>) -> f32 {
@@ -683,9 +646,9 @@ fn tmv_march_instance(
                     res.world_nrm = normalize(ctlas_quat_rot(inst.rot, ln));
                     res.local_vox = vec3<i32>(vx, vy, vz);
                     res.mat_id    = max(1u, raw & 0xFFu);
-                    res.phase     = tmv_decode_phase(raw);
-                    res.fill      = tmv_decode_fill(raw);
-                    res.temp_k    = tmv_decode_temp_k(raw);
+                    res.phase     = cblas_voxel_phase(raw);
+                    res.fill      = cblas_voxel_fill01(raw);
+                    res.temp_k    = cblas_voxel_temp_k(raw);
                     res.is_folded = true;
                     return res;
                 }
@@ -702,8 +665,8 @@ fn tmv_march_instance(
                     res.world_nrm  = normalize(ctlas_quat_rot(inst.rot, eff_ln));
                     res.local_vox  = vec3<i32>(floor(p_hit_v));
                     res.mat_id     = max(1u, mraw & 0xFFu);
-                    res.phase      = tmv_decode_phase(mraw);
-                    res.fill       = tmv_decode_fill(mraw);
+                    res.phase      = cblas_voxel_phase(mraw);
+                    res.fill       = cblas_voxel_fill01(mraw);
                     res.temp_k     = sm_tk;
                     res.dmg        = sm_dm;
                     res.is_folded  = true;
@@ -720,7 +683,7 @@ fn tmv_march_instance(
                 let lbit = u32((vx & 3) | ((vy & 3) << 2) | ((vz & 3) << 4));
                 if (cblas_test_u64(vec2<u32>(hdr.occ_lo, hdr.occ_hi), lbit)) {
                     let raw = pool_cells[pid * 64u + lbit];
-                    let ph  = tmv_decode_phase(raw);
+                    let ph  = cblas_voxel_phase(raw);
                     if (ph == 2u) {
                         if (shadow_only || skip_steam) {
                             skip = 1;
@@ -733,8 +696,8 @@ fn tmv_march_instance(
                             res.local_vox = vox_i;
                             res.mat_id    = max(1u, raw & 0xFFu);
                             res.phase     = ph;
-                            res.fill      = tmv_decode_fill(raw);
-                            res.temp_k    = tmv_decode_temp_k(raw);
+                            res.fill      = cblas_voxel_fill01(raw);
+                            res.temp_k    = cblas_voxel_temp_k(raw);
                             res.is_folded = false;
                             return res;
                         } else {
@@ -751,9 +714,9 @@ fn tmv_march_instance(
                                 res.local_vox = vox_c;
                                 res.mat_id    = max(1u, raw & 0xFFu);
                                 res.phase     = ph;
-                                res.fill      = tmv_decode_fill(raw);
-                                res.temp_k    = tmv_decode_temp_k(raw);
-                                res.dmg       = tmv_decode_damage(raw);
+                                res.fill      = cblas_voxel_fill01(raw);
+                                res.temp_k    = cblas_voxel_temp_k(raw);
+                                res.dmg       = cblas_voxel_damage01(raw);
                             }
                             res.is_folded = false;
                             return res;
@@ -778,8 +741,8 @@ fn tmv_march_instance(
                             res.world_nrm  = normalize(ctlas_quat_rot(inst.rot, eff_ln));
                             res.local_vox  = vec3<i32>(floor(p_hit_v));
                             res.mat_id     = max(1u, mraw & 0xFFu);
-                            res.phase      = tmv_decode_phase(mraw);
-                            res.fill       = tmv_decode_fill(mraw);
+                            res.phase      = cblas_voxel_phase(mraw);
+                            res.fill       = cblas_voxel_fill01(mraw);
                             res.temp_k     = sm_tk;
                             res.dmg        = sm_dm;
                             res.is_folded  = false;
@@ -1670,7 +1633,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   ;;   3. 27-tap `[1/6, 4/6, 1/6]^3` B-spline `sdf_q8` liquid (`9=Water`, `10=Magma`) + feathered `11=Steam` synthesis
   ;;      written straight into `pool_cell_out[pid * 64 + bit]` + 64-bit `occ/solid/awake` header into `pool_hdr_out[pid * 8]`!
   (defn fluid-compute-wgsl []
-    @"
+    (String.concat &[
+      (BlasWGSL.voxel-matter-codec-wgsl)
+      @"
 struct FluidCompUniforms {
     num_bricks: u32,
     tick:       u32,
@@ -1699,18 +1664,6 @@ var<workgroup> wg_hdr_bits: array<atomic<u32>, 6>;
 
 fn tmv_apron_idx(ax: i32, ay: i32, az: i32) -> u32 {
     return u32((az * 6 + ay) * 6 + ax);
-}
-
-fn tmv_pack_field_voxel_sdf_gpu(mat_id: u32, phase: u32, d_vox: f32, fill01: f32, temp_k: f32) -> u32 {
-    let m  = mat_id & 0xFFu;
-    let ph = phase & 0x3u;
-    let q8 = u32(clamp(i32(round(128.0 + 80.0 * d_vox)), 28, 224));
-    let fq = u32(clamp(i32(round(fill01 * 31.0)), 1, 31));
-    var tq: u32 = 0u;
-    if (temp_k > 315.0) {
-        tq = u32(clamp(i32(round((temp_k - 300.0) * 0.05)), 1, 127));
-    }
-    return m | (q8 << 8u) | (tq << 16u) | (fq << 23u) | (ph << 28u);
 }
 
 @compute @workgroup_size(4, 4, 4)
@@ -1896,15 +1849,15 @@ fn cs_fluid_bricks(
             let eff_tk    = select(select(tk_c, t_acc / max(1.0e-4, ac_wt), ac_wt > 1.0e-4), tk_c, liq_c > 0.03);
             if (eff_m >= eff_w) {
                 let fill = select(0.04, clamp(mm, 0.08, 1.0), liq_c > 0.02);
-                packed = tmv_pack_field_voxel_sdf_gpu(10u, 1u, d_liq, fill, max(eff_tk, 1150.0));
+                packed = cblas_pack_field_sdf_voxel(10u, 1u, d_liq, fill, max(eff_tk, 1150.0));
             } else {
                 let fill = select(0.04, clamp(mw, 0.08, 1.0), liq_c > 0.02);
-                packed = tmv_pack_field_voxel_sdf_gpu(9u, 1u, d_liq, fill, eff_tk);
+                packed = cblas_pack_field_sdf_voxel(9u, 1u, d_liq, fill, eff_tk);
             }
         } else if (s_sm >= 0.012) {
             let st_tk = select(select(tk_c, st_t_acc / max(1.0e-4, st_wt), st_wt > 1.0e-4), tk_c, ms > 0.03);
             let d_st  = (0.075 - s_sm) * 4.8;
-            packed = tmv_pack_field_voxel_sdf_gpu(11u, 2u, d_st, clamp(s_sm, 0.033, 1.0), st_tk);
+            packed = cblas_pack_field_sdf_voxel(11u, 2u, d_st, clamp(s_sm, 0.033, 1.0), st_tk);
         }
 
         let bit = lid.x | (lid.y << 2u) | (lid.z << 4u);
@@ -1937,5 +1890,5 @@ fn cs_fluid_bricks(
         pool_hdr_out[hb + 7u] = 0u;
     }
 }
-")
+"]))
 )

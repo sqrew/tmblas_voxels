@@ -97,9 +97,6 @@
                       (PdeGrid.set-val! vg 2 vx vy vz uy)
                       (PdeGrid.set-val! vg 3 vx vy vz uz)))))))))))
 
-  (defn sync-solid-blas-obstacles! [vf vox-blas vox-pool]
-    (PdeGrid.sync-from-voxel-blas! (PdeVofGrid.vgrid vf) vox-blas vox-pool -1 -1 -1 true false))
-
   (defn step-cpu! [vf grav dt]
     (let [params [@(PdeVofGrid.c-sharp vf)
                   @(PdeVofGrid.nu vf)
@@ -237,10 +234,6 @@
 (deftemplate tmv-parcel-meta-sizeof (Fn [] Int)
   "int $NAME(void)"
   "$DECL { return (int)sizeof(TmvParcelMeta); }")
-
-(deftemplate tmv-parcel-byte-ptr (Fn [(Ref (Array Byte))] (Ptr Byte))
-  "uint8_t* $NAME(Array* a)"
-  "$DECL { return (uint8_t*)a->data; }")
 
 (deftemplate tmv-parcel-meta-reset-c (Fn [(Ptr Byte)] ())
   "void $NAME(uint8_t* m)"
@@ -412,15 +405,15 @@
 
   (defn- flush-pad-box! [g wx0 wx1 wy0 wy1 wz0 wz1]
     (let [vg   (PdeParcelGrid.vgrid g)
-          mptr (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))]
+          mptr (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))]
       (do
         (PdeGrid.wake-box! vg wx0 wx1 wy0 wy1 wz0 wz1)
         (tmv-parcel-commit-pad-c
           mptr
-          (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
-          (cslab-arr-ptr (PyramidBlas64.headers (PdeGrid.blas vg)))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
-          (cpde-flt-arr-ptr (PdeGrid.dst-buf vg))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers (PdeGrid.blas vg)))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
+          (cinterop-f32-arr-ptr (PdeGrid.dst-buf vg))
           wx0 wx1 wy0 wy1 wz0 wz1)
         (gc-empty-bricks! vg))))
 
@@ -429,27 +422,27 @@
           zb   (Byte.from-int 0)
           mbuf (Array.replicate (tmv-parcel-meta-sizeof) &zb)]
       (do
-        (tmv-parcel-meta-reset-c (tmv-parcel-byte-ptr &mbuf))
+        (tmv-parcel-meta-reset-c (cinterop-u8-arr-ptr &mbuf))
         (PdeParcelGrid.init vg mbuf))))
 
   (defn clear! [g]
     (do
       (PdeGrid.clear! (PdeParcelGrid.vgrid g))
-      (tmv-parcel-meta-reset-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g)))))
+      (tmv-parcel-meta-reset-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g)))))
 
   (defn clear-solids! [g]
     (let [vg   (PdeParcelGrid.vgrid g)
           blas (PdeGrid.blas vg)]
       (do
         (tmv-parcel-clear-solids-c
-          (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-          (cslab-arr-ptr (PyramidBlas64.dir blas))
-          (cslab-arr-ptr (PyramidBlas64.headers blas)))
+          (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas)))
         (gc-empty-bricks! vg))))
 
   (defn mark-solid-box! [g x0 y0 z0 x1 y1 z1]
     (tmv-parcel-mark-solid-c
-      (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+      (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
       x0 y0 z0 x1 y1 z1))
 
   (defn stamp-sphere! [g cx cy cz rad-cells mat-kind temp-k vel-cells]
@@ -464,11 +457,11 @@
       (do
         (PdeGrid.wake-box! vg wx0 wx1 wy0 wy1 wz0 wz1)
         (tmv-parcel-stamp-c
-          (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-          (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
-          (cslab-arr-ptr (PyramidBlas64.headers (PdeGrid.blas vg)))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
-          (cpde-flt-arr-ptr (PdeGrid.dst-buf vg))
+          (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers (PdeGrid.blas vg)))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
+          (cinterop-f32-arr-ptr (PdeGrid.dst-buf vg))
           cx cy cz rad-cells mat-kind temp-k
           @(Vector3.x vel-cells) @(Vector3.y vel-cells) @(Vector3.z vel-cells)))))
 
@@ -476,46 +469,46 @@
     (let [vg   (PdeParcelGrid.vgrid g)
           blas (PdeGrid.blas vg)]
       (tmv-parcel-heat-c
-        (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-        (cslab-arr-ptr (PyramidBlas64.dir blas))
-        (cslab-arr-ptr (PyramidBlas64.headers blas))
-        (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
-        (cpde-flt-arr-ptr (PdeGrid.dst-buf vg))
+        (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+        (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
+        (cinterop-f32-arr-ptr (PdeGrid.dst-buf vg))
         cx cy cz rad-cells delta-temp-k)))
 
   (defn shockwave-pulse! [g cx cy cz rad-cells drho radial-vel]
     (let [vg   (PdeParcelGrid.vgrid g)
           blas (PdeGrid.blas vg)]
       (tmv-parcel-shockwave-c
-        (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-        (cslab-arr-ptr (PyramidBlas64.dir blas))
-        (cslab-arr-ptr (PyramidBlas64.headers blas))
-        (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
-        (cpde-flt-arr-ptr (PdeGrid.dst-buf vg))
+        (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+        (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
+        (cinterop-f32-arr-ptr (PdeGrid.dst-buf vg))
         cx cy cz rad-cells drho radial-vel)))
 
   (defn max-acoustic-deviation [g]
     (let [vg (PdeParcelGrid.vgrid g)]
       (tmv-parcel-max-ac-dev-c
-        (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-        (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
-        (cpde-flt-arr-ptr (PdeGrid.src-buf vg)))))
+        (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+        (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+        (cinterop-f32-arr-ptr (PdeGrid.src-buf vg)))))
 
   (defn active-fine-bricks [g]
-    (tmv-parcel-fine-bricks-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))))
+    (tmv-parcel-fine-bricks-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))))
 
   (defn active-coarse-bricks [g]
-    (tmv-parcel-coarse-bricks-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))))
+    (tmv-parcel-coarse-bricks-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))))
 
   (defn add-velocity! [g dv-cells]
     (let [vg   (PdeParcelGrid.vgrid g)
           blas (PdeGrid.blas vg)]
       (tmv-parcel-add-vel-c
-        (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-        (cslab-arr-ptr (PyramidBlas64.dir blas))
-        (cslab-arr-ptr (PyramidBlas64.headers blas))
-        (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
-        (cpde-flt-arr-ptr (PdeGrid.dst-buf vg))
+        (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+        (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
+        (cinterop-f32-arr-ptr (PdeGrid.dst-buf vg))
         @(Vector3.x dv-cells) @(Vector3.y dv-cells) @(Vector3.z dv-cells))))
 
   (defn extract-mean-velocity! [g]
@@ -524,12 +517,12 @@
           u3   [0.0 0.0 0.0]]
       (do
         (tmv-parcel-extract-mean-vel-c
-          (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-          (cslab-arr-ptr (PyramidBlas64.dir blas))
-          (cslab-arr-ptr (PyramidBlas64.headers blas))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
-          (cpde-flt-arr-ptr (PdeGrid.dst-buf vg))
-          (cblas-dbl-arr-ptr &u3))
+          (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
+          (cinterop-f32-arr-ptr (PdeGrid.dst-buf vg))
+          (cinterop-f64-arr-ptr &u3))
         (Vector3.init @(Array.unsafe-nth &u3 0)
                       @(Array.unsafe-nth &u3 1)
                       @(Array.unsafe-nth &u3 2)))))
@@ -538,8 +531,8 @@
     (let [st (Array.replicate 10 &0.0)
           bd (Array.replicate 6 &0)]
       (do
-        (tmv-parcel-stats-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-                            (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (tmv-parcel-stats-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+                            (cinterop-f64-arr-ptr &st) (cinterop-i32-arr-ptr &bd))
         bd)))
 
   (defn step! [g dt-raw grav-cells surface-tension]
@@ -547,14 +540,14 @@
       (Vector3.init 0.0 0.0 0.0)
       (let [dt    (Double.clamp 0.00002 0.035 dt-raw)
             vg    (PdeParcelGrid.vgrid g)
-            mptr  (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
+            mptr  (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
             wake6 [0 0 0 0 0 0]
             sh3   [0 0 0]
             ok    (tmv-parcel-stage-pre-c
                     mptr
-                    (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
-                    (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
-                    (cblas-int-arr-ptr &wake6))]
+                    (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+                    (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
+                    (cinterop-i32-arr-ptr &wake6))]
         (if (= ok 0)
           (Vector3.init 0.0 0.0 0.0)
           (do
@@ -570,14 +563,14 @@
                           0.04]]
               (TmvParcelPde.step-cpu! (PdeParcelGrid.vgrid g) &params dt 1))
             (tmv-parcel-post-solve-c
-              (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-              (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas (PdeParcelGrid.vgrid g))))
-              (cpde-flt-arr-ptr (PdeGrid.src-buf (PdeParcelGrid.vgrid g)))
+              (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+              (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas (PdeParcelGrid.vgrid g))))
+              (cinterop-f32-arr-ptr (PdeGrid.src-buf (PdeParcelGrid.vgrid g)))
               dt
               @(Vector3.x grav-cells) @(Vector3.y grav-cells) @(Vector3.z grav-cells)
               surface-tension
-              (cblas-int-arr-ptr &sh3)
-              (cblas-int-arr-ptr &wake6))
+              (cinterop-i32-arr-ptr &sh3)
+              (cinterop-i32-arr-ptr &wake6))
             (flush-pad-box! g
               @(Array.unsafe-nth &wake6 0) @(Array.unsafe-nth &wake6 1)
               @(Array.unsafe-nth &wake6 2) @(Array.unsafe-nth &wake6 3)
@@ -590,11 +583,11 @@
     (let [vg      (PdeParcelGrid.vgrid g)
           chg     [0]
           new-vs  (tmv-parcel-stage-adapt-c
-                    (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-                    (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
-                    (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+                    (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+                    (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+                    (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
                     cur-vs
-                    (cblas-int-arr-ptr &chg))]
+                    (cinterop-i32-arr-ptr &chg))]
       (do
         (when (/= @(Array.unsafe-nth &chg 0) 0)
           (let [bds (occupied-bounds g)
@@ -611,16 +604,16 @@
     (let [st (Array.replicate 10 &0.0)
           bd (Array.replicate 6 &0)]
       (do
-        (tmv-parcel-stats-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-                            (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (tmv-parcel-stats-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+                            (cinterop-f64-arr-ptr &st) (cinterop-i32-arr-ptr &bd))
         (+ @(Array.unsafe-nth &st 0) (+ @(Array.unsafe-nth &st 1) @(Array.unsafe-nth &st 2))))))
 
   (defn channel-masses [g]
     (let [st (Array.replicate 10 &0.0)
           bd (Array.replicate 6 &0)]
       (do
-        (tmv-parcel-stats-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-                            (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (tmv-parcel-stats-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+                            (cinterop-f64-arr-ptr &st) (cinterop-i32-arr-ptr &bd))
         (Vector3.init @(Array.unsafe-nth &st 0)
                       @(Array.unsafe-nth &st 1)
                       @(Array.unsafe-nth &st 2)))))
@@ -629,8 +622,8 @@
     (let [st (Array.replicate 10 &0.0)
           bd (Array.replicate 6 &0)]
       (do
-        (tmv-parcel-stats-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-                            (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (tmv-parcel-stats-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+                            (cinterop-f64-arr-ptr &st) (cinterop-i32-arr-ptr &bd))
         [@(Array.unsafe-nth &st 3)
          @(Array.unsafe-nth &st 4) @(Array.unsafe-nth &st 5) @(Array.unsafe-nth &st 6)
          @(Array.unsafe-nth &st 7) @(Array.unsafe-nth &st 8) @(Array.unsafe-nth &st 9)])))
@@ -639,8 +632,8 @@
     (let [st (Array.replicate 10 &0.0)
           bd (Array.replicate 6 &0)]
       (do
-        (tmv-parcel-stats-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-                            (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (tmv-parcel-stats-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+                            (cinterop-f64-arr-ptr &st) (cinterop-i32-arr-ptr &bd))
         (let [dx (Double.from-int (max 2 (+ (- @(Array.unsafe-nth &bd 3) @(Array.unsafe-nth &bd 0)) 2)))
               dy (Double.from-int (max 2 (+ (- @(Array.unsafe-nth &bd 4) @(Array.unsafe-nth &bd 1)) 2)))
               dz (Double.from-int (max 2 (+ (- @(Array.unsafe-nth &bd 5) @(Array.unsafe-nth &bd 2)) 2)))]
@@ -650,13 +643,13 @@
     (let [vga (PdeParcelGrid.vgrid ga)
           vgb (PdeParcelGrid.vgrid gb)]
       (/= (tmv-parcel-touch-c
-            (tmv-parcel-byte-ptr (PdeParcelGrid.meta ga))
-            (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vga)))
-            (cpde-flt-arr-ptr (PdeGrid.src-buf vga))
+            (cinterop-u8-arr-ptr (PdeParcelGrid.meta ga))
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vga)))
+            (cinterop-f32-arr-ptr (PdeGrid.src-buf vga))
             @(Vector3.x pos-a) @(Vector3.y pos-a) @(Vector3.z pos-a) vs-a
-            (tmv-parcel-byte-ptr (PdeParcelGrid.meta gb))
-            (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vgb)))
-            (cpde-flt-arr-ptr (PdeGrid.src-buf vgb))
+            (cinterop-u8-arr-ptr (PdeParcelGrid.meta gb))
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vgb)))
+            (cinterop-f32-arr-ptr (PdeGrid.src-buf vgb))
             @(Vector3.x pos-b) @(Vector3.y pos-b) @(Vector3.z pos-b) vs-b
             touch-cells)
           0)))
@@ -674,16 +667,16 @@
       (do
         (PdeGrid.clear! (PdeParcelGrid.vgrid dst))
         (tmv-parcel-stage-coalesce-c
-          (tmv-parcel-byte-ptr (PdeParcelGrid.meta ga))
-          (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vga)))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf vga))
-          (cblas-dbl-arr-ptr &pa) (cblas-dbl-arr-ptr &va) vs-a
-          (tmv-parcel-byte-ptr (PdeParcelGrid.meta gb))
-          (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vgb)))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf vgb))
-          (cblas-dbl-arr-ptr &pb) (cblas-dbl-arr-ptr &vb) vs-b
-          (tmv-parcel-byte-ptr (PdeParcelGrid.meta dst))
-          (cblas-dbl-arr-ptr &op) (cblas-dbl-arr-ptr &ov) (cblas-dbl-arr-ptr &ovs))
+          (cinterop-u8-arr-ptr (PdeParcelGrid.meta ga))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vga)))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf vga))
+          (cinterop-f64-arr-ptr &pa) (cinterop-f64-arr-ptr &va) vs-a
+          (cinterop-u8-arr-ptr (PdeParcelGrid.meta gb))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vgb)))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf vgb))
+          (cinterop-f64-arr-ptr &pb) (cinterop-f64-arr-ptr &vb) vs-b
+          (cinterop-u8-arr-ptr (PdeParcelGrid.meta dst))
+          (cinterop-f64-arr-ptr &op) (cinterop-f64-arr-ptr &ov) (cinterop-f64-arr-ptr &ovs))
         (let [bds (occupied-bounds dst)
               wx0 (max 0 (- @(Array.unsafe-nth &bds 0) 1))
               wx1 (min 31 (+ @(Array.unsafe-nth &bds 3) 1))
@@ -707,14 +700,14 @@
           vgp  (PdeParcelGrid.vgrid parent)
           blsp (PdeGrid.blas vgp)
           ok   (tmv-parcel-stage-pinchoff-c
-                 (tmv-parcel-byte-ptr (PdeParcelGrid.meta parent))
-                 (cslab-arr-ptr (PyramidBlas64.dir blsp))
-                 (cslab-arr-ptr (PyramidBlas64.headers blsp))
-                 (cpde-flt-arr-ptr (PdeGrid.src-buf vgp))
-                 (cpde-flt-arr-ptr (PdeGrid.dst-buf vgp))
-                 (tmv-parcel-byte-ptr (PdeParcelGrid.meta child-out))
-                 (cblas-dbl-arr-ptr &oc)
-                 (cblas-dbl-arr-ptr &vc))]
+                 (cinterop-u8-arr-ptr (PdeParcelGrid.meta parent))
+                 (cinterop-u32-arr-ptr (PyramidBlas64.dir blsp))
+                 (cinterop-u32-arr-ptr (PyramidBlas64.headers blsp))
+                 (cinterop-f32-arr-ptr (PdeGrid.src-buf vgp))
+                 (cinterop-f32-arr-ptr (PdeGrid.dst-buf vgp))
+                 (cinterop-u8-arr-ptr (PdeParcelGrid.meta child-out))
+                 (cinterop-f64-arr-ptr &oc)
+                 (cinterop-f64-arr-ptr &vc))]
       (if (= ok 0)
         false
         (do
@@ -741,13 +734,13 @@
     (let [st   (Array.replicate 10 &0.0)
           bd   (Array.replicate 6 &0)
           vg   (PdeParcelGrid.vgrid g)
-          dirp (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
-          sbp  (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+          dirp (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+          sbp  (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
           z    (Uint32.from-long 0l)]
       (do
         (PyramidBlas64.clear! blas ring-pool)
-        (tmv-parcel-stats-c (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-                            (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (tmv-parcel-stats-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+                            (cinterop-f64-arr-ptr &st) (cinterop-i32-arr-ptr &bd))
         (let [x0 (max 0 (- @(Array.unsafe-nth &bd 0) 1))
               x1 (min 31 (+ @(Array.unsafe-nth &bd 3) 1))
               y0 (max 0 (- @(Array.unsafe-nth &bd 1) 1))
@@ -776,20 +769,20 @@
   (defn calm-ready-for-sleep? [g]
     (let [vg (PdeParcelGrid.vgrid g)]
       (/= (tmv-parcel-calm-ready-c
-            (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-            (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
-            (cpde-flt-arr-ptr (PdeGrid.src-buf vg)))
+            (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+            (cinterop-f32-arr-ptr (PdeGrid.src-buf vg)))
           0)))
 
   (defn freeze-for-sleep! [g]
     (let [vg   (PdeParcelGrid.vgrid g)
           blas (PdeGrid.blas vg)]
       (tmv-parcel-freeze-sleep-c
-        (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-        (cslab-arr-ptr (PyramidBlas64.dir blas))
-        (cslab-arr-ptr (PyramidBlas64.headers blas))
-        (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
-        (cpde-flt-arr-ptr (PdeGrid.dst-buf vg)))))
+        (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+        (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
+        (cinterop-f32-arr-ptr (PdeGrid.dst-buf vg)))))
 
   (defn pack-gpu-zslab! [g out-z2 out-slab-u32]
     (let [z32 [0 0]
@@ -800,11 +793,11 @@
           (while (< (Array.length out-slab-u32) 131072)
             (Array.push-back! out-slab-u32 z0u)))
         (let [nw (tmv-parcel-pack-zslab-c
-                   (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-                   (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
-                   (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
-                   (cblas-int-arr-ptr &z32)
-                   (cslab-arr-ptr out-slab-u32))]
+                   (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+                   (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+                   (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
+                   (cinterop-i32-arr-ptr &z32)
+                   (cinterop-u32-arr-ptr out-slab-u32))]
           (do
             (while (> (Array.length out-z2) 0) (ignore (Array.pop-back! out-z2)))
             (Array.push-back! out-z2 @(Array.unsafe-nth &z32 0))
@@ -813,9 +806,9 @@
 
   (defn bind-active-bricks-gpu! [g blas ring-pool parcel-gpu-slot out-active-u32]
     (let [vg       (PdeParcelGrid.vgrid g)
-          mptr     (tmv-parcel-byte-ptr (PdeParcelGrid.meta g))
-          dirp     (cslab-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
-          sbp      (cpde-flt-arr-ptr (PdeGrid.src-buf vg))
+          mptr     (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+          dirp     (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
+          sbp      (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
           z        (Uint32.from-long 0l)
           info5    (Array.replicate 5 &z)
           proxy64  (Array.replicate 64 &z)
@@ -830,7 +823,7 @@
                     pbz  (+ bz 4)
                     bi   (PyramidBlas64.brick-index blas pbx pby pbz)
                     slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
-                    act  (tmv-parcel-brick-summary-c mptr dirp sbp bx by bz (cslab-arr-ptr &info5) (cslab-arr-ptr &proxy64))]
+                    act  (tmv-parcel-brick-summary-c mptr dirp sbp bx by bz (cinterop-u32-arr-ptr &info5) (cinterop-u32-arr-ptr &proxy64))]
                 (if (= act 0)
                   (when (not (Uint32.= slot z))
                     (do
@@ -841,7 +834,7 @@
                         (let [pid (cblas-payload-int slot)
                               hb  (* pid 8)]
                           (do
-                            (cslab-zero! (cslab-arr-ptr (PyramidBlas64.headers blas)) hb 8)
+                            (cslab-zero! (cinterop-u32-arr-ptr (PyramidBlas64.headers blas)) hb 8)
                             (when (PyramidBlas64.try-fold-or-free-brick! blas ring-pool pbx pby pbz)
                               (set! changed? true)))))))
                   (let [was-unfolded (and (not (Uint32.= slot z)) (not (cblas-fold? slot)))
@@ -865,20 +858,20 @@
                           (Array.aset! (PyramidBlas64.headers blas) (+ hb 3) shi)
                           (Array.aset! (PyramidBlas64.headers blas) (+ hb 4) (if (Uint32.= bmode (Uint32.from-long 2l)) olo z))
                           (Array.aset! (PyramidBlas64.headers blas) (+ hb 5) (if (Uint32.= bmode (Uint32.from-long 2l)) ohi z))
-                          (cblas-write-pool-slot64-c pool-raw pid (cslab-arr-ptr &proxy64))
-                          (Array.push-back! out-active-u32 (cslab-i2u parcel-gpu-slot))
-                          (Array.push-back! out-active-u32 (cslab-i2u bxyz))
-                          (Array.push-back! out-active-u32 (cslab-i2u pid))
+                          (cblas-write-pool-slot64-c pool-raw pid (cinterop-u32-arr-ptr &proxy64))
+                          (Array.push-back! out-active-u32 (cinterop-i2u parcel-gpu-slot))
+                          (Array.push-back! out-active-u32 (cinterop-i2u bxyz))
+                          (Array.push-back! out-active-u32 (cinterop-i2u pid))
                           (Array.push-back! out-active-u32 bmode))))))))))
         (when changed?
           (let [s1d @(PyramidBlas64.s1-dim blas)
                 s2d @(PyramidBlas64.s2-dim blas)]
             (do
               (when (> s2d 0)
-                (cslab-zero! (cslab-arr-ptr (PyramidBlas64.s2-occ blas)) 0 (Array.length (PyramidBlas64.s2-occ blas))))
+                (cslab-zero! (cinterop-u32-arr-ptr (PyramidBlas64.s2-occ blas)) 0 (Array.length (PyramidBlas64.s2-occ blas))))
               (when (> s1d 0)
                 (do
-                  (cslab-zero! (cslab-arr-ptr (PyramidBlas64.s1-occ blas)) 0 (Array.length (PyramidBlas64.s1-occ blas)))
+                  (cslab-zero! (cinterop-u32-arr-ptr (PyramidBlas64.s1-occ blas)) 0 (Array.length (PyramidBlas64.s1-occ blas)))
                   (for [bz 0 16]
                     (for [by 0 16]
                       (for [bx 0 16]

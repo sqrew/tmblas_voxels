@@ -82,7 +82,7 @@
   sleep-grav   (Vector3 Double) ;; Pocket gravity snapshot at sleep entry (wakes if host shard tumbles!)
   voxel-size   Double
   crust-accum  Double
-  dt-accum     Double           ;; Fractional continuum/LBM time accumulator for smooth `< 1x` bullet-time!
+  dt-accum     Double           ;; Fractional continuum/FVM time accumulator for smooth `< 1x` bullet-time!
   step-counter Int
   grid         PdeParcelGrid
 ])
@@ -134,42 +134,6 @@
   joint          BlasJoint
 ])
 
-(deftype TmvBlueprintPart [
-  rel-pos     (Vector3 Double)    ;; Offset from contraption centroid in `ref-scale` units
-  rel-rot     Quaternion
-  rel-vs      Double              ;; `voxel-size / ref-scale`
-  rel-hdiag   Double              ;; `half-diag / ref-scale`
-  is-static   Bool
-  fold-bricks (Array Uint32)      ;; Pairs `[bi, slot_u32]` for `FOLD_BIT` uniform bricks (`0` RingPool cost!)
-  raw-bricks  (Array Uint32)      ;; Blocks of `69` `Uint32`s `[bi, olo, ohi, slo, shi, ...64 words]`
-])
-
-(deftype TmvBlueprintJoint [
-  kind            Int
-  part-a          Int             ;; Index in `parts` (`-1` = pinned to pocket frame)
-  part-b          Int             ;; Index in `parts`
-  vox-a           (Vector3 Int)
-  vox-b           (Vector3 Int)
-  rel-anchor-a    (Vector3 Double)
-  rel-anchor-b    (Vector3 Double)
-  axis-a          (Vector3 Double)
-  axis-b          (Vector3 Double)
-  rel-rot         Quaternion
-  rel-min-lim     Double
-  rel-max-lim     Double
-  motor-vel       Double
-  rel-motor-force Double
-  rel-break-force Double
-  rel-break-torq  Double
-  pde-motor-gain  Double
-])
-
-(deftype TmvBlueprint [
-  name   String
-  parts  (Array TmvBlueprintPart)
-  joints (Array TmvBlueprintJoint)
-])
-
 (deftype TmvVortexPuff [
   pocket-id   Int
   pos         (Vector3 Double)
@@ -181,21 +145,6 @@
   temp-k      Double
   soot-val    Double
   plasma-frac Double
-])
-
-(deftype TelescopingPlug [
-  pocket-id   Int
-  plug-iid    Int               ;; `TlasEntry` `inst-id` of this `64^3` `16x`-finer Pocket Plug
-  plug-bid    Int               ;; `PyramidBlas64` `blas-id` of this Pocket Plug
-  parent-iid  Int               ;; Parent `TlasEntry` `inst-id` (`StaticBody`, `DynBody`, or parent `TelescopingPlug`!)
-  px0         Int               ;; Punched `2x2x2` anchor X (`0..62`) in parent `PyramidBlas64`
-  py0         Int               ;; Punched `2x2x2` anchor Y (`0..62`) in parent `PyramidBlas64`
-  pz0         Int               ;; Punched `2x2x2` anchor Z (`0..62`) in parent `PyramidBlas64`
-  rel-pos     (Vector3 Double)  ;; Plug geometric center offset in parent BLAS-local coordinates
-  plug-vs     Double            ;; `par_vs * 0.0625` (`16x` finer per telescoping hop!)
-  saved-words (Array Uint32)    ;; `8` original 32-bit voxel words of parent `[px0..px0+1]^3`
-  saved-solid Int               ;; `8`-bit bitmask of original solid flags (`<= 0` SDF) for lossless LRU eviction
-  last-touch  Int               ;; Monotonic LRU touch tick
 ])
 
 (deftype TmvNavState [
@@ -232,6 +181,38 @@
       false -1 -1 (Vector3.init 0.0 1.0 0.0) (Vector3.init 0.0 0.0 1.0) 0.0 0.0 false
       -1 -1 8.0 (Vector3.init 0.0 0.0 0.0) (Vector3.init 0.0 0.0 1.0)
       -1 -1 (Vector3.init 0.0 0.0 0.0) (Vector3.init 0.0 0.0 0.0) -1 -1 0.0))
+)
+
+;; Canonical Multiscale Ray-Pick Result across `PyramidBlas64` Pockets, `HashDag64` Menger,
+;; `TelescopingPlug` Hierarchy, & Hollow Bore/Window Targets!
+(deftype TmvRayPick [
+  hit        Bool             ;; `true` when any target (`PyramidBlas64`, `HashDag64` Menger, or hollow window) was hit
+  is-menger  Bool             ;; `true` when `HashDag64` Menger won (`inst-id = -2`, `root-iid = -2`)
+  is-window  Bool             ;; `true` when a hollow bore/mouth window won (`vox = (-1,-1,-1)`)
+  pocket-id  Int              ;; Hit pocket (`-1` on miss)
+  inst-id    Int              ;; Raw `TlasEntry` `inst-id` (`-2` on Menger, `-1` on miss)
+  root-iid   Int              ;; `TelescopingPlug`-resolved root rigid `inst-id` (`-2` on Menger, `-1` on miss)
+  blas-id    Int              ;; Raw `PyramidBlas64` `blas-id` (`-1` on Menger/miss)
+  t-cam      Double           ;; Hit distance in `cam-scale` units (`max-t-cam` on miss)
+  world-pos  InfinitePos      ;; Exact bi-infinite world hit coordinate
+  world-nrm  (Vector3 Double) ;; Unit surface normal in world space
+  pocket-pt  (Vector3 Double) ;; Hit coordinate in `pocket-id` local space
+  pocket-nrm (Vector3 Double) ;; Unit surface normal in `pocket-id` local space
+  vox        (Vector3 Int)    ;; Integer voxel `(vx, vy, vz)` (`(-1,-1,-1)` on Menger/window/miss)
+  dag-u      (Vector3 Double) ;; `[0..1]^3` Menger unit-cube hit coordinate
+  dag-nrm-u  (Vector3 Double) ;; Menger OBB-local cone normal
+  dag-level  Int              ;; `BlasConeHit.stopped-level` on Menger (`0` otherwise)
+  dag-ext    Double           ;; Menger full extent `2 * half-ext` in macro pocket meters
+])
+
+(defmodule TmvRayPick
+  (defn miss [max-t-cam]
+    (TmvRayPick.init
+      false false false -1 -1 -1 -1 max-t-cam
+      (InfinitePos.zero) (Vector3.init 0.0 1.0 0.0)
+      (Vector3.zero) (Vector3.init 0.0 1.0 0.0)
+      (Vector3.init -1 -1 -1)
+      (Vector3.zero) (Vector3.init 0.0 1.0 0.0) 0 0.0))
 )
 
 (deftype GeodeScene [
@@ -290,7 +271,7 @@
   joint-pend-vox     (Vector3 Int)         ;; Pending first-click voxel
   joint-pend-loc     (Vector3 Double)      ;; Pending first-click pocket-local hit point
   joint-pend-nrm     (Vector3 Double)      ;; Pending first-click pocket-local surface normal (default hinge/slider axis!)
-  blueprints         (Array TmvBlueprint)  ;; Scale-invariant single- & multi-BLAS contraption blueprint library!
+  blueprints         (Array BlasBlueprint) ;; Scale-invariant single- & multi-BLAS contraption blueprint library!
   active-bp          Int                   ;; Currently selected blueprint slot (`0..len-1`)
   gpu-pde-on         Bool                  ;; `true` when WebGPU `TmvPdeGpuBank` runs Acoustic, Atmos & Solid PDEs in VRAM!
   acou-cpu-dirty     Bool                  ;; `true` when `pde-grid` obstacles were re-synced on CPU

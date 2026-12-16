@@ -2045,10 +2045,10 @@ static inline int tmv_parcel_pack_gpu_zslab(
                 float uyl = tmv_parcel_clampf(vy * vel_to_lat, -0.34f, 0.34f);
                 float uzl = tmv_parcel_clampf(vz * vel_to_lat, -0.34f, 0.34f);
                 float rac = meta->solid[i] ? -2.0f : tmv_parcel_clampf(1.0f + ac, 0.65f, 1.55f);
-                wp[0] = cpde_pack2x16(mw, mm);
-                wp[1] = cpde_pack2x16(ms, tk);
-                wp[2] = cpde_pack2x16(uxl, uyl);
-                wp[3] = cpde_pack2x16(uzl, rac);
+                wp[0] = cinterop_pack2x16(mw, mm);
+                wp[1] = cinterop_pack2x16(ms, tk);
+                wp[2] = cinterop_pack2x16(uxl, uyl);
+                wp[3] = cinterop_pack2x16(uzl, rac);
                 wp += 4;
             }
         }

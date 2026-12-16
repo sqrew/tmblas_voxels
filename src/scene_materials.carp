@@ -55,10 +55,6 @@
         (Array.aset! &lut 21 2600.0f)
         lut)))
 
-  (defn material-density-kgm3 [sc mat-id]
-    (let [m (Int.clamp 0 255 mat-id)]
-      (Double.from-float @(Array.unsafe-nth (GeodeScene.dens-lut sc) m))))
-
   (defn material-tmelt-k [sc mat-id]
     (let [m (Int.clamp 0 255 mat-id)]
       (Double.from-float @(Array.unsafe-nth (GeodeScene.tmelt-lut sc) m))))
@@ -80,39 +76,6 @@
       (Array.unsafe-nth (GeodeScene.blas-list sc) blas-id)
       (GeodeScene.ring-pool sc)
       true (GeodeScene.dens-lut sc) TMV_SHARD_DENS))
-
-  ;; Losslessly serialize a `64^3` `PyramidBlas64` (`FOLD_BIT` + unfolded `sdf_q8 / temp_q7 / damage_q5 / mat_id`
-  ;; bricks) into a `0-RingPool-slot` `TmvBlueprintPart` normalized by `ref-scale`!
-  (defn pack-blas-to-blueprint-part [src-blas ring-pool rel-pos rel-rot rel-vs rel-hdiag is-static]
-    (let [bd    @(PyramidBlas64.bdim src-blas)
-          dir   (PyramidBlas64.dir src-blas)
-          hdr   (PyramidBlas64.headers src-blas)
-          folds (the (Array Uint32) [])
-          raws  (the (Array Uint32) [])
-          z     (Uint32.from-long 0l)]
-      (do
-        (for [bz 0 bd]
-          (for [by 0 bd]
-            (for [bx 0 bd]
-              (let [bi   (PyramidBlas64.brick-index src-blas bx by bz)
-                    slot @(Array.unsafe-nth dir bi)]
-                (when (not (Uint32.= slot z))
-                  (let [bi-u (Uint32.from-long (Long.from-int bi))]
-                    (if (cblas-fold? slot)
-                      (do
-                        (Array.push-back! &folds bi-u)
-                        (Array.push-back! &folds (cblas-payload30 slot)))
-                      (let [spid (cblas-payload-int slot)
-                            shb  (* spid 8)]
-                        (do
-                          (Array.push-back! &raws bi-u)
-                          (Array.push-back! &raws @(Array.unsafe-nth hdr (+ shb 0)))
-                          (Array.push-back! &raws @(Array.unsafe-nth hdr (+ shb 1)))
-                          (Array.push-back! &raws @(Array.unsafe-nth hdr (+ shb 2)))
-                          (Array.push-back! &raws @(Array.unsafe-nth hdr (+ shb 3)))
-                          (for [bit 0 64]
-                            (Array.push-back! &raws (RingPool.read-word ring-pool spid bit))))))))))))
-        (TmvBlueprintPart.init @rel-pos @rel-rot rel-vs rel-hdiag is-static folds raws))))
 
   ;; Starter Blueprint `#0` Part 0: Buoyant Emerald Vault Lattice pedestal + Obsidian bearing column
   (defn sdf-bp-turbine-stator [x y z]
@@ -142,17 +105,17 @@
           q0       (Quaternion.identity)
           ax-y     (Vector3.init 0.0 1.0 0.0)]
       (do
-        (GeodeBaker.bake-csg-pyramid! &b-stat &tmp-pool &sdf-bp-turbine-stator)
-        (GeodeBaker.bake-csg-pyramid! &b-rot  &tmp-pool &sdf-bp-turbine-rotor)
+        (ignore (SdfBaker.bake-sdf-pyramid! &b-stat &tmp-pool &sdf-bp-turbine-stator))
+        (ignore (SdfBaker.bake-sdf-pyramid! &b-rot  &tmp-pool &sdf-bp-turbine-rotor))
         ;; Reference scale = `1.0`: `vs = 0.05` (`64 * 0.05 = 3.2` span -> `half-diag = 2.6`)
         ;; Stator at `(0, -0.14, 0)`, Rotor at `(0, +0.28, 0)`, Hinge axle pivot at `(0, +0.18, 0)`:
         ;;   - `anchor-a = (0, +0.32, 0)` -> voxel `(32, 38, 32)` deep inside solid Obsidian bearing pin (`vy = 24..41`)!
         ;;   - `anchor-b = (0, -0.10, 0)` -> voxel `(32, 30, 32)` deep inside solid Crystal rotor hub (`vy = 27..36`)!
-        (let [p0 (pack-blas-to-blueprint-part
+        (let [p0 (BlasBlueprints.pack-part
                    &b-stat &tmp-pool &(Vector3.init 0.0 -0.14 0.0) &q0 0.05 2.4 false)
-              p1 (pack-blas-to-blueprint-part
+              p1 (BlasBlueprints.pack-part
                    &b-rot  &tmp-pool &(Vector3.init 0.0  0.28 0.0) &q0 0.05 2.6 false)
-              j0 (TmvBlueprintJoint.init
+              j0 (BlasBlueprintJoint.init
                    BLAS_JOINT_HINGE 0 1
                    (Vector3.init 32 38 32)
                    (Vector3.init 32 30 32)
@@ -163,5 +126,5 @@
                    5.5 52000.0
                    0.0 0.0
                    1.0)]
-          [(TmvBlueprint.init @"Aether Turbine Rig" [p0 p1] [j0])]))))
+          [(BlasBlueprint.init @"Aether Turbine Rig" [p0 p1] [j0])]))))
 )

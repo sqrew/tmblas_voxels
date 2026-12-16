@@ -83,7 +83,7 @@
       (do
         (when (and (>= iid 0) (< iid (Array.length ents)))
           (TlasIndex.remove! (TmblasPocket.tlas pock) iid))
-        (prune-inactive-inst-sources! pock)
+        (TmblasWorld.prune-inactive-inst-sources! pock)
         (when (and (>= bid TMV_BASE_NUM_BLAS) (< bid (Array.length (GeodeScene.blas-list sc))))
           (do
             (PyramidBlas64.clear! (Array.unsafe-nth (GeodeScene.blas-list sc) bid) (GeodeScene.ring-pool sc))
@@ -203,31 +203,6 @@
                   c0   (+ (* c00  (- 1.0 fy)) (* c10  fy))
                   c1   (+ (* c01  (- 1.0 fy)) (* c11  fy))]
               (+ (* c0 (- 1.0 fz)) (* c1 fz))))))))
-
-  ;; Sample the nearest non-zero solid voxel material ID (`1..255`, handling `FOLD_BIT` bricks!) around `(px, py, pz)`!
-  (defn sample-solid-mat-nearest [sblas pool px py pz]
-    (let [dm (PyramidBlas64.dim sblas)
-          ix (Int.clamp 0 (- @dm 1) (Double.to-int (Double.floor px)))
-          iy (Int.clamp 0 (- @dm 1) (Double.to-int (Double.floor py)))
-          iz (Int.clamp 0 (- @dm 1) (Double.to-int (Double.floor pz)))
-          z  (Uint32.from-long 0l)
-          w0 (PyramidBlas64.get-u32 sblas pool ix iy iz)]
-      (if (not (Uint32.= w0 z))
-        (Int.clamp 1 255 (Int.bit-and (cslab-u2i w0) 255))
-        (let [wxp (PyramidBlas64.get-u32 sblas pool (min (- @dm 1) (+ ix 1)) iy iz)
-              wxn (PyramidBlas64.get-u32 sblas pool (max 0 (- ix 1)) iy iz)
-              wyp (PyramidBlas64.get-u32 sblas pool ix (min (- @dm 1) (+ iy 1)) iz)
-              wyn (PyramidBlas64.get-u32 sblas pool ix (max 0 (- iy 1)) iz)
-              wzp (PyramidBlas64.get-u32 sblas pool ix iy (min (- @dm 1) (+ iz 1)))
-              wzn (PyramidBlas64.get-u32 sblas pool ix iy (max 0 (- iz 1)))
-              wnb (if (not (Uint32.= wxp z)) wxp
-                  (if (not (Uint32.= wxn z)) wxn
-                  (if (not (Uint32.= wyp z)) wyp
-                  (if (not (Uint32.= wyn z)) wyn
-                  (if (not (Uint32.= wzp z)) wzp wzn)))))]
-          (if (not (Uint32.= wnb z))
-            (Int.clamp 1 255 (Int.bit-and (cslab-u2i wnb) 255))
-            1)))))
 
   ;; Project occupied voxels/bricks of a solid `BlasRigidBody` (`sblas`) into `fp`'s `32^3` cut-cell `solid[]` mask!
   ;;   - When `svs > 1.35 * fvs` (smol fluid vs larger solid body): runs O(1) parcel-grid trilinear `sdf_q8`
@@ -692,7 +667,7 @@
                                   v-next    (Vector3.copy &zero3)
                                   g-int     (Vector3.copy &zero3)]
                 (do
-                  ;; When a 3D Kelvin Vortex Ring core or Blast Pulse tears through this FluidParcel, ripple its D3Q19 LBM surface!
+                  ;; When a 3D Kelvin Vortex Ring core or Blast Pulse tears through this FluidParcel, ripple its acoustic surface!
                   (when (and (> u-mag (* 3.5 fvs)) (= (Int.mod @(FluidParcel.step-counter fp) 3) 0))
                     (let [uh (Vector3.mul u-ind (/ 1.0 (max tiny u-mag)))]
                       (ignore (PdeParcelGrid.shockwave-pulse!
@@ -813,7 +788,7 @@
                                   dbid   @(BlasRigidBody.blas-id dbody)
                                   dblas  (Array.unsafe-nth (GeodeScene.blas-list sc) dbid)
                                   dvs    (max 0.0000001 @(BlasRigidBody.voxel-size dbody))
-                                  nvox   (max 1 (count-solid-voxels-capped dblas 4096))
+                                  nvox   (max 1 (PyramidBlas64.count-solid-capped dblas 4096))
                                   vmax-b (* (Double.from-int nvox) (* dvs (* dvs dvs)))
                                   unit-v (if (> dvs (* 1.35 fvs))
                                            (* 8.0 (* fvs (* fvs fvs)))
@@ -833,7 +808,7 @@
 
                       (FluidParcel.set-vel! fp v-next)
 
-                      ;; Rate-matched `D3Q19` LBM + FVM continuum step:
+                      ;; Rate-matched `PdeParcelGrid` FVM + 19-pt acoustic continuum step:
                       ;;   - `< 1x` bullet-time: accumulates `dt * fts` until `>= 0.004 s` while CoM glides at 60 FPS!
                       ;;   - `> 1x` time-lapse: bounded `<= 2` substeps/frame (`<= 0.044 s` cap -> `0` spiral-of-death with 14 parcels!)
                       (let [td-f?   @(GeodeScene.time-dilation-on sc)
@@ -1008,16 +983,6 @@
         (for [i 0 (Array.length fls)]
           (when @(FluidParcel.awake (Array.unsafe-nth fls i))
             (set! cnt (+ cnt 1))))
-        cnt)))
-
-  (defn awake-projectile-count [sc]
-    (let [dlist (GeodeScene.shards sc)
-          cnt   0]
-      (do
-        (for [i 0 (Array.length dlist)]
-          (let [db (Array.unsafe-nth dlist i)]
-            (when (and @(DynBody.is-projectile db) @(DynBody.awake db))
-              (set! cnt (+ cnt 1)))))
         cnt)))
 
   ;; Live active `@workgroup_size(4, 4, 4)` GPU fluid brick workgroups + `WaveSparseCA` + Kelvin vortex count

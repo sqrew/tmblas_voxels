@@ -1,80 +1,9 @@
 ;; =============================================================================
 ;; tmblas_voxels / src/scene_baker.carp
-;; Procedural Narrow-Band `sdf_q8` + `FOLD_BIT` CSG Baker (`GeodeBaker`)
+;; Procedural Multiscale CSG Shape Definitions (`GeodeBaker`, baked via `SdfBaker.bake-sdf-pyramid!`)
 ;; =============================================================================
 
 (defmodule GeodeBaker
-  (defn pack-mat-sdf [mat-id d-vox]
-    (cblas-pack-solid-sdf-word (Int.bit-and mat-id 255) d-vox 295.0))
-
-  (defn pack-mat [mat-id]
-    (pack-mat-sdf mat-id -1.25))
-
-  ;; Fast top-down `16^3 -> 4^3` Lipschitz CSG baker into `cell-words = 1` `PyramidBlas64`
-  ;; Stores exact narrow-band `sdf_q8` (`[-1.25 .. +1.16]` voxels, `128 = 0.0` isosurface) in `bits 8..15`:
-  ;;   - Deep interior (`d_vox <= -1.25`) folds losslessly into `4-byte` `FOLD_BIT` bricks!
-  ;;   - Narrow-band surface (`-1.25 < d_vox <= +1.16`) sets `occ = 1`, `solid = (d_vox <= 0.0)`!
-  (defn bake-csg-pyramid! [blas ring-pool sdf-fn]
-    (let [dm   @(PyramidBlas64.dim blas)
-          s1d  @(PyramidBlas64.s1-dim blas)
-          inv  (/ 2.0 (Double.from-int dm))
-          r-s1 (* (* 8.0 inv) 1.82)
-          r-bk (* (* 2.0 inv) 1.82)
-          h-band (* 1.80 inv)]
-      (do
-        (PyramidBlas64.clear! blas ring-pool)
-        (for [s1z 0 s1d]
-          (for [s1y 0 s1d]
-            (for [s1x 0 s1d]
-              (let [cx1 (- (* (+ (Double.from-int (* s1x 16)) 8.0) inv) 1.0)
-                    cy1 (- (* (+ (Double.from-int (* s1y 16)) 8.0) inv) 1.0)
-                    cz1 (- (* (+ (Double.from-int (* s1z 16)) 8.0) inv) 1.0)
-                    ms1 (~sdf-fn cx1 cy1 cz1)
-                    d1  @(MatSDF.d &ms1)]
-                (when (<= d1 (+ r-s1 h-band))
-                  (if (< d1 (- 0.0 (+ r-s1 h-band)))
-                    (let [m1 (Int.clamp 1 255 (Float.round @(MatSDF.mat &ms1)))
-                          pk (pack-mat m1)]
-                      (for [dz 0 4]
-                        (for [dy 0 4]
-                          (for [dx 0 4]
-                            (PyramidBlas64.set-folded-brick!
-                              blas ring-pool (+ (* s1x 4) dx) (+ (* s1y 4) dy) (+ (* s1z 4) dz) pk)))))
-                    (for [dz 0 4]
-                      (for [dy 0 4]
-                        (for [dx 0 4]
-                          (let [bx  (+ (* s1x 4) dx)
-                                by  (+ (* s1y 4) dy)
-                                bz  (+ (* s1z 4) dz)
-                                cxb (- (* (+ (Double.from-int (* bx 4)) 2.0) inv) 1.0)
-                                cyb (- (* (+ (Double.from-int (* by 4)) 2.0) inv) 1.0)
-                                czb (- (* (+ (Double.from-int (* bz 4)) 2.0) inv) 1.0)
-                                msb (~sdf-fn cxb cyb czb)
-                                db  @(MatSDF.d &msb)]
-                            (when (<= db (+ r-bk h-band))
-                              (if (< db (- 0.0 (+ r-bk h-band)))
-                                (let [mb (Int.clamp 1 255 (Float.round @(MatSDF.mat &msb)))]
-                                  (PyramidBlas64.set-folded-brick! blas ring-pool bx by bz (pack-mat mb)))
-                                (do
-                                  (for [lz 0 4]
-                                    (for [ly 0 4]
-                                      (for [lx 0 4]
-                                        (let [vx    (+ (* bx 4) lx)
-                                              vy    (+ (* by 4) ly)
-                                              vz    (+ (* bz 4) lz)
-                                              px    (- (* (+ (Double.from-int vx) 0.5) inv) 1.0)
-                                              py    (- (* (+ (Double.from-int vy) 0.5) inv) 1.0)
-                                              pz    (- (* (+ (Double.from-int vz) 0.5) inv) 1.0)
-                                              mv    (~sdf-fn px py pz)
-                                              d-vox (/ @(MatSDF.d &mv) inv)]
-                                          (when (<= d-vox 1.20)
-                                            (let [mi (Int.clamp 1 255 (Float.round @(MatSDF.mat &mv)))]
-                                              (PyramidBlas64.set-u32!
-                                                blas ring-pool vx vy vz
-                                                (pack-mat-sdf mi (max -1.25 d-vox))
-                                                (<= d-vox 0.0) false)))))))
-                                  (ignore (PyramidBlas64.try-fold-or-free-brick! blas ring-pool bx by bz))))))))))))))))))
-
   ;; 0. BLAS 0 (`64 m` Cracked Hollow Basalt Geode)
   (defn sdf-macro-geode [x y z]
     (let [r       (Double.sqrt (+ (* x x) (+ (* y y) (* z z))))

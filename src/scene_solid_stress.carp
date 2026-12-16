@@ -41,29 +41,14 @@
       (when (and (>= vx 0) (and (< vx dm)
                  (and (>= vy 0) (and (< vy dm)
                       (and (>= vz 0) (< vz dm))))))
-        (let [bx       (/ vx 4)
-              by       (/ vy 4)
-              bz       (/ vz 4)
-              bi       (PyramidBlas64.brick-index blas bx by bz)
+        (let [bi       (PyramidBlas64.brick-index blas (/ vx 4) (/ vy 4) (/ vz 4))
               was-fld? (cblas-fold? @(Array.unsafe-nth (PyramidBlas64.dir blas) bi))
-              ep       (PyramidBlas64.ensure-unfolded-brick! blas pool bx by bz true)
-              z-u32    (Uint32.from-long 0l)]
+              ep       (PyramidBlas64.clear-u32! blas pool vx vy vz)]
           (when (> ep 0)
-            (let [bit (PyramidBlas64.local-bit vx vy vz)
-                  hb  (* ep 8)
-                  olo @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 0))
-                  ohi @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 1))
-                  slo @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 2))
-                  shi @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 3))]
-              (do
-                (RingPool.write-word! pool ep bit z-u32)
-                (Array.aset! (PyramidBlas64.headers blas) (+ hb 0) (cblas-clr-lo olo bit))
-                (Array.aset! (PyramidBlas64.headers blas) (+ hb 1) (cblas-clr-hi ohi bit))
-                (Array.aset! (PyramidBlas64.headers blas) (+ hb 2) (cblas-clr-lo slo bit))
-                (Array.aset! (PyramidBlas64.headers blas) (+ hb 3) (cblas-clr-hi shi bit))
-                (when was-fld?
-                  (Array.aset! (GeodeScene.blas-dirty sc) bid true))
-                (queue-dirty-pool-slot! sc blas ep))))))))
+            (do
+              (when was-fld?
+                (Array.aset! (GeodeScene.blas-dirty sc) bid true))
+              (queue-dirty-pool-slot! sc blas ep)))))))
 
   ;; Localized `[x0..x1] x [y0..y1] x [z0..z1]` sub-voxel `sdf_q8` rim relaxation + `+sdf_q8` exterior narrowband repair!
   ;;   - Relaxes newly-exposed `< -0.46` deep-interior solid voxels to `d = -0.36` (preserving `mat_id`, `temp_k`, & `damage_q5`
@@ -71,97 +56,23 @@
   ;;   - Prunes orphaned air-halo cells & seeds 26-neighbor `+sdf_q8` exterior halo cells ONLY inside the local box
   ;;     (`O(nsev)` `< 0.02 ms` instead of scanning all `64^3` voxels / `1.1M` `get-u32` calls on the entire Geode!)
   (defn repair-severed-sdf-local! [sc blas bid pool x0 x1 y0 y1 z0 z1]
-    (let [dm  @(PyramidBlas64.dim blas)
-          bd  @(PyramidBlas64.bdim blas)
-          lx0 (Int.clamp 0 (- dm 1) x0)
-          lx1 (Int.clamp 0 (- dm 1) x1)
-          ly0 (Int.clamp 0 (- dm 1) y0)
-          ly1 (Int.clamp 0 (- dm 1) y1)
-          lz0 (Int.clamp 0 (- dm 1) z0)
-          lz1 (Int.clamp 0 (- dm 1) z1)
-          z   (Uint32.from-long 0l)]
+    (let [dm   @(PyramidBlas64.dim blas)
+          bd   @(PyramidBlas64.bdim blas)
+          lx0  (Int.clamp 0 (- dm 1) x0)
+          lx1  (Int.clamp 0 (- dm 1) x1)
+          ly0  (Int.clamp 0 (- dm 1) y0)
+          ly1  (Int.clamp 0 (- dm 1) y1)
+          lz0  (Int.clamp 0 (- dm 1) z0)
+          lz1  (Int.clamp 0 (- dm 1) z1)
+          tchg (PyramidBlas64.repair-sdf-halo-box! blas pool lx0 lx1 ly0 ly1 lz0 lz1 true)
+          bx0  (max 0 (/ (- lx0 1) 4)) bx1 (min bd (+ (/ (+ lx1 1) 4) 1))
+          by0  (max 0 (/ (- ly0 1) 4)) by1 (min bd (+ (/ (+ ly1 1) 4) 1))
+          bz0  (max 0 (/ (- lz0 1) 4)) bz1 (min bd (+ (/ (+ lz1 1) 4) 1))]
       (do
-        ;; Pass 1: Relax newly-exposed `< -0.46` solid rim faces to `-0.36` & clear orphaned `+sdf_q8` air-halo cells
-        (for [vz lz0 (+ lz1 1)]
-          (for [vy ly0 (+ ly1 1)]
-            (for [vx lx0 (+ lx1 1)]
-              (let [rw (PyramidBlas64.get-u32 blas pool vx vy vz)]
-                (when (not (Uint32.= rw z))
-                  (if (cblas-voxel-inside-sdf? rw)
-                    (when (< (cblas-get-voxel-sdf rw) -0.46)
-                      (let [nx0 (if (> vx 0)        (PyramidBlas64.get-u32 blas pool (- vx 1) vy vz) z)
-                            nx1 (if (< (+ vx 1) dm) (PyramidBlas64.get-u32 blas pool (+ vx 1) vy vz) z)
-                            ny0 (if (> vy 0)        (PyramidBlas64.get-u32 blas pool vx (- vy 1) vz) z)
-                            ny1 (if (< (+ vy 1) dm) (PyramidBlas64.get-u32 blas pool vx (+ vy 1) vz) z)
-                            nz0 (if (> vz 0)        (PyramidBlas64.get-u32 blas pool vx vy (- vz 1)) z)
-                            nz1 (if (< (+ vz 1) dm) (PyramidBlas64.get-u32 blas pool vx vy (+ vz 1)) z)]
-                        (when (or (not (cblas-voxel-inside-sdf? nx0))
-                              (or (not (cblas-voxel-inside-sdf? nx1))
-                              (or (not (cblas-voxel-inside-sdf? ny0))
-                              (or (not (cblas-voxel-inside-sdf? ny1))
-                              (or (not (cblas-voxel-inside-sdf? nz0))
-                                  (not (cblas-voxel-inside-sdf? nz1)))))))
-                          (let [m8  (Int.bit-and (cslab-u2i rw) 255)
-                                tk  (cblas-get-voxel-temp-k rw)
-                                dq5 (tmv-blas-raw-damage-q5 rw)
-                                nw  (tmv-blas-raw-set-damage-q5 (cblas-pack-solid-sdf-word m8 -0.36 tk) dq5)]
-                            (write-solid-damage-word! sc blas bid pool vx vy vz nw)))))
-                    (let [has-s false]
-                      (do
-                        (for [nz (max 0 (- vz 1)) (min dm (+ vz 2))]
-                          (for [ny (max 0 (- vy 1)) (min dm (+ vy 2))]
-                            (for [nx (max 0 (- vx 1)) (min dm (+ vx 2))]
-                              (when (and (not has-s) (cblas-voxel-inside-sdf? (PyramidBlas64.get-u32 blas pool nx ny nz)))
-                                (set! has-s true)))))
-                        (when (not has-s)
-                          (clear-severed-solid-voxel! sc blas bid pool vx vy vz))))))))))
-        ;; Pass 2: Seed missing 26-neighbor `+sdf_q8` exterior halo corners around exposed solid cells in local box
-        (for [vz lz0 (+ lz1 1)]
-          (for [vy ly0 (+ ly1 1)]
-            (for [vx lx0 (+ lx1 1)]
-              (let [rw (PyramidBlas64.get-u32 blas pool vx vy vz)]
-                (when (cblas-voxel-inside-sdf? rw)
-                  (let [d0 (max -0.45 (cblas-get-voxel-sdf rw))
-                        m8 (Int.bit-and (cslab-u2i rw) 255)
-                        tk (cblas-get-voxel-temp-k rw)]
-                    (for [dz -1 2]
-                      (let [nz (+ vz dz)]
-                        (when (and (>= nz 0) (< nz dm))
-                          (for [dy -1 2]
-                            (let [ny (+ vy dy)]
-                              (when (and (>= ny 0) (< ny dm))
-                                (for [dx -1 2]
-                                  (let [nx (+ vx dx)]
-                                    (when (and (>= nx 0)
-                                               (and (< nx dm)
-                                                    (not (and (= dx 0) (and (= dy 0) (= dz 0))))))
-                                      (when (Uint32.= (PyramidBlas64.get-u32 blas pool nx ny nz) z)
-                                        (let [dist (Double.sqrt (Double.from-int (+ (* dx dx) (+ (* dy dy) (* dz dz)))))
-                                              dh   (+ d0 (* 0.88 dist))]
-                                          (when (<= dh 1.18)
-                                            (write-solid-damage-word!
-                                              sc blas bid pool nx ny nz
-                                              (cblas-pack-solid-sdf-word m8 (Double.clamp 0.16 1.18 dh) tk))))))))))))))))))))
-        ;; Pass 3: Fold/free ONLY touched local bricks & upload their surgical `288 B` slots!
-        (let [bx0 (max 0 (/ (- lx0 1) 4)) bx1 (min bd (+ (/ (+ lx1 1) 4) 1))
-              by0 (max 0 (/ (- ly0 1) 4)) by1 (min bd (+ (/ (+ ly1 1) 4) 1))
-              bz0 (max 0 (/ (- lz0 1) 4)) bz1 (min bd (+ (/ (+ lz1 1) 4) 1))
-              topo-chg? false]
-          (do
-            (for [bz bz0 bz1]
-              (for [by by0 by1]
-                (for [bx bx0 bx1]
-                  (let [bi  (PyramidBlas64.brick-index blas bx by bz)
-                        sl0 @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
-                        _   (PyramidBlas64.try-fold-or-free-brick! blas pool bx by bz)
-                        sl1 @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
-                    (do
-                      (when (not (Uint32.= sl0 sl1))
-                        (set! topo-chg? true))
-                      (when (and (not (Uint32.= sl1 z)) (not (cblas-fold? sl1)))
-                        (queue-dirty-pool-slot! sc blas (cblas-payload-int sl1))))))))
-            (when topo-chg?
-              (Array.aset! (GeodeScene.blas-dirty sc) bid true)))))))
+        (queue-blas-box-dirty-slots! sc blas bx0 bx1 by0 by1 bz0 bz1)
+        (GeodeScene.set-pool-dirty! sc true)
+        (when tchg
+          (Array.aset! (GeodeScene.blas-dirty sc) bid true)))))
 
   ;; Attach or reuse a `32^3` `SolidVolume` READ-ONLY on `raw-bid` (`0` `ensure-unique-blas!` clone on elastic bonk!
   ;; Forking to a private `PyramidBlas64` is deferred strictly to Copy-on-Crack / Copy-on-Quench!).
@@ -305,7 +216,7 @@
   (defn voxel-damage-q5 [sc bid vx vy vz]
     (if (or (< bid 0) (>= bid (Array.length (GeodeScene.blas-list sc))))
       0
-      (tmv-blas-raw-damage-q5
+      (cblas-get-voxel-damage-q5
         (PyramidBlas64.get-u32
           (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
           (GeodeScene.ring-pool sc)
@@ -337,7 +248,7 @@
                         fold4 (the (Array Int) [])
                         sev3  (the (Array Int) [])]
                     (when (and (>= bid0 0) (< bid0 (Array.length (GeodeScene.blas-list sc))))
-                      (let [need-fork? (and (> (count-blas-users (GeodeScene.world sc) bid0) 1)
+                      (let [need-fork? (and (> (TmblasWorld.count-blas-users (GeodeScene.world sc) bid0) 1)
                                             (PdeSolidGrid.has-pending-write?
                                               (SolidVolume.grid (Array.unsafe-nth (GeodeScene.solid-vols sc) si))
                                               (Array.unsafe-nth (GeodeScene.blas-list sc) bid0)
@@ -365,7 +276,7 @@
                                 @(Array.unsafe-nth &fold4 (+ fb 0))
                                 @(Array.unsafe-nth &fold4 (+ fb 1))
                                 @(Array.unsafe-nth &fold4 (+ fb 2))
-                                (tmv-patm-i2u32 @(Array.unsafe-nth &fold4 (+ fb 3))))))
+                                (cinterop-i2u @(Array.unsafe-nth &fold4 (+ fb 3))))))
                           (when (> nsev 0)
                             (let [min-x 64 max-x 0
                                   min-y 64 max-y 0
@@ -522,30 +433,6 @@
                     (Array.aset! (GeodeScene.blas-dirty sc) b true))
                   (queue-dirty-pool-slot! sc blas pid)))))))))
 
-  ;; Isotropic harmonic-mean `thermal_k` pair exchange between solid voxel `(ax, ay, az)` and `(bxv, byv, bzv)`
-  ;; using `carp-pde`'s unified `256`-material LUT (`Sculpted Gold = 3.80` conducts `~16-17x` faster than `Basalt = 0.22`!)
-  (defn exchange-solid-thermal-face! [sc blas b pool lut ax ay az bxv byv bzv nb-folded?]
-    (let [wa (PyramidBlas64.get-u32 blas pool ax ay az)
-          wb (PyramidBlas64.get-u32 blas pool bxv byv bzv)]
-      (if (not (and (cblas-voxel-inside-sdf? wa) (cblas-voxel-inside-sdf? wb)))
-        false
-        (let [ta (cblas-get-voxel-temp-k wa)
-              tb (cblas-get-voxel-temp-k wb)]
-          (if (and (<= ta 315.0) (<= tb 315.0))
-            false
-            (let [ka    (pde-mat-thermal-k lut wa)
-                  kb    (pde-mat-thermal-k lut wb)
-                  kface (/ (* 2.0 (* ka kb)) (max 0.0001 (+ ka kb)))
-                  alpha (min 0.24 (* 0.068 kface))
-                  dq    (* (- ta tb) alpha)]
-              (if (or (<= (Double.abs dq) 0.35)
-                      (and nb-folded? (<= (Double.abs dq) 6.0)))
-                (> (max ta tb) 320.0)
-                (do
-                  (set-thermal-voxel-word! sc blas b pool ax ay az (cblas-set-solid-temp-word wa (- ta dq)))
-                  (set-thermal-voxel-word! sc blas b pool bxv byv bzv (cblas-set-solid-temp-word wb (+ tb dq)))
-                  true))))))))
-
   ;; Sparse Material-Aware Thermal Conduction (`carp-pde` `mat-lut` `thermal_k`) & Radiative Cooling across
   ;; Heated Solid `PyramidBlas64`s (`blas-therm[bid] == true`) with `-O3` C Kernel & Surgical `288-Byte` Per-Brick GPU Uploads!
   (defn step-solid-thermal! [sc dt]
@@ -581,19 +468,19 @@
                         lut  (PdeGrid.mat-lut (GeodeScene.pde-grid sc))]
                     (do
                       (tmv-step-solid-thermal-blas-c
-                        (cslab-arr-ptr (PyramidBlas64.dir blas))
-                        (cslab-arr-ptr (PyramidBlas64.headers blas))
+                        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
                         (RingPool.raw-ptr pool)
                         @(PyramidBlas64.dim blas)
                         @(PyramidBlas64.bdim blas)
                         @(RingPool.cap-pow2 pool)
-                        (cpde-flt-arr-ptr lut)
+                        (cinterop-f32-arr-ptr lut)
                         step-sc
-                        (cslab-arr-ptr (GeodeScene.gpu-headers sc))
-                        (cpde-u8-arr-ptr (GeodeScene.dirty-slot-mask sc))
-                        (cblas-int-arr-ptr &dpids) 4096
-                        (cblas-int-arr-ptr &fed4) 512
-                        (cblas-int-arr-ptr &cnt3))
+                        (cinterop-u32-arr-ptr (GeodeScene.gpu-headers sc))
+                        (cinterop-u8-arr-ptr (GeodeScene.dirty-slot-mask sc))
+                        (cinterop-i32-arr-ptr &dpids) 4096
+                        (cinterop-i32-arr-ptr &fed4) 512
+                        (cinterop-i32-arr-ptr &cnt3))
                       (let [ndirty @(Array.unsafe-nth &cnt3 1)
                             nfold  @(Array.unsafe-nth &cnt3 2)
                             dslots (GeodeScene.dirty-pool-slots sc)]
@@ -610,18 +497,18 @@
                                 @(Array.unsafe-nth &fed4 (+ fbase 0))
                                 @(Array.unsafe-nth &fed4 (+ fbase 1))
                                 @(Array.unsafe-nth &fed4 (+ fbase 2))
-                                (tmv-patm-i2u32 @(Array.unsafe-nth &fed4 (+ fbase 3))))))
+                                (cinterop-i2u @(Array.unsafe-nth &fed4 (+ fbase 3))))))
                           (Array.aset! (GeodeScene.blas-therm sc) b (or (> @(Array.unsafe-nth &cnt3 0) 0) (> nfold 0)))
                           ;; Passive `T > T_melt(mat_id)` Phase Transition (blowable `I^2 R` Obsidian/Gold fuses & plasma wall melt!)
                           (when (>= b TMV_BASE_NUM_BLAS)
                             (let [melt3 (Array.replicate 768 &0)
                                   nmelt (tmv-passive-melt-hot-blas-c
-                                          (cslab-arr-ptr (PyramidBlas64.dir (Array.unsafe-nth (GeodeScene.blas-list sc) b)))
-                                          (cslab-arr-ptr (PyramidBlas64.headers (Array.unsafe-nth (GeodeScene.blas-list sc) b)))
+                                          (cinterop-u32-arr-ptr (PyramidBlas64.dir (Array.unsafe-nth (GeodeScene.blas-list sc) b)))
+                                          (cinterop-u32-arr-ptr (PyramidBlas64.headers (Array.unsafe-nth (GeodeScene.blas-list sc) b)))
                                           (RingPool.raw-ptr (GeodeScene.ring-pool sc))
                                           @(PyramidBlas64.bdim (Array.unsafe-nth (GeodeScene.blas-list sc) b))
-                                          (cpde-flt-arr-ptr (GeodeScene.tmelt-lut sc))
-                                          (cblas-int-arr-ptr &melt3) 256)]
+                                          (cinterop-f32-arr-ptr (GeodeScene.tmelt-lut sc))
+                                          (cinterop-i32-arr-ptr &melt3) 256)]
                               (when (> nmelt 0)
                                 (let [mnx 64 mxx 0
                                       mny 64 mxy 0
