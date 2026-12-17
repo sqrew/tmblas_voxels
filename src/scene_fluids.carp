@@ -228,9 +228,9 @@
           hits   0]
       (if (> svs (* 1.35 fvs))
         ;; Smol fluid parcel vs larger `sdf_q8` solid body -> O(1) strided `2x2x2` trilinear `sdf_q8` sampling!
-        (let [az0 (max 1 (- oz0 2)) az1 (min 29 (+ oz1 2))
-              ay0 (max 1 (- oy0 2)) ay1 (min 29 (+ oy1 2))
-              ax0 (max 1 (- ox0 2)) ax1 (min 29 (+ ox1 2))
+        (let [az0 (max 1 (- oz0 4)) az1 (min 29 (+ oz1 4))
+              ay0 (max 1 (- oy0 4)) ay1 (min 29 (+ oy1 4))
+              ax0 (max 1 (- ox0 4)) ax1 (min 29 (+ ox1 4))
               az  az0]
           (do
             (while (<= az az1)

@@ -1999,7 +1999,7 @@ fn cs_fluid_bricks(
         if (liq_sm >= 0.004 && (liq_c >= ms * 0.45 || s_sm < 0.05)) {
             let ac_dev    = select(0.0, (ac_acc / max(1.0e-4, ac_wt)) - 1.0, liq_c > 0.03 && ac_wt > 1.0e-4);
             let wave_disp = select(0.0, ac_dev * 0.68, abs(ac_dev) > 0.012);
-            let d_liq     = (0.17 - liq_sm) * 4.8 - wave_disp;
+            let d_liq     = (0.14 - liq_sm) * 4.8 - wave_disp;
             let eff_w     = mw * 1.5 + w_sm;
             let eff_m     = mm * 1.5 + m_sm;
             let eff_tk    = select(select(tk_c, t_acc / max(1.0e-4, ac_wt), ac_wt > 1.0e-4), tk_c, liq_c > 0.03);

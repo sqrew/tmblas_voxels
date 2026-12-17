@@ -107,16 +107,18 @@ static inline float tmv_patm_eval_mass_rho(
 }
 
 /* Extract `64`-bit `(lo32, hi32)` solid mask + uniform fold material + breach-adjacent-to-gas wake flag
- * for `4x4x4` brick `(bx, by, bz)` (`out_info4 = [(int)lo32, (int)hi32, uniform_mat_or_first_mat, breach_woke]`) */
+ * + open-narrowband-SDF flag for `4x4x4` brick `(bx, by, bz)`
+ * (`out_info5 = [(int)lo32, (int)hi32, uniform_mat_or_first_mat, breach_woke, has_open_sdf]`) */
 static inline void tmv_patm_extract_brick_mask_c(
-    const uint8_t* prev_solid, const uint8_t* next_solid, const uint8_t* next_mat,
+    const uint8_t* prev_solid, const uint8_t* next_solid, const uint8_t* next_mat, const uint8_t* next_sdf,
     const uint32_t* dir, const uint32_t* headers, const float* src_f,
-    int bx, int by, int bz, int* out_info4
+    int bx, int by, int bz, int* out_info5
 ) {
     uint32_t lo = 0u, hi = 0u;
     int first_mat = -1;
     bool uniform_mat = true;
     int breach_woke = 0;
+    int has_open_sdf = 0;
 
     static const int dx6[6] = {-1, 1, 0, 0, 0, 0};
     static const int dy6[6] = {0, 0, -1, 1, 0, 0};
@@ -139,6 +141,8 @@ static inline void tmv_patm_extract_brick_mask_c(
                     if (m <= 0) m = 1;
                     if (first_mat < 0) first_mat = m;
                     else if (first_mat != m) uniform_mat = false;
+                } else if (next_sdf && next_sdf[id] != 0u) {
+                    has_open_sdf = 1;
                 }
                 if (ns != ps) {
                     /* If a solid bulkhead voxel opened OR closed next to gas (`P > 5 Pa`), wake the PDE! */
@@ -152,27 +156,43 @@ static inline void tmv_patm_extract_brick_mask_c(
         }
     }
     if (first_mat < 0) first_mat = 1;
-    out_info4[0] = (int)lo;
-    out_info4[1] = (int)hi;
-    out_info4[2] = uniform_mat ? first_mat : (-first_mat);
-    out_info4[3] = breach_woke;
+    out_info5[0] = (int)lo;
+    out_info5[1] = (int)hi;
+    out_info5[2] = uniform_mat ? first_mat : (-first_mat);
+    out_info5[3] = breach_woke;
+    out_info5[4] = has_open_sdf;
 }
 
-/* Sync per-voxel material IDs into an unfolded `PdeGrid` brick slot `pid` from `next_mat` */
+/* Sync per-voxel material IDs & smooth sub-voxel `sdf_q8` into an unfolded `PdeGrid` brick slot `pid` */
 static inline void tmv_patm_sync_brick_mats_c(
-    uint8_t* mat_pool, const uint8_t* next_solid, const uint8_t* next_mat,
+    uint32_t* headers, uint8_t* mat_pool, uint8_t* sdf_pool,
+    const uint8_t* next_solid, const uint8_t* next_mat, const uint8_t* next_sdf,
     int pid, int bx, int by, int bz
 ) {
     if (pid <= 0) return;
     size_t mbase = (size_t)pid * 64u;
+    uint32_t* h8 = headers ? &headers[(size_t)pid * 8u] : NULL;
+    uint32_t occ_lo = h8 ? h8[0] : 0u;
+    uint32_t occ_hi = h8 ? h8[1] : 0u;
     for (int lz = 0; lz < 4; lz++) {
         for (int ly = 0; ly < 4; ly++) {
             for (int lx = 0; lx < 4; lx++) {
                 int id  = tmv_patm_idx(bx * 4 + lx, by * 4 + ly, bz * 4 + lz);
                 int bit = cpde_local_bit(lx, ly, lz);
-                mat_pool[mbase + (size_t)bit] = (next_solid[id] != 0u) ? next_mat[id] : 0u;
+                uint8_t ns = next_solid[id];
+                uint8_t sq = next_sdf ? next_sdf[id] : 0u;
+                mat_pool[mbase + (size_t)bit] = (ns != 0u) ? next_mat[id] : 0u;
+                if (sdf_pool) sdf_pool[mbase + (size_t)bit] = sq;
+                if (ns != 0u || sq != 0u) {
+                    if (bit < 32) occ_lo |= (1u << (uint32_t)bit);
+                    else          occ_hi |= (1u << (uint32_t)(bit - 32));
+                }
             }
         }
+    }
+    if (h8) {
+        h8[0] = occ_lo;
+        h8[1] = occ_hi;
     }
 }
 
@@ -241,7 +261,7 @@ static inline int tmv_patm_bfs_cavity_c(
  *   2. Integrates exact cut-face `P = rho * R_GAS * temp` 6-DOF wrenches onto `dyn_owner` bodies
  *   3. Measures `[max_pres_kpa, max_temp_k, max_speed_mps, has_gas, active_fire]` into `out_stats5`! */
 static inline void tmv_patm_post_step_c(
-    const uint32_t* dir, uint32_t* headers, float* buf_f,
+    const uint32_t* dir, uint32_t* headers, float* buf_f, const uint8_t* sdf_pool,
     const int* active_bricks, int n_active,
     const uint8_t* dyn_owner, double cell_size, int vacuum_rim,
     float* dyn_force192, float* dyn_torque192, double* out_stats5
@@ -349,17 +369,31 @@ static inline void tmv_patm_post_step_c(
                     if (tk > 535.0f && cpl > 0.02f && co2 > 0.02f) active_fire = 1;
 
                     if (p_pa > 10.0f && vx >= 1 && vx <= 30 && vy >= 1 && vy <= 30 && vz >= 1 && vz <= 30) {
-                        float rx = ((float)vx + 0.5f - 16.0f) * cs;
-                        float ry = ((float)vy + 0.5f - 16.0f) * cs;
-                        float rz = ((float)vz + 0.5f - 16.0f) * cs;
+                        int id_me = tmv_patm_idx(vx, vy, vz);
+                        uint8_t own_me = dyn_owner[id_me];
+                        uint8_t sq_me  = sdf_pool ? sdf_pool[(size_t)pid * 64u + (size_t)bit] : 0u;
+                        float   d_me   = cpde_decode_sdf_vox(sq_me, 0u);
                         for (int k = 0; k < 6; k++) {
-                            int nid = tmv_patm_idx(vx + dx6[k], vy + dy6[k], vz + dz6[k]);
-                            uint8_t own = dyn_owner[nid];
+                            int nvx = vx + dx6[k], nvy = vy + dy6[k], nvz = vz + dz6[k];
+                            int nid = tmv_patm_idx(nvx, nvy, nvz);
+                            uint8_t n_sol = 0u;
+                            float   n_dv  = 1.0f;
+                            cpde_voxel_sol_sdf_global(dir, headers, sdf_pool, 8, 2, nvx, nvy, nvz, &n_sol, &n_dv);
+                            float blocked = 1.0f - cpde_cut_aperture(0u, d_me, n_sol, n_dv);
+                            if (blocked <= 1.0e-6f) continue;
+                            uint8_t own_n = dyn_owner[nid];
+                            uint8_t own   = (n_sol != 0u)
+                                          ? own_n
+                                          : ((own_n > 0u) ? own_n : ((n_dv >= 0.49f) ? own_me : 0u));
                             if (own > 0u && own <= TMV_PATM_MAX_DYN) {
-                                int di  = (int)own - 1;
-                                float dfx = p_pa * area * (float)dx6[k];
-                                float dfy = p_pa * area * (float)dy6[k];
-                                float dfz = p_pa * area * (float)dz6[k];
+                                int di = (int)own - 1;
+                                float fmag = p_pa * area * blocked;
+                                float dfx  = fmag * (float)dx6[k];
+                                float dfy  = fmag * (float)dy6[k];
+                                float dfz  = fmag * (float)dz6[k];
+                                float rx   = ((float)vx + 0.5f + 0.5f * (float)dx6[k] - 16.0f) * cs;
+                                float ry   = ((float)vy + 0.5f + 0.5f * (float)dy6[k] - 16.0f) * cs;
+                                float rz   = ((float)vz + 0.5f + 0.5f * (float)dz6[k] - 16.0f) * cs;
                                 dyn_force192[di * 3 + 0] += dfx;
                                 dyn_force192[di * 3 + 1] += dfy;
                                 dyn_force192[di * 3 + 2] += dfz;
@@ -2185,7 +2219,7 @@ static inline void tmv_patm_apply_joule_and_arc_c(
 static inline void tmv_patm_raster_blas_c(
     const uint32_t* dir, const uint32_t* headers, const uint32_t* pool_cells,
     int dim, int bdim,
-    uint8_t* next_solid, uint8_t* dyn_owner, uint8_t* next_mat,
+    uint8_t* next_solid, uint8_t* dyn_owner, uint8_t* next_mat, uint8_t* next_sdf,
     int gx0, int gx1, int gy0, int gy1, int gz0, int gz1,
     int solid_kind, int dyn_own_id, double thr_v,
     const double* aff12 /* [sv0.xyz, dax.xyz, day.xyz, daz.xyz] */
@@ -2201,6 +2235,10 @@ static inline void tmv_patm_raster_blas_c(
     const float yx   = (float)aff12[6], yy   = (float)aff12[7], yz   = (float)aff12[8];
     const float zx   = (float)aff12[9], zy   = (float)aff12[10], zz  = (float)aff12[11];
     const float thr  = (float)thr_v;
+    const float stp  = fmaxf(1.0e-4f, sqrtf(xx * xx + xy * xy + xz * xz));
+    const float ists = 1.0f / stp;
+    const float span = fmaxf(0.15f, fminf(1.14f - thr, 0.85f * stp));
+    const float ispn = 0.62f / span;
     const float dmf  = (float)dim;
     const uint8_t sk = (uint8_t)solid_kind;
     const uint8_t dw = (uint8_t)dyn_own_id;
@@ -2216,11 +2254,30 @@ static inline void tmv_patm_raster_blas_c(
             int base_id = (az * 32 + ay) * 32;
             for (int ax = gx0; ax <= gx1; ax++) {
                 if (svx >= 0.0f && svx < dmf && svy >= 0.0f && svy < dmf && svz >= 0.0f && svz < dmf) {
-                    if (cblas_pyramid_sample_sdf_trilinear(dir, headers, pool_cells, dim, bdim, svx, svy, svz) <= thr) {
+                    float d_blas = cblas_pyramid_sample_sdf_trilinear(dir, headers, pool_cells, dim, bdim, svx, svy, svz);
+                    if (d_blas < 1.14f) {
                         int id = base_id + ax;
-                        next_solid[id] = sk;
-                        dyn_owner[id]  = dw;
-                        next_mat[id]   = (sk != 0u) ? cblas_pyramid_sample_mat_nearest(dir, headers, pool_cells, dim, bdim, svx, svy, svz) : 0u;
+                        float d_pde = (d_blas <= thr)
+                                    ? (-0.355f + (d_blas - thr) * ists)
+                                    : (-0.12f  + (d_blas - thr) * ispn);
+                        if (next_sdf && d_pde < 0.52f) {
+                            uint8_t old_sq  = next_sdf[id];
+                            uint8_t old_sol = next_solid[id];
+                            float   old_d   = (old_sq == 0u && old_sol == 0u)
+                                            ? 100.0f
+                                            : cpde_decode_sdf_vox(old_sq, (uint8_t)(old_sol != 0u));
+                            if (d_pde < old_d) {
+                                next_sdf[id] = cpde_encode_sdf_vox(d_pde);
+                                if (old_sol == 0u && d_blas > thr && d_pde < 0.49f) {
+                                    dyn_owner[id] = dw;
+                                }
+                            }
+                        }
+                        if (d_blas <= thr) {
+                            next_solid[id] = sk;
+                            dyn_owner[id]  = dw;
+                            next_mat[id]   = (sk != 0u) ? cblas_pyramid_sample_mat_nearest(dir, headers, pool_cells, dim, bdim, svx, svy, svz) : 0u;
+                        }
                     }
                 }
                 svx += xx;

@@ -52,7 +52,7 @@
   (defn total-volume [vf]
     (let [vg (PdeVofGrid.vgrid vf)
           h  @(PdeGrid.cell-h vg)]
-      (* (PdeGrid.sum-channel vg 0) (* h (* h h)))))
+      (* (PdeGrid.sum-volume-weighted vg 0) (* h (* h h)))))
 
   (defn center-of-mass [vf]
     (PdeGrid.center-of-mass (PdeVofGrid.vgrid vf) 0))
@@ -117,7 +117,7 @@
    :params     [gx gy gz c-ac nu-liq]
    :integrator :euler]
   (let [tot    (+ water (+ magma steam))
-        occ    (if (> tot 0.0001) 1.0 0.0)
+        occ    (if (> tot 0.000001) 1.0 0.0)
         w-xm   (nbr water -1 0 0)  w-xp  (nbr water 1 0 0)
         w-ym   (nbr water 0 -1 0)  w-yp  (nbr water 0 1 0)
         w-zm   (nbr water 0 0 -1)  w-zp  (nbr water 0 0 1)
@@ -215,9 +215,9 @@
     (next! magma (* occ magma))
     (next! steam (* occ s2))
     (next! dtemp (* occ (- tk2 295.0)))
-    (next! vx    (if (> tot 0.0001) (* (+ vx (* dt (+ (* gx buoy) (+ ax-ac vis-x)))) 0.995) (* 0.5 vx)))
-    (next! vy    (if (> tot 0.0001) (* (+ vy (* dt (+ (* gy buoy) (+ ay-ac vis-y)))) 0.995) (* 0.5 vy)))
-    (next! vz    (if (> tot 0.0001) (* (+ vz (* dt (+ (* gz buoy) (+ az-ac vis-z)))) 0.995) (* 0.5 vz)))
+    (next! vx    (if (> tot 0.000001) (* (+ vx (* dt (+ (* gx buoy) (+ ax-ac vis-x)))) 0.995) (* 0.5 vx)))
+    (next! vy    (if (> tot 0.000001) (* (+ vy (* dt (+ (* gy buoy) (+ ay-ac vis-y)))) 0.995) (* 0.5 vy)))
+    (next! vz    (if (> tot 0.000001) (* (+ vz (* dt (+ (* gz buoy) (+ az-ac vis-z)))) 0.995) (* 0.5 vz)))
     (next! ac    ac1)
     (clamp-range! vx -42.0 42.0)
     (clamp-range! vy -42.0 42.0)
@@ -311,9 +311,9 @@
   "void $NAME(uint8_t* m, uint32_t* dir, float* sb, double dt, double gx, double gy, double gz, double st, int* out_sh, int* out_w6)"
   "$DECL { tmv_parcel_post_pde_solve((TmvParcelMeta*)m, dir, sb, (float)dt, (float)gx, (float)gy, (float)gz, (float)st, out_sh, out_w6); }")
 
-(deftemplate tmv-parcel-stage-adapt-c (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float) Double (Ptr Int)] Double)
-  "double $NAME(uint8_t* m, uint32_t* dir, float* sb, double cur_vs, int* out_chg)"
-  "$DECL { return tmv_parcel_stage_adapt_scale((TmvParcelMeta*)m, dir, sb, cur_vs, out_chg); }")
+(deftemplate tmv-parcel-stage-adapt-c (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float) Double (Ptr Int) (Ptr Int)] Double)
+  "double $NAME(uint8_t* m, uint32_t* dir, float* sb, double cur_vs, int* out_chg, int* out_w6)"
+  "$DECL { return tmv_parcel_stage_adapt_scale((TmvParcelMeta*)m, dir, sb, cur_vs, out_chg, out_w6); }")
 
 (deftemplate tmv-parcel-touch-c
   (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float) Double Double Double Double
@@ -326,20 +326,20 @@
 (deftemplate tmv-parcel-stage-coalesce-c
   (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float) (Ptr Double) (Ptr Double) Double
        (Ptr Byte) (Ptr Uint32) (Ptr Float) (Ptr Double) (Ptr Double) Double
-       (Ptr Byte) (Ptr Double) (Ptr Double) (Ptr Double)] ())
+       (Ptr Byte) (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Int)] ())
   "void $NAME(uint8_t* ma, uint32_t* da, float* sa, double* pa, double* va, double vsa,
               uint8_t* mb, uint32_t* db, float* sb, double* pb, double* vb, double vsb,
-              uint8_t* mdst, double* op, double* ov, double* ovs)"
+              uint8_t* mdst, double* op, double* ov, double* ovs, int* out_w6)"
   "$DECL { tmv_parcel_stage_coalesce((const TmvParcelMeta*)ma, da, sa, pa, va, vsa,
                                      (const TmvParcelMeta*)mb, db, sb, pb, vb, vsb,
-                                     (TmvParcelMeta*)mdst, op, ov, ovs); }")
+                                     (TmvParcelMeta*)mdst, op, ov, ovs, out_w6); }")
 
 (deftemplate tmv-parcel-stage-pinchoff-c
   (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
-       (Ptr Byte) (Ptr Double) (Ptr Double)] Int)
+       (Ptr Byte) (Ptr Double) (Ptr Double) (Ptr Int)] Int)
   "int $NAME(uint8_t* mp, uint32_t* dp, uint32_t* hp, float* sp, float* dbp,
-             uint8_t* mc, double* off_c, double* vel_c)"
-  "$DECL { return tmv_parcel_stage_pinchoff((TmvParcelMeta*)mp, dp, hp, sp, dbp, (TmvParcelMeta*)mc, off_c, vel_c); }")
+             uint8_t* mc, double* off_c, double* vel_c, int* out_w6)"
+  "$DECL { return tmv_parcel_stage_pinchoff((TmvParcelMeta*)mp, dp, hp, sp, dbp, (TmvParcelMeta*)mc, off_c, vel_c, out_w6); }")
 
 (deftemplate tmv-parcel-packed-vox-c (Fn [(Ptr Uint32) (Ptr Float) Int Int Int] Uint32)
   "uint32_t $NAME(uint32_t* dir, float* sb, int x, int y, int z)"
@@ -582,22 +582,20 @@
   (defn adapt-scale! [g cur-vs]
     (let [vg      (PdeParcelGrid.vgrid g)
           chg     [0]
+          wake6   [0 0 0 0 0 0]
           new-vs  (tmv-parcel-stage-adapt-c
                     (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
                     (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))
                     (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
                     cur-vs
-                    (cinterop-i32-arr-ptr &chg))]
+                    (cinterop-i32-arr-ptr &chg)
+                    (cinterop-i32-arr-ptr &wake6))]
       (do
         (when (/= @(Array.unsafe-nth &chg 0) 0)
-          (let [bds (occupied-bounds g)
-                wx0 (max 0 (- @(Array.unsafe-nth &bds 0) 1))
-                wx1 (min 31 (+ @(Array.unsafe-nth &bds 3) 1))
-                wy0 (max 0 (- @(Array.unsafe-nth &bds 1) 1))
-                wy1 (min 31 (+ @(Array.unsafe-nth &bds 4) 1))
-                wz0 (max 0 (- @(Array.unsafe-nth &bds 2) 1))
-                wz1 (min 31 (+ @(Array.unsafe-nth &bds 5) 1))]
-            (flush-pad-box! g wx0 wx1 wy0 wy1 wz0 wz1)))
+          (flush-pad-box! g
+            @(Array.unsafe-nth &wake6 0) @(Array.unsafe-nth &wake6 1)
+            @(Array.unsafe-nth &wake6 2) @(Array.unsafe-nth &wake6 3)
+            @(Array.unsafe-nth &wake6 4) @(Array.unsafe-nth &wake6 5)))
         new-vs)))
 
   (defn total-mass [g]
@@ -655,15 +653,16 @@
           0)))
 
   (defn coalesce! [ga pos-a vel-a vs-a gb pos-b vel-b vs-b dst out7]
-    (let [pa  [@(Vector3.x pos-a) @(Vector3.y pos-a) @(Vector3.z pos-a)]
-          va  [@(Vector3.x vel-a) @(Vector3.y vel-a) @(Vector3.z vel-a)]
-          pb  [@(Vector3.x pos-b) @(Vector3.y pos-b) @(Vector3.z pos-b)]
-          vb  [@(Vector3.x vel-b) @(Vector3.y vel-b) @(Vector3.z vel-b)]
-          op  [0.0 0.0 0.0]
-          ov  [0.0 0.0 0.0]
-          ovs [vs-a]
-          vga (PdeParcelGrid.vgrid ga)
-          vgb (PdeParcelGrid.vgrid gb)]
+    (let [pa    [@(Vector3.x pos-a) @(Vector3.y pos-a) @(Vector3.z pos-a)]
+          va    [@(Vector3.x vel-a) @(Vector3.y vel-a) @(Vector3.z vel-a)]
+          pb    [@(Vector3.x pos-b) @(Vector3.y pos-b) @(Vector3.z pos-b)]
+          vb    [@(Vector3.x vel-b) @(Vector3.y vel-b) @(Vector3.z vel-b)]
+          op    [0.0 0.0 0.0]
+          ov    [0.0 0.0 0.0]
+          ovs   [vs-a]
+          wake6 [0 0 0 0 0 0]
+          vga   (PdeParcelGrid.vgrid ga)
+          vgb   (PdeParcelGrid.vgrid gb)]
       (do
         (PdeGrid.clear! (PdeParcelGrid.vgrid dst))
         (tmv-parcel-stage-coalesce-c
@@ -676,15 +675,12 @@
           (cinterop-f32-arr-ptr (PdeGrid.src-buf vgb))
           (cinterop-f64-arr-ptr &pb) (cinterop-f64-arr-ptr &vb) vs-b
           (cinterop-u8-arr-ptr (PdeParcelGrid.meta dst))
-          (cinterop-f64-arr-ptr &op) (cinterop-f64-arr-ptr &ov) (cinterop-f64-arr-ptr &ovs))
-        (let [bds (occupied-bounds dst)
-              wx0 (max 0 (- @(Array.unsafe-nth &bds 0) 1))
-              wx1 (min 31 (+ @(Array.unsafe-nth &bds 3) 1))
-              wy0 (max 0 (- @(Array.unsafe-nth &bds 1) 1))
-              wy1 (min 31 (+ @(Array.unsafe-nth &bds 4) 1))
-              wz0 (max 0 (- @(Array.unsafe-nth &bds 2) 1))
-              wz1 (min 31 (+ @(Array.unsafe-nth &bds 5) 1))]
-          (flush-pad-box! dst wx0 wx1 wy0 wy1 wz0 wz1))
+          (cinterop-f64-arr-ptr &op) (cinterop-f64-arr-ptr &ov) (cinterop-f64-arr-ptr &ovs)
+          (cinterop-i32-arr-ptr &wake6))
+        (flush-pad-box! dst
+          @(Array.unsafe-nth &wake6 0) @(Array.unsafe-nth &wake6 1)
+          @(Array.unsafe-nth &wake6 2) @(Array.unsafe-nth &wake6 3)
+          @(Array.unsafe-nth &wake6 4) @(Array.unsafe-nth &wake6 5))
         (while (> (Array.length out7) 0) (ignore (Array.pop-back! out7)))
         (Array.push-back! out7 @(Array.unsafe-nth &op 0))
         (Array.push-back! out7 @(Array.unsafe-nth &op 1))
@@ -695,32 +691,30 @@
         (Array.push-back! out7 @(Array.unsafe-nth &ovs 0)))))
 
   (defn extract-detached-droplet! [parent child-out out6]
-    (let [oc   [0.0 0.0 0.0]
-          vc   [0.0 0.0 0.0]
-          vgp  (PdeParcelGrid.vgrid parent)
-          blsp (PdeGrid.blas vgp)
-          ok   (tmv-parcel-stage-pinchoff-c
-                 (cinterop-u8-arr-ptr (PdeParcelGrid.meta parent))
-                 (cinterop-u32-arr-ptr (PyramidBlas64.dir blsp))
-                 (cinterop-u32-arr-ptr (PyramidBlas64.headers blsp))
-                 (cinterop-f32-arr-ptr (PdeGrid.src-buf vgp))
-                 (cinterop-f32-arr-ptr (PdeGrid.dst-buf vgp))
-                 (cinterop-u8-arr-ptr (PdeParcelGrid.meta child-out))
-                 (cinterop-f64-arr-ptr &oc)
-                 (cinterop-f64-arr-ptr &vc))]
+    (let [oc    [0.0 0.0 0.0]
+          vc    [0.0 0.0 0.0]
+          wake6 [0 0 0 0 0 0]
+          vgp   (PdeParcelGrid.vgrid parent)
+          blsp  (PdeGrid.blas vgp)
+          ok    (tmv-parcel-stage-pinchoff-c
+                  (cinterop-u8-arr-ptr (PdeParcelGrid.meta parent))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blsp))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blsp))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf vgp))
+                  (cinterop-f32-arr-ptr (PdeGrid.dst-buf vgp))
+                  (cinterop-u8-arr-ptr (PdeParcelGrid.meta child-out))
+                  (cinterop-f64-arr-ptr &oc)
+                  (cinterop-f64-arr-ptr &vc)
+                  (cinterop-i32-arr-ptr &wake6))]
       (if (= ok 0)
         false
         (do
           (gc-empty-bricks! (PdeParcelGrid.vgrid parent))
           (PdeGrid.clear! (PdeParcelGrid.vgrid child-out))
-          (let [bds (occupied-bounds child-out)
-                wx0 (max 0 (- @(Array.unsafe-nth &bds 0) 1))
-                wx1 (min 31 (+ @(Array.unsafe-nth &bds 3) 1))
-                wy0 (max 0 (- @(Array.unsafe-nth &bds 1) 1))
-                wy1 (min 31 (+ @(Array.unsafe-nth &bds 4) 1))
-                wz0 (max 0 (- @(Array.unsafe-nth &bds 2) 1))
-                wz1 (min 31 (+ @(Array.unsafe-nth &bds 5) 1))]
-            (flush-pad-box! child-out wx0 wx1 wy0 wy1 wz0 wz1))
+          (flush-pad-box! child-out
+            @(Array.unsafe-nth &wake6 0) @(Array.unsafe-nth &wake6 1)
+            @(Array.unsafe-nth &wake6 2) @(Array.unsafe-nth &wake6 3)
+            @(Array.unsafe-nth &wake6 4) @(Array.unsafe-nth &wake6 5))
           (while (> (Array.length out6) 0) (ignore (Array.pop-back! out6)))
           (Array.push-back! out6 @(Array.unsafe-nth &oc 0))
           (Array.push-back! out6 @(Array.unsafe-nth &oc 1))

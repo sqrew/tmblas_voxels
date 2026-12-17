@@ -323,8 +323,8 @@
                 (do
                   (set! state (Test.assert-true &state (>= coal1 1)
                     "Two bonking Water BLAS parcels detect fluid contact and coalesce into joint CoM splash BLAS!"))
-                  (set! state (Test.assert-true &state (> v-ww1 (* 0.94 v-ww0))
-                    "CoM coalescence + 24-frame pressure-projected pancake splash conserves >94% physical water volume"))))
+                  (set! state (Test.assert-true &state (> v-ww1 (* 0.995 v-ww0))
+                    "CoM coalescence + 24-frame pressure-projected pancake splash conserves >99.5% physical water volume"))))
 
               ;; Now BONK Water BLAS vs Magma BLAS (`1850 K`) in open space above!
               (let [p-bonk2 (InfinitePos.from-scaled-vec3 &(Vector3.init 28.0 52.0 -78.0) &s-mac)
@@ -445,8 +445,8 @@
                             (set! w-vol1 (+ w-vol1 (* @(Vector3.x &cm) (* fvs (* fvs fvs))))))))))
                   (set! state (Test.assert-true &state (and (> min-rw 25.0) (< max-rw 34.5))
                     "Water glob impacts & pools on outer Geode basalt wall (25m < r < 34.5m) with 0 wall phasing or core slingshot!"))
-                  (set! state (Test.assert-true &state (> w-vol1 (* 0.94 w-vol0))
-                    "Splashed & crag-forked Water streams retain >94% total physical volume after 90 frames on Geode wall!"))))
+                  (set! state (Test.assert-true &state (> w-vol1 (* 0.995 w-vol0))
+                    "Splashed & crag-forked Water streams retain >99.5% total physical volume after 90 frames on Geode wall!"))))
 
               ;; Regression check (4): Heavy 3,700 kg Water glob flying directly through a tiny ~1 kg quenched basalt pebble
               ;; bats the pebble forward and retains >80% of its forward speed instead of locking/pancaking in mid-air!
@@ -515,6 +515,32 @@
                                 (and (< spn1 25)
                                      (< (Double.abs (- vol1 vol0)) (* 0.002 vol0)))))
                       "PdeParcelGrid.adapt-scale! expands wide splash 1.26x once (<0.2% drift) & halts without runaway ballooning!")))))
+
+              ;; Regression check (5b): 120-step sliding wall-contact + CoM-recentering + deep solid intrusion
+              ;; conserves >99.9% physical water volume without solid-shift deletion or thin-sheet vanishing!
+              (let [cg   (PdeParcelGrid.new)
+                    gdn  (Vector3.init -22.0 14.0 0.0)
+                    vin  (Vector3.init -10.0 12.0 3.0)
+                    cvs  0.25]
+                (do
+                  (PdeParcelGrid.mark-solid-box! &cg 2 0 0 8 31 31)
+                  (PdeParcelGrid.stamp-sphere! &cg 14.0 14.0 16.0 3.5 PDE_PARCEL_WATER 300.0 &vin)
+                  (let [cvol0 (* (PdeParcelGrid.total-mass &cg) (* cvs (* cvs cvs)))]
+                    (do
+                      (for [cs 0 120]
+                        (do
+                          (PdeParcelGrid.clear-solids! &cg)
+                          ;; Re-project rough stepped basalt floor + 6-voxel-deep intruding boulder every frame across CoM shifts!
+                          (PdeParcelGrid.mark-solid-box! &cg 2 0 0 8 31 31)
+                          (when (= (Int.mod cs 30) 15)
+                            (PdeParcelGrid.mark-solid-box! &cg 9 11 11 15 19 19))
+                          (ignore (PdeParcelGrid.step! &cg 0.016 &gdn 24.0))
+                          (set! cvs (PdeParcelGrid.adapt-scale! &cg cvs))))
+                      (let [cvol1 (* (PdeParcelGrid.total-mass &cg) (* cvs (* cvs cvs)))]
+                        (set! state (Test.assert-true &state
+                          (and (< (Double.abs (- cvol1 cvol0)) (* 0.001 cvol0))
+                               (< cvs 0.35))
+                          "120-step wall-sliding CoM shifts + deep 6-cell boulder ejection conserve >99.9% water volume & prevent thin-puddle dilution!")))))))
 
               ;; Regression check (6): Hybrid Coarse-Core + Fine-Boundary `PdeParcelGrid` (`4x4x4` Leaf Bricks)
               ;; & `K`-wand radial acoustic shockwave (`0.000` conjured water, dynamic calm->fine promotion)!
@@ -2880,7 +2906,42 @@
                                 (and (> jet-vz-max 15.0)
                                      (and puff-latched?
                                           (> n-vols-1 1)))))
-                      "3D Kelvin vortex ring wakes sleeping SS13 Plasma cloud, punches central Biot-Savart bore, rolls gas into torus, & sheds emerging ring!"))))))))
+                      "3D Kelvin vortex ring wakes sleeping SS13 Plasma cloud, punches central Biot-Savart bore, rolls gas into torus, & sheds emerging ring!")))))))
+
+          ;; 24A. Smooth Sub-Voxel `BlasVoxel` `sdf_q8` -> `carp-pde` Cut-Cell Sync across `TmvAcousticPde` & `AtmosVolume`!
+          (let [sd-sc    (GeodeScene.build)
+                pm       @(GeodeScene.pock-macro &sd-sc)
+                ac-pg    (GeodeScene.pde-grid &sd-sc)
+                ac-fold  (PdeGrid.folded-brick-count ac-pg)
+                ac-part  0
+                c-geode  (Vector3.init 0.0 0.0 0.0)
+                avi-g    (GeodeScene.find-or-create-fireball-atmos! &sd-sc pm &c-geode 1.0)
+                at-part  0]
+            (do
+              (for [vz 8 56]
+                (for [vy 8 56]
+                  (for [vx 8 56]
+                    (let [cv (PdeGrid.cut-volume ac-pg vx vy vz)]
+                      (when (and (> cv 0.16) (< cv 0.98))
+                        (set! ac-part (+ ac-part 1)))))))
+              (GeodeScene.sync-atmos-vol-solids! &sd-sc avi-g)
+              (let [atm-g (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &sd-sc) avi-g))
+                    at-pg (PdeAtmosGrid.pgrid atm-g)]
+                (do
+                  (for [vz 2 30]
+                    (for [vy 2 30]
+                      (for [vx 2 30]
+                        (let [cv (PdeGrid.cut-volume at-pg vx vy vz)]
+                          (when (and (> cv 0.16) (< cv 0.98))
+                            (set! at-part (+ at-part 1)))))))
+                  (ignore (PdeAtmosGrid.detonate-fireball! atm-g 16.0 16.0 16.0 4.0 240.0 1800.0 95.0 true))
+                  (ignore (PdeAtmosGrid.step! atm-g 0.016 true))
+                  (set! state (Test.assert-true &state
+                    (and (> ac-fold 0)
+                         (and (> ac-part 50)
+                              (and (> at-part 30)
+                                   (> (PdeAtmosGrid.max-pres-kpa atm-g) 10.0))))
+                    "BlasVoxel sdf_q8 populates smooth sub-voxel cut-cells (0.16 < beta < 0.98) + FOLD_BIT interior rock across TmvAcousticPde & TmvAtmosPde!")))))))
 
       (Test.print-test-results &state)
       (if (> @(Test.State.failed &state) 0) 1 0))))

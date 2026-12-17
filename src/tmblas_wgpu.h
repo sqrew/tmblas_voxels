@@ -874,7 +874,7 @@ static int tmv_pde_acou_harvest(
 
 static void tmv_pde_acou_queue_step(
     TmvGPU* g,
-    const uint32_t* dir, const uint32_t* hdr, const uint8_t* mat_pool, const uint32_t* src_f16,
+    const uint32_t* dir, const uint32_t* hdr, const uint8_t* mat_pool, const uint8_t* sdf_pool, const uint32_t* src_f16,
     const float* mat_lut, const float* fold_pal, const float* solid_amb,
     int wall_mode, double cell_h, double wake_eps, double fold_eps,
     const double* params3, double total_dt, int max_sub,
@@ -883,7 +883,7 @@ static void tmv_pde_acou_queue_step(
     if (!g || !g->pde.ready || total_dt <= 1.0e-7) return;
     double c2      = (params3 && params3[0] > 1.0e-4) ? params3[0] : 1.48;
     double s_max   = 1.7320508 * sqrt(c2);
-    double dt_safe = (0.55 * fmax(1.0e-4, cell_h)) / fmax(1.0e-4, s_max);
+    double dt_safe = (0.44 * fmax(1.0e-4, cell_h)) / fmax(1.0e-4, s_max);
     int m_sub      = (max_sub < 1) ? 1 : ((max_sub > 8) ? 8 : max_sub);
     int n_need     = (int)ceil(total_dt / fmax(1.0e-9, dt_safe));
     if (n_need < 1) n_need = 1;
@@ -891,7 +891,7 @@ static void tmv_pde_acou_queue_step(
     double dt_sub  = (n_need <= m_sub) ? (total_dt / (double)n_sub) : fmin(total_dt, dt_safe);
 
     cpde_async_session_queue_substeps(
-        &g->pde.acou, g->ctx->queue, dir, hdr, mat_pool, src_f16,
+        &g->pde.acou, g->ctx->queue, dir, hdr, mat_pool, sdf_pool, src_f16,
         mat_lut, fold_pal, solid_amb, wall_mode, cell_h, wake_eps, fold_eps, 0,
         params3, 3, dt_sub, n_sub, unf_slots, n_unf, 0, epoch);
 }
@@ -1000,7 +1000,7 @@ static int tmv_pde_atmos_harvest(
 
 static void tmv_pde_atmos_queue_step(
     TmvGPU* g, int slot, int epoch,
-    const uint32_t* dir, const uint32_t* hdr, const uint8_t* mat_pool, const float* src_f32,
+    const uint32_t* dir, const uint32_t* hdr, const uint8_t* mat_pool, const uint8_t* sdf_pool, const float* src_f32,
     const float* mat_lut, double cs, int vrim_mode,
     double peak_pres_kpa, double peak_temp_k, double peak_spd, double peak_arc,
     double total_dt, int max_sub,
@@ -1012,7 +1012,7 @@ static void tmv_pde_atmos_queue_step(
 
     int do_step = (!pack_only && total_dt > 1.0e-7) ? 1 : 0;
     int na = cpde_async_session_sync_inputs(
-        &as->core, g->ctx->queue, dir, hdr, mat_pool, src_f32, unf_slots, n_unf, 0, do_step);
+        &as->core, g->ctx->queue, dir, hdr, mat_pool, sdf_pool, src_f32, unf_slots, n_unf, 0, do_step);
 
     if (total_dt > 1.0e-7 && peak_arc > 0.001) {
         float dmul = expf(-7.2f * (float)fmin(0.05, fmax(0.0, total_dt)));
@@ -1027,7 +1027,7 @@ static void tmv_pde_atmos_queue_step(
         double u_max   = fmax(22.0, 0.06 * fabs(peak_spd));
         double s_adv   = 3.0 * u_max + 6.0 * 0.55;
         double s_ac    = 3.0 * sqrt(fmax(0.0, 0.06 * 35.7 * 8.3144626 * eff_tk));
-        double dt_safe = 0.82 / fmax(1.0, fmax(s_adv, s_ac));
+        double dt_safe = 0.78 / fmax(1.0, fmax(s_adv, s_ac));
         int m_sub      = (max_sub < 2) ? 2 : ((max_sub > 14) ? 14 : ((max_sub + 1) & ~1));
         int n_need     = (int)ceil(total_dt / fmax(1.0e-9, dt_safe));
         if (n_need < 2) n_need = 2;
@@ -1078,7 +1078,7 @@ static int tmv_pde_solid_harvest(
 
 static void tmv_pde_solid_queue_step(
     TmvGPU* g, int slot, int epoch,
-    const uint32_t* dir, const uint32_t* hdr, const uint8_t* mat_pool, const uint32_t* src_f16,
+    const uint32_t* dir, const uint32_t* hdr, const uint8_t* mat_pool, const uint8_t* sdf_pool, const uint32_t* src_f16,
     const float* mat_lut, const float* fold_pal, const float* solid_amb,
     int wall_mode, double cell_h, double wake_eps, double fold_eps,
     const double* params8, double total_dt, int max_sub,
@@ -1096,7 +1096,7 @@ static void tmv_pde_solid_queue_step(
     double dt_sub  = (n_need <= m_sub) ? (total_dt / (double)n_sub) : fmin(total_dt, dt_safe);
 
     cpde_async_session_queue_substeps(
-        &g->pde.solid[slot], g->ctx->queue, dir, hdr, mat_pool, src_f16,
+        &g->pde.solid[slot], g->ctx->queue, dir, hdr, mat_pool, sdf_pool, src_f16,
         mat_lut, fold_pal, solid_amb, wall_mode, cell_h, wake_eps, fold_eps, 0,
         params8, 8, dt_sub, n_sub, unf_slots, n_unf, cpu_dirty, epoch);
 }

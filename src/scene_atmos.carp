@@ -404,6 +404,7 @@
                                     (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
                                     (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
                                     (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                    (cinterop-u8-arr-ptr (PdeAtmosGrid.next-sdf atm))
                                     1 30 1 30 1 30
                                     1 0 thr-v (cinterop-f64-arr-ptr &aff12)))))))))
 
@@ -432,12 +433,12 @@
                                         dc-av (if host?
                                                 (Vector3.init 0.0 0.0 0.0)
                                                 (Quaternion.rotate &ivrot &(Vector3.sub &dgpos &vpos)))
-                                        gx0   (if host? 1  (max 1  (Double.to-int (Double.floor (+ (/ (- @(Vector3.x &dc-av) hd) cs) 16.0)))))
-                                        gx1   (if host? 30 (min 30 (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.x &dc-av) hd) cs) 16.0)))))
-                                        gy0   (if host? 1  (max 1  (Double.to-int (Double.floor (+ (/ (- @(Vector3.y &dc-av) hd) cs) 16.0)))))
-                                        gy1   (if host? 30 (min 30 (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.y &dc-av) hd) cs) 16.0)))))
-                                        gz0   (if host? 1  (max 1  (Double.to-int (Double.floor (+ (/ (- @(Vector3.z &dc-av) hd) cs) 16.0)))))
-                                        gz1   (if host? 30 (min 30 (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.z &dc-av) hd) cs) 16.0)))))
+                                        gx0   (if host? 1  (max 1  (- (Double.to-int (Double.floor (+ (/ (- @(Vector3.x &dc-av) hd) cs) 16.0))) 1)))
+                                        gx1   (if host? 30 (min 30 (+ (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.x &dc-av) hd) cs) 16.0))) 1)))
+                                        gy0   (if host? 1  (max 1  (- (Double.to-int (Double.floor (+ (/ (- @(Vector3.y &dc-av) hd) cs) 16.0))) 1)))
+                                        gy1   (if host? 30 (min 30 (+ (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.y &dc-av) hd) cs) 16.0))) 1)))
+                                        gz0   (if host? 1  (max 1  (- (Double.to-int (Double.floor (+ (/ (- @(Vector3.z &dc-av) hd) cs) 16.0))) 1)))
+                                        gz1   (if host? 30 (min 30 (+ (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.z &dc-av) hd) cs) 16.0))) 1)))
                                         stp-d (* cs inv-d)
                                         dloc0 (if host?
                                                 (Vector3.copy &v0-av)
@@ -474,6 +475,7 @@
                                         (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
                                         (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
                                         (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                        (cinterop-u8-arr-ptr (PdeAtmosGrid.next-sdf atm))
                                         gx0 gx1 gy0 gy1 gz0 gz1
                                         2 (+ di 1) thr-d (cinterop-f64-arr-ptr &aff12)))))))))))))
 

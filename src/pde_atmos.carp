@@ -134,14 +134,14 @@
   (step-pde! 1))
 
 (deftemplate tmv-patm-extract-bmask-c
-  (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) Int Int Int (Ptr Int)] ())
-  "void $NAME(uint8_t* ps, uint8_t* ns, uint8_t* nm, uint32_t* dir, uint32_t* hdr, float* sf, int bx, int by, int bz, int* out4)"
-  "$DECL { tmv_patm_extract_brick_mask_c(ps, ns, nm, dir, hdr, sf, bx, by, bz, out4); }")
+  (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) Int Int Int (Ptr Int)] ())
+  "void $NAME(uint8_t* ps, uint8_t* ns, uint8_t* nm, uint8_t* nsdf, uint32_t* dir, uint32_t* hdr, float* sf, int bx, int by, int bz, int* out5)"
+  "$DECL { tmv_patm_extract_brick_mask_c(ps, ns, nm, nsdf, dir, hdr, sf, bx, by, bz, out5); }")
 
 (deftemplate tmv-patm-sync-bmats-c
-  (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte) Int Int Int Int] ())
-  "void $NAME(uint8_t* mp, uint8_t* ns, uint8_t* nm, int pid, int bx, int by, int bz)"
-  "$DECL { tmv_patm_sync_brick_mats_c(mp, ns, nm, pid, bx, by, bz); }")
+  (Fn [(Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Byte) Int Int Int Int] ())
+  "void $NAME(uint32_t* hdr, uint8_t* mp, uint8_t* sp, uint8_t* ns, uint8_t* nm, uint8_t* nsdf, int pid, int bx, int by, int bz)"
+  "$DECL { tmv_patm_sync_brick_mats_c(hdr, mp, sp, ns, nm, nsdf, pid, bx, by, bz); }")
 
 (deftemplate tmv-patm-bfs-c
   (Fn [(Ptr Byte) (Ptr Byte) (Ptr Int) Int Int Int Double] Int)
@@ -149,9 +149,9 @@
   "$DECL { return tmv_patm_bfs_cavity_c(sol, vis, q, sx, sy, sz, mr); }")
 
 (deftemplate tmv-patm-post-step-c
-  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Int) Int (Ptr Byte) Double Int (Ptr Float) (Ptr Float) (Ptr Double)] ())
-  "void $NAME(uint32_t* dir, uint32_t* hdr, float* bf, int* act, int na, uint8_t* own, double cs, int vrim, float* df, float* dtq, double* st5)"
-  "$DECL { tmv_patm_post_step_c(dir, hdr, bf, act, na, own, cs, vrim, df, dtq, st5); }")
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Int) Int (Ptr Byte) Double Int (Ptr Float) (Ptr Float) (Ptr Double)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* sp, int* act, int na, uint8_t* own, double cs, int vrim, float* df, float* dtq, double* st5)"
+  "$DECL { tmv_patm_post_step_c(dir, hdr, bf, sp, act, na, own, cs, vrim, df, dtq, st5); }")
 
 (deftemplate tmv-patm-scan-stats-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Double)] ())
@@ -267,14 +267,14 @@
 
 (deftemplate tmv-patm-raster-blas-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int
-       (Ptr Byte) (Ptr Byte) (Ptr Byte)
+       (Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Byte)
        Int Int Int Int Int Int
        Int Int Double (Ptr Double)] ())
   "void $NAME(uint32_t* dir, uint32_t* hdr, uint32_t* pool, int dm, int bdm,
-              uint8_t* ns, uint8_t* dw, uint8_t* nm,
+              uint8_t* ns, uint8_t* dw, uint8_t* nm, uint8_t* nsdf,
               int x0, int x1, int y0, int y1, int z0, int z1,
               int sk, int own, double thr, double* aff12)"
-  "$DECL { tmv_patm_raster_blas_c(dir, hdr, pool, dm, bdm, ns, dw, nm, x0, x1, y0, y1, z0, z1, sk, own, thr, aff12); }")
+  "$DECL { tmv_patm_raster_blas_c(dir, hdr, pool, dm, bdm, ns, dw, nm, nsdf, x0, x1, y0, y1, z0, z1, sk, own, thr, aff12); }")
 
 (deftemplate tmv-patm-couple-hot-blas-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int
@@ -322,6 +322,7 @@
   prev-solid   (Array Byte)
   next-solid   (Array Byte)
   next-mat     (Array Byte)
+  next-sdf     (Array Byte)
   dyn-owner    (Array Byte)
   vis-scratch  (Array Byte)
   bfs-queue    (Array Int)
@@ -359,6 +360,7 @@
         (configure-lut! &eg)
         (PdeAtmosGrid.init
           pg eg c0 false 0 false true true true false 0.0 2.7 0.0 0.0 1 [-1 -1 -1]
+          (Array.replicate 32768 &zb)
           (Array.replicate 32768 &zb)
           (Array.replicate 32768 &zb)
           (Array.replicate 32768 &zb)
@@ -409,6 +411,7 @@
         (tmv-patm-zero-u8!  (cinterop-u8-arr-ptr  (PdeAtmosGrid.prev-solid atm))  32768)
         (tmv-patm-zero-u8!  (cinterop-u8-arr-ptr  (PdeAtmosGrid.next-solid atm))  32768)
         (tmv-patm-zero-u8!  (cinterop-u8-arr-ptr  (PdeAtmosGrid.next-mat atm))    32768)
+        (tmv-patm-zero-u8!  (cinterop-u8-arr-ptr  (PdeAtmosGrid.next-sdf atm))    32768)
         (tmv-patm-zero-u8!  (cinterop-u8-arr-ptr  (PdeAtmosGrid.dyn-owner atm))   32768)
         (tmv-patm-zero-f32! (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-force atm))   192)
         (tmv-patm-zero-f32! (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-torque atm))  192)
@@ -448,6 +451,7 @@
     (do
       (tmv-patm-zero-u8! (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm)) 32768)
       (tmv-patm-zero-u8! (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))   32768)
+      (tmv-patm-zero-u8! (cinterop-u8-arr-ptr (PdeAtmosGrid.next-sdf atm))   32768)
       (tmv-patm-zero-u8! (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))  32768)))
 
   (defn set-solid-cell-mat! [atm x y z kind dyn-own mat-id]
@@ -455,16 +459,17 @@
       (let [id (+ (* (+ (* z 32) y) 32) x)]
         (do
           (Array.aset! (PdeAtmosGrid.next-solid atm) id (Byte.from-int kind))
+          (Array.aset! (PdeAtmosGrid.next-sdf atm)   id (Byte.from-int 0))
           (Array.aset! (PdeAtmosGrid.dyn-owner atm)  id (Byte.from-int dyn-own))
           (Array.aset! (PdeAtmosGrid.next-mat atm)   id
             (Byte.from-int (if (/= kind 0) (Int.bit-and mat-id 255) 0)))))))
 
-  ;; Sync `32^3` obstacle bitmasks into `PdeGrid` via `PdeGrid.set-brick-solid-mask!` (`FOLD_BIT` on 100%-solid bricks!)
+  ;; Sync `32^3` obstacle bitmasks & smooth sub-voxel `sdf_q8` into `PdeGrid` (`FOLD_BIT` on 100%-solid bricks!)
   ;; while preserving all open-cell gas channels & automatically waking on hull breaches!
   (defn finalize-solids! [atm]
     (let [pg    (PdeAtmosGrid.pgrid atm)
           blas  (PdeGrid.blas pg)
-          info4 [0 0 1 0]
+          info5 [0 0 1 0 0]
           ff    (Uint32.from-long 4294967295l)
           uz    (Uint32.from-long 0l)
           woke? false]
@@ -477,15 +482,17 @@
                   (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
                   (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
                   (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                  (cinterop-u8-arr-ptr (PdeAtmosGrid.next-sdf atm))
                   (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
                   (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
                   (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
                   bx by bz
-                  (cinterop-i32-arr-ptr &info4))
-                (let [lo32 (cinterop-i2u @(Array.unsafe-nth &info4 0))
-                      hi32 (cinterop-i2u @(Array.unsafe-nth &info4 1))
-                      mcod @(Array.unsafe-nth &info4 2)
-                      bwk  @(Array.unsafe-nth &info4 3)
+                  (cinterop-i32-arr-ptr &info5))
+                (let [lo32 (cinterop-i2u @(Array.unsafe-nth &info5 0))
+                      hi32 (cinterop-i2u @(Array.unsafe-nth &info5 1))
+                      mcod @(Array.unsafe-nth &info5 2)
+                      bwk  @(Array.unsafe-nth &info5 3)
+                      hsdf @(Array.unsafe-nth &info5 4)
                       mabs (Int.abs mcod)]
                   (do
                     (when (> bwk 0) (set! woke? true))
@@ -493,7 +500,7 @@
                       ;; 100%-solid uniform-material brick -> fold inline into `FOLD_BIT` (`0` RingPool slots!)
                       (PdeGrid.set-brick-solid-mask! pg bx by bz ff ff mabs)
                       (do
-                        ;; Partial cut-cell brick (or mixed-material solid brick like Gold thermal pin in Basalt wall!)
+                        ;; Partial cut-cell brick, open narrowband SDF air-halo brick, or mixed-material solid brick!
                         (if (and (Uint32.= lo32 ff) (Uint32.= hi32 ff))
                           ;; Force unfolded so mixed per-voxel materials (`Gold` vs `Basalt`) stay distinct in `mat-pool`!
                           (let [bi0  (PyramidBlas64.brick-index blas bx by bz)
@@ -513,19 +520,26 @@
                                   (Array.aset! hdr (+ hb 4) uz)
                                   (Array.aset! hdr (+ hb 5) uz)
                                   (tmv-patm-sync-bmats-c
+                                    (cinterop-u32-arr-ptr hdr)
                                     (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
+                                    (cinterop-u8-arr-ptr (PdeGrid.sdf-pool pg))
                                     (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
                                     (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                    (cinterop-u8-arr-ptr (PdeAtmosGrid.next-sdf atm))
                                     pid bx by bz)))))
                           (do
+                            (ignore hsdf)
                             (PdeGrid.set-brick-solid-mask! pg bx by bz lo32 hi32 mabs)
                             (let [bi (PyramidBlas64.brick-index blas bx by bz)
                                   sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
                               (when (and (not (Uint32.= sl uz)) (not (cblas-fold? sl)))
                                 (tmv-patm-sync-bmats-c
+                                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
                                   (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
+                                  (cinterop-u8-arr-ptr (PdeGrid.sdf-pool pg))
                                   (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
                                   (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                  (cinterop-u8-arr-ptr (PdeAtmosGrid.next-sdf atm))
                                   (cblas-payload-int sl) bx by bz)))))))))))))
         (tmv-patm-copy-u8!
           (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
@@ -1178,6 +1192,7 @@
                   (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
                   (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
                   (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                  (cinterop-u8-arr-ptr (PdeGrid.sdf-pool pg))
                   (cinterop-i32-arr-ptr &act) na
                   (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
                   @(PdeAtmosGrid.cs atm)

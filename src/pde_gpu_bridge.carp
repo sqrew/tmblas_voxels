@@ -27,7 +27,7 @@
 
 (register tmv-pde-acou-queue-step
   (Fn [(Ptr TmvGPU)
-       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Uint32)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Uint32)
        (Ptr Float) (Ptr Float) (Ptr Float)
        Int Double Double Double
        (Ptr Double) Double Int
@@ -55,7 +55,7 @@
 
 (register tmv-pde-atmos-queue-step
   (Fn [(Ptr TmvGPU) Int Int
-       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Float)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Float)
        (Ptr Float) Double Int
        Double Double Double Double
        Double Int
@@ -74,7 +74,7 @@
 
 (register tmv-pde-solid-queue-step
   (Fn [(Ptr TmvGPU) Int Int
-       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Uint32)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Uint32)
        (Ptr Float) (Ptr Float) (Ptr Float)
        Int Double Double Double
        (Ptr Double) Double Int
@@ -254,6 +254,7 @@
                   (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
                   (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
                   (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
+                  (cinterop-u8-arr-ptr (PdeGrid.sdf-pool pg))
                   (cinterop-u32-arr-ptr (PdeGrid.src-f16 pg))
                   (cinterop-f32-arr-ptr (PdeGrid.mat-lut pg))
                   (cinterop-f32-arr-ptr (PdeGrid.fold-pal pg))
@@ -309,6 +310,7 @@
                       (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
                       (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
                       (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
+                      (cinterop-u8-arr-ptr (PdeGrid.sdf-pool pg))
                       (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
                       (cinterop-f32-arr-ptr (PdeGrid.mat-lut pg))
                       @(PdeAtmosGrid.cs atm)
@@ -354,6 +356,7 @@
                       (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
                       (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
                       (cinterop-u8-arr-ptr (PdeGrid.mat-pool sg))
+                      (cinterop-u8-arr-ptr (PdeGrid.sdf-pool sg))
                       (cinterop-u32-arr-ptr (PdeGrid.src-f16 sg))
                       (cinterop-f32-arr-ptr (PdeGrid.mat-lut sg))
                       (cinterop-f32-arr-ptr (PdeGrid.fold-pal sg))
