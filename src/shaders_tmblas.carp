@@ -31,6 +31,8 @@ struct TmvUniforms {
     params1: vec4<f32>, // x = ao_strength, y = log10_scale, z = g_const_cam, w = locked_flag
     sun_dir: vec4<f32>, // xyz = directional key light, w = sdf_smooth_flag
     params2: vec4<f32>, // x = f32(num_cwbvh_nodes), y = cone_tan, z = f32(num_dag_nodes), w = taylor_half_span
+    gas_cnt: vec4<u32>, // x = num_gas_32, y = num_vol_32_or_64, zw = reserved
+    gas_ids: array<vec4<u32>, 6>, // Active `tlas_insts` indices (`0..x-1`: `TMV_LAYER_GAS`, `x..y-1`: `TMV_LAYER_STEAM`)
 }
 
 struct BlasTopoGPU {
@@ -587,10 +589,15 @@ fn tmv_march_instance(
                     continue;
                 }
             } else {
-                let pid  = slot & CBLAS_PAYLOAD30;
-                let hdr  = pool_hdrs[pid];
-                let lbit = u32((vx & 3) | ((vy & 3) << 2) | ((vz & 3) << 4));
-                if (cblas_test_u64(vec2<u32>(hdr.occ_lo, hdr.occ_hi), lbit)) {
+                let pid = slot & CBLAS_PAYLOAD30;
+                let hdr = pool_hdrs[pid];
+                let occ = vec2<u32>(hdr.occ_lo, hdr.occ_hi);
+                if ((occ.x | occ.y) == 0u || (!sdf_on && (hdr.solid_lo | hdr.solid_hi) == 0u)) {
+                    has_prev = false;
+                    skip = 4;
+                } else {
+                    let lbit = u32((vx & 3) | ((vy & 3) << 2) | ((vz & 3) << 4));
+                    if (cblas_test_u64(occ, lbit)) {
                     let raw = pool_cells[pid * 64u + lbit];
                     let ph  = cblas_voxel_phase(raw);
                     if (ph == 2u) {
@@ -647,9 +654,10 @@ fn tmv_march_instance(
                         tv       = tv + max(0.15, d * 0.86);
                         continue;
                     }
-                } else {
-                    has_prev = false;
-                    skip = 1;
+                    } else {
+                        has_prev = false;
+                        skip = 1;
+                    }
                 }
             }
         }
@@ -1136,39 +1144,18 @@ fn tmv_read_gas_cell(blas_id: u32, is_fluid_layer: bool, ix: i32, iy: i32, iz: i
     return tmv_decode_gas_voxel(raw, is_fluid_layer);
 }
 
-fn tmv_sample_gas_trilinear(blas_id: u32, is_fluid_layer: bool, q_grid: vec3<f32>) -> AtmosSamp {
-    let q  = clamp(q_grid - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(31.0));
-    let i0 = min(vec3<i32>(floor(q)), vec3<i32>(30));
-    let v0 = i0 + vec3<i32>(16);
-
-    // Sparse `4x4x4` brick + `FOLD_BIT` fast path (`75%` of queries lie inside 1 brick -> `0` RingPool reads on empty/folded bricks!)
-    if ((v0.x & 3) < 3 && (v0.y & 3) < 3 && (v0.z & 3) < 3) {
-        let bx   = u32(v0.x >> 2);
-        let by   = u32(v0.y >> 2);
-        let bz   = u32(v0.z >> 2);
-        let slot = blas_topos[blas_id].dir[(bz * 16u + by) * 16u + bx];
-        if (slot == 0u) {
-            return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0);
-        }
-        if ((slot & CBLAS_FOLD_BIT) != 0u) {
-            return tmv_decode_gas_voxel(slot & CBLAS_PAYLOAD30, is_fluid_layer);
-        }
-        let pid = slot & CBLAS_PAYLOAD30;
-        let hdr = pool_hdrs[pid];
-        if ((hdr.occ_lo | hdr.occ_hi) == 0u) {
-            return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0);
-        }
+fn tmv_gas_cell_from_brick(occ: vec2<u32>, is_fluid_layer: bool, cell_base: u32, lbit: u32) -> AtmosSamp {
+    if (!cblas_test_u64(occ, lbit)) {
+        return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0);
     }
+    return tmv_decode_gas_voxel(pool_cells[cell_base + lbit], is_fluid_layer);
+}
 
-    let f    = clamp(q - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
-    let c000 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x,     i0.y,     i0.z);
-    let c100 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x + 1, i0.y,     i0.z);
-    let c010 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x,     i0.y + 1, i0.z);
-    let c110 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x + 1, i0.y + 1, i0.z);
-    let c001 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x,     i0.y,     i0.z + 1);
-    let c101 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x + 1, i0.y,     i0.z + 1);
-    let c011 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x,     i0.y + 1, i0.z + 1);
-    let c111 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x + 1, i0.y + 1, i0.z + 1);
+fn tmv_trilinear_mix_gas(
+    c000: AtmosSamp, c100: AtmosSamp, c010: AtmosSamp, c110: AtmosSamp,
+    c001: AtmosSamp, c101: AtmosSamp, c011: AtmosSamp, c111: AtmosSamp,
+    f: vec3<f32>
+) -> AtmosSamp {
     // Activity-weighted intensive `tkel` prevents `2.7 K` vacuum cells from chilling fireball & steam rims!
     let w000 = max(c000.pkpa + (c000.soot + c000.vapor + c000.arc) * 14.0, 1.0e-5);
     let w100 = max(c100.pkpa + (c100.soot + c100.vapor + c100.arc) * 14.0, 1.0e-5);
@@ -1191,6 +1178,74 @@ fn tmv_sample_gas_trilinear(blas_id: u32, is_fluid_layer: bool, q_grid: vec3<f32
     let wm   = mix(mix(mix(w000, w100, f.x), mix(w010, w110, f.x), f.y),
                    mix(mix(w001, w101, f.x), mix(w011, w111, f.x), f.y), f.z);
     return AtmosSamp(am.x, am.y / max(wm, 1.0e-5), am.z, am.w, bm.x, bm.y);
+}
+
+fn tmv_sample_gas_trilinear(blas_id: u32, is_fluid_layer: bool, q_grid: vec3<f32>) -> AtmosSamp {
+    let q  = clamp(q_grid - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(31.0));
+    let i0 = min(vec3<i32>(floor(q)), vec3<i32>(30));
+    let v0 = i0 + vec3<i32>(16);
+
+    // 1. Hierarchical `16^3` `s1_occ` macro-block skip (`82%` of all trilinear queries lie inside 1 `s1` quadrant!)
+    let same_s1 = (v0.x != 31) && (v0.y != 31) && (v0.z != 31);
+    var s1m     = vec2<u32>(0xFFFFFFFFu, 0xFFFFFFFFu);
+    if (same_s1) {
+        let s1i = u32(((v0.z >> 4) * 4 + (v0.y >> 4)) * 4 + (v0.x >> 4));
+        s1m     = blas_topos[blas_id].s1_occ[s1i];
+        if ((s1m.x | s1m.y) == 0u) {
+            return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0);
+        }
+    }
+
+    let f = clamp(q - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // 2. Intra-brick `4x4x4` fast path (`1` dir + `1` header read instead of `8 + 8`, and `0` RingPool reads on empty/folded bricks!)
+    if ((v0.x & 3) < 3 && (v0.y & 3) < 3 && (v0.z & 3) < 3) {
+        let bx  = u32(v0.x >> 2);
+        let by  = u32(v0.y >> 2);
+        let bz  = u32(v0.z >> 2);
+        let s1b = (bx & 3u) | ((by & 3u) << 2u) | ((bz & 3u) << 4u);
+        if (same_s1 && !cblas_test_u64(s1m, s1b)) {
+            return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0);
+        }
+        let slot = blas_topos[blas_id].dir[(bz * 16u + by) * 16u + bx];
+        if (slot == 0u) {
+            return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0);
+        }
+        if ((slot & CBLAS_FOLD_BIT) != 0u) {
+            return tmv_decode_gas_voxel(slot & CBLAS_PAYLOAD30, is_fluid_layer);
+        }
+        let pid = slot & CBLAS_PAYLOAD30;
+        let hdr = pool_hdrs[pid];
+        let occ = vec2<u32>(hdr.occ_lo, hdr.occ_hi);
+        if ((occ.x | occ.y) == 0u) {
+            return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0);
+        }
+        let cb = pid * 64u;
+        let b0 = u32((v0.x & 3) | ((v0.y & 3) << 2) | ((v0.z & 3) << 4));
+        return tmv_trilinear_mix_gas(
+            tmv_gas_cell_from_brick(occ, is_fluid_layer, cb, b0),
+            tmv_gas_cell_from_brick(occ, is_fluid_layer, cb, b0 + 1u),
+            tmv_gas_cell_from_brick(occ, is_fluid_layer, cb, b0 + 4u),
+            tmv_gas_cell_from_brick(occ, is_fluid_layer, cb, b0 + 5u),
+            tmv_gas_cell_from_brick(occ, is_fluid_layer, cb, b0 + 16u),
+            tmv_gas_cell_from_brick(occ, is_fluid_layer, cb, b0 + 17u),
+            tmv_gas_cell_from_brick(occ, is_fluid_layer, cb, b0 + 20u),
+            tmv_gas_cell_from_brick(occ, is_fluid_layer, cb, b0 + 21u),
+            f
+        );
+    }
+
+    return tmv_trilinear_mix_gas(
+        tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x,     i0.y,     i0.z),
+        tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x + 1, i0.y,     i0.z),
+        tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x,     i0.y + 1, i0.z),
+        tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x + 1, i0.y + 1, i0.z),
+        tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x,     i0.y,     i0.z + 1),
+        tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x + 1, i0.y,     i0.z + 1),
+        tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x,     i0.y + 1, i0.z + 1),
+        tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x + 1, i0.y + 1, i0.z + 1),
+        f
+    );
 }
 
 // Evaluate single-step volumetric optical depth increment `d_tau = out.w` and weighted radiance `d_tau * col = out.xyz`
@@ -1368,36 +1423,31 @@ fn tmv_eval_gas_blas_step(
     return vec4<f32>(0.0);
 }
 
-// Unified `80-Byte` `CWBVH8` Front-to-Back Priority-Stack Gas Segment Collector (`layer_msk`: `32u = Gas`, `48u = Gas + Boiling Froth`)
-fn tmv_collect_gas_cwbvh(
+fn tmv_gas_inst_id(slot: u32) -> u32 {
+    let v = u.gas_ids[slot >> 2u];
+    let c = slot & 3u;
+    return select(select(v.x, v.y, c == 1u), select(v.z, v.w, c == 3u), c >= 2u);
+}
+
+// Single-Pass `O(k)` Front-to-Back Gas/Steam Segment Collector (`0` `CWBVH8` rock/shard tree walks; `1`-compare early-out in clear air!)
+fn tmv_collect_gas_segments(
     ro_cam:    vec3<f32>,
     rd_cam:    vec3<f32>,
     max_t_cam: f32,
-    layer_msk: u32,
+    count:     u32,
     hit_insts: ptr<function, array<u32, 12>>,
     hit_tent:  ptr<function, array<f32, 12>>,
     hit_text:  ptr<function, array<f32, 12>>
 ) -> u32 {
-    let n_inst  = u32(u.params0.x);
-    let num_bvh = u32(u.params2.x);
-    if (n_inst == 0u || num_bvh == 0u) { return 0u; }
+    let n_vol = min(count, 24u);
+    if (n_vol == 0u) { return 0u; }
+    let n_inst = u32(u.params0.x);
 
-    let inv_d = ctlas_cwbvh8_inv_dir(rd_cam);
-    var stack_id: array<u32, 24>;
-    var stack_t:  array<f32, 24>;
-    var sp:       u32 = 0u;
-    var leaf_id:  u32 = 0u;
-    var leaf_tn:  f32 = 0.0;
-    ctlas_cwbvh8_init_stack(&stack_id, &stack_t, &sp, num_bvh);
-
-    var nhit: u32  = 0u;
-    var guard: u32 = 0u;
-    while (guard < 96u && ctlas_cwbvh8_next_leaf(num_bvh, ro_cam, inv_d, max_t_cam, &stack_id, &stack_t, &sp, &leaf_id, &leaf_tn)) {
-        guard = guard + 1u;
-        if (leaf_id >= n_inst || leaf_tn >= max_t_cam) { continue; }
-        let inst  = tlas_insts[leaf_id];
-        let lmask = bitcast<u32>(inst.meta_ext.z);
-        if ((lmask & layer_msk) == 0u) { continue; }
+    var nhit: u32 = 0u;
+    for (var s: u32 = 0u; s < n_vol; s = s + 1u) {
+        let leaf_id = tmv_gas_inst_id(s);
+        if (leaf_id >= n_inst) { continue; }
+        let inst    = tlas_insts[leaf_id];
         let blas_id = bitcast<u32>(inst.meta_ext.y);
         if (ctmblas_is_hashdag_id(blas_id)) { continue; }
         let vs = inst.pos_vs.w;
@@ -1434,16 +1484,17 @@ fn tmv_collect_gas_cwbvh(
     return nhit;
 }
 
-// Fast 1-tap `CWBVH8` `TMV_LAYER_GAS` Plume Opacity Scout (`0` trilinear 8-taps, `0` gyroid FBM, `0` overhead in clear air!)
-fn tmv_scout_atmos_plume(ro_cam: vec3<f32>, rd_cam: vec3<f32>, mode: i32) -> vec3<f32> {
-    if (mode == 4) {
-        return vec3<f32>(2.0e6, 1.0, 2.0e6);
-    }
-    var hit_insts: array<u32, 12>;
-    var hit_tent:  array<f32, 12>;
-    var hit_text:  array<f32, 12>;
-    let nhit = tmv_collect_gas_cwbvh(ro_cam, rd_cam, 2.0e6, 32u, &hit_insts, &hit_tent, &hit_text);
-    if (nhit == 0u) {
+// Fast 1-tap `TMV_LAYER_GAS` Plume Opacity Scout reusing pre-collected segments (`0` BVH walks, `0` trilinear 8-taps, `0` overhead in clear air!)
+fn tmv_scout_atmos_plume(
+    ro_cam:    vec3<f32>,
+    rd_cam:    vec3<f32>,
+    mode:      i32,
+    nhit:      u32,
+    hit_insts: ptr<function, array<u32, 12>>,
+    hit_tent:  ptr<function, array<f32, 12>>,
+    hit_text:  ptr<function, array<f32, 12>>
+) -> vec3<f32> {
+    if (mode == 4 || nhit == 0u || u.gas_cnt.x == 0u) {
         return vec3<f32>(2.0e6, 1.0, 2.0e6);
     }
 
@@ -1453,14 +1504,24 @@ fn tmv_scout_atmos_plume(ro_cam: vec3<f32>, rd_cam: vec3<f32>, mode: i32) -> vec
     var i0: u32   = 0u;
 
     while (i0 < nhit && est_trans >= 0.028) {
-        let seg_t0 = hit_tent[i0];
-        var seg_t1 = hit_text[i0];
-        var min_cw = max(tlas_insts[hit_insts[i0]].pos_vs.w, 1.0e-5);
-        var i1     = i0 + 1u;
-        while (i1 < nhit && hit_tent[i1] < seg_t1) {
-            seg_t1 = max(seg_t1, hit_text[i1]);
-            min_cw = min(min_cw, max(tlas_insts[hit_insts[i1]].pos_vs.w, 1.0e-5));
+        let inst0   = tlas_insts[(*hit_insts)[i0]];
+        var has_gas = (bitcast<u32>(inst0.meta_ext.z) & 32u) != 0u;
+        let seg_t0  = (*hit_tent)[i0];
+        var seg_t1  = (*hit_text)[i0];
+        var min_cw  = max(inst0.pos_vs.w, 1.0e-5);
+        var i1      = i0 + 1u;
+        while (i1 < nhit && (*hit_tent)[i1] < seg_t1) {
+            let inst_i = tlas_insts[(*hit_insts)[i1]];
+            if ((bitcast<u32>(inst_i.meta_ext.z) & 32u) != 0u) {
+                has_gas = true;
+                min_cw  = min(min_cw, max(inst_i.pos_vs.w, 1.0e-5));
+            }
+            seg_t1 = max(seg_t1, (*hit_text)[i1]);
             i1     = i1 + 1u;
+        }
+        if (!has_gas) {
+            i0 = i1;
+            continue;
         }
         let seg_len = max(1.0e-5, seg_t1 - seg_t0);
         let n_steps = clamp(u32(ceil(seg_len / max(min_cw * 1.45, seg_len / 12.0))), 3u, 12u);
@@ -1470,8 +1531,9 @@ fn tmv_scout_atmos_plume(ro_cam: vec3<f32>, rd_cam: vec3<f32>, mode: i32) -> vec
             let tc = seg_t0 + (f32(st) + 0.5) * dt_cam;
             var sum_tau = 0.0;
             for (var k: u32 = i0; k < i1; k = k + 1u) {
-                if (tc < hit_tent[k] || tc > hit_text[k]) { continue; }
-                let inst    = tlas_insts[hit_insts[k]];
+                if (tc < (*hit_tent)[k] || tc > (*hit_text)[k]) { continue; }
+                let inst = tlas_insts[(*hit_insts)[k]];
+                if ((bitcast<u32>(inst.meta_ext.z) & 32u) == 0u) { continue; }
                 let blas_id = bitcast<u32>(inst.meta_ext.y);
                 let cw_s    = max(inst.pos_vs.w, 1.0e-5);
                 let hspan   = 16.0 * cw_s;
@@ -1526,13 +1588,19 @@ fn tmv_scout_atmos_plume(ro_cam: vec3<f32>, rd_cam: vec3<f32>, mode: i32) -> vec
     return vec3<f32>(t_opaque, est_trans, t_lod);
 }
 
-// Unified front-to-back `CWBVH8` Beer-Lambert composite across all `phase == 2u` Gas BLASes (`AtmosVolume` + boiling froth)!
-fn tmv_integrate_atmos_vol(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t_cam: f32, mode: i32, frag_xy: vec2<f32>) -> vec4<f32> {
-    var hit_insts: array<u32, 12>;
-    var hit_tent:  array<f32, 12>;
-    var hit_text:  array<f32, 12>;
-    let nhit = tmv_collect_gas_cwbvh(ro_cam, rd_cam, max_t_cam, 48u, &hit_insts, &hit_tent, &hit_text);
-    if (nhit == 0u) {
+// Unified front-to-back Beer-Lambert composite across pre-collected `phase == 2u` Gas BLASes (`AtmosVolume` + boiling froth)!
+fn tmv_integrate_atmos_vol(
+    ro_cam:    vec3<f32>,
+    rd_cam:    vec3<f32>,
+    max_t_cam: f32,
+    mode:      i32,
+    frag_xy:   vec2<f32>,
+    nhit:      u32,
+    hit_insts: ptr<function, array<u32, 12>>,
+    hit_tent:  ptr<function, array<f32, 12>>,
+    hit_text:  ptr<function, array<f32, 12>>
+) -> vec4<f32> {
+    if (nhit == 0u || max_t_cam <= 1.0e-5) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
@@ -1543,14 +1611,19 @@ fn tmv_integrate_atmos_vol(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t_cam: f32,
     var i0: u32   = 0u;
 
     while (i0 < nhit && tot_trans >= 0.04) {
-        let seg_t0 = hit_tent[i0];
-        var seg_t1 = hit_text[i0];
-        var min_cw = max(tlas_insts[hit_insts[i0]].pos_vs.w, 1.0e-5);
+        let seg_t0 = (*hit_tent)[i0];
+        if (seg_t0 >= max_t_cam) { break; }
+        var seg_t1 = min((*hit_text)[i0], max_t_cam);
+        var min_cw = max(tlas_insts[(*hit_insts)[i0]].pos_vs.w, 1.0e-5);
         var i1     = i0 + 1u;
-        while (i1 < nhit && hit_tent[i1] < seg_t1) {
-            seg_t1 = max(seg_t1, hit_text[i1]);
-            min_cw = min(min_cw, max(tlas_insts[hit_insts[i1]].pos_vs.w, 1.0e-5));
+        while (i1 < nhit && (*hit_tent)[i1] < seg_t1) {
+            seg_t1 = max(seg_t1, min((*hit_text)[i1], max_t_cam));
+            min_cw = min(min_cw, max(tlas_insts[(*hit_insts)[i1]].pos_vs.w, 1.0e-5));
             i1     = i1 + 1u;
+        }
+        if (seg_t0 + 1.0e-5 >= seg_t1) {
+            i0 = i1;
+            continue;
         }
 
         let seg_len = max(1.0e-5, seg_t1 - seg_t0);
@@ -1574,8 +1647,9 @@ fn tmv_integrate_atmos_vol(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t_cam: f32,
             var sum_emi    = vec3<f32>(0.0);
             var sum_tau    = 0.0;
             for (var k: u32 = i0; k < i1; k = k + 1u) {
-                if (tc >= hit_tent[k] && tc <= hit_text[k]) {
-                    let ev = tmv_eval_gas_blas_step(hit_insts[k], tc, ds, ro_cam, rd_cam, mode);
+                let k_t1 = min((*hit_text)[k], max_t_cam);
+                if (tc >= (*hit_tent)[k] && tc <= k_t1) {
+                    let ev = tmv_eval_gas_blas_step((*hit_insts)[k], tc, ds, ro_cam, rd_cam, mode);
                     sum_emi += ev.xyz;
                     sum_tau += ev.w;
                 }
@@ -1604,9 +1678,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ro       = vec3<f32>(0.0, 0.0, 0.0);
     let mode     = i32(round(u.params0.z));
 
-    // Pre-scout `CWBVH8` `TMV_LAYER_GAS` plumes (`0` overhead in clear air!) to depth-cap primary/secondary rays at `t_opaque`
-    // and widen Cone-LOD behind dense fireballs without softening crisp foreground SDF silhouettes!
-    let plume       = tmv_scout_atmos_plume(ro, rd, mode);
+    // Single-pass `O(k)` volumetric segment collection (`0` `CWBVH8` walks, `0` memory reads when `gas_cnt.y == 0`)!
+    var gas_insts: array<u32, 12>;
+    var gas_tent:  array<f32, 12>;
+    var gas_text:  array<f32, 12>;
+    let n_gas_seg   = tmv_collect_gas_segments(ro, rd, 2.0e6, u.gas_cnt.y, &gas_insts, &gas_tent, &gas_text);
+    let plume       = tmv_scout_atmos_plume(ro, rd, mode, n_gas_seg, &gas_insts, &gas_tent, &gas_text);
     let t_opaque    = plume.x;
     let plume_trans = plume.y;
     let t_plume_lod = plume.z;
@@ -1677,8 +1754,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         final_c     = mix(col, sky_0 + halo_fg, fog_w) + halo_fg * (1.0 - fog_w) * 0.65;
     }
 
-    // Single unified front-to-back `CWBVH8` `phase == 2u` volumetric Gas + Steam pass!
-    let av_fg = tmv_integrate_atmos_vol(ro, rd, atmos_max, mode, in.pos.xy);
+    // Single unified front-to-back `phase == 2u` volumetric Gas + Steam pass reusing `gas_insts` (`0` second BVH/OBB pass)!
+    let av_fg = tmv_integrate_atmos_vol(ro, rd, atmos_max, mode, in.pos.xy, n_gas_seg, &gas_insts, &gas_tent, &gas_text);
     final_c   = final_c * av_fg.w + av_fg.xyz;
 
     let r_ndc = length(in.ndc * vec2<f32>(aspect, 1.0));
@@ -1942,7 +2019,7 @@ fn cs_fluid_bricks(
             let bit_mask = 1u << (bit & 31u);
             atomicOr(&wg_hdr_bits[word_idx], bit_mask);
             let q8 = (packed >> 8u) & 0xFFu;
-            if (q8 <= 128u) {
+            if (q8 <= 128u && cblas_voxel_phase(packed) != 2u) {
                 atomicOr(&wg_hdr_bits[2u + word_idx], bit_mask);
             }
             if (b_mode == 2u) {

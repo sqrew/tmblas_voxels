@@ -112,6 +112,21 @@
                     (Array.push-back! &kept @(Array.unsafe-nth flist k))))
                 (GeodeScene.set-fluids! sc kept))))))))
 
+  ;; Toggle `TMV_LAYER_STEAM` (`64`) on `fp`'s `TlasEntry` strictly when boiled `phase == 2` steam mass is non-zero,
+  ;; so cold water/magma puddles (`TMV_LAYER_FLUID = 16`) are never volumetrically raymarched for steam!
+  (defn sync-fluid-parcel-layer-mask! [sc fp]
+    (let [pid   @(FluidParcel.pocket-id fp)
+          iid   @(FluidParcel.inst-id fp)
+          cmass (PdeParcelGrid.channel-masses (FluidParcel.grid fp))
+          lmask (if (> @(Vector3.z &cmass) 0.01)
+                  (Int.bit-or TMV_LAYER_FLUID TMV_LAYER_STEAM)
+                  TMV_LAYER_FLUID)
+          pocks (TmblasWorld.pockets (GeodeScene.world sc))]
+      (when (and (>= pid 0) (< pid (Array.length pocks)))
+        (let [ents (TlasIndex.entries (TmblasPocket.tlas (Array.unsafe-nth pocks pid)))]
+          (when (and (>= iid 0) (< iid (Array.length ents)))
+            (TlasEntry.set-layer-mask! (Array.unsafe-nth ents iid) lmask))))))
+
   ;; Spawn a `FluidParcel` from an already-populated `PdeParcelGrid` at pocket-local `(loc-pos, loc-vel, f-vs)`!
   ;; Uses `bind-active-bricks-gpu!` + `slab-dirty = true` -> ZERO `9.44 MB` CPU `RingPool` upload!
   (defn spawn-fluid-parcel-from-grid! [sc pid loc-pos loc-vel f-vs grid]
@@ -136,11 +151,14 @@
                       s-1m   (InfiniteScale.from-meters 1.0)
                       p-rat  (min 1.0 (max 0.0 (InfiniteScale.ratio-f64 (TmblasPocket.scale pock) &s-1m)))
                       virr   (if is-mag (min 0.35 (* (* 0.32 f-vs) (* p-rat p-rat))) 0.0)
+                      lmask  (if (> @(Vector3.z &cmass) 0.01)
+                               (Int.bit-or TMV_LAYER_FLUID TMV_LAYER_STEAM)
+                               TMV_LAYER_FLUID)
                       ;; Fluid parcels respond to MLAS gravity (`vmass = 0.0`) so smol/large splashes never act as rogue black holes!
                       iid    (TmblasWorld.add-pyramid-instance!
                                (GeodeScene.world sc) pid loc-pos &q0 f-vs bid
                                (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
-                               0.0 0.0 virr false TMV_LAYER_FLUID (+ 1200 seq))]
+                               0.0 0.0 virr false lmask (+ 1200 seq))]
                   (do
                     (GeodeScene.set-launch-seq! sc (+ seq 1))
                     (Array.push-back! (GeodeScene.fluids sc)
@@ -998,6 +1016,7 @@
                                 (when t-chg
                                   (Array.aset! (GeodeScene.blas-dirty sc) bid true)))
                               (FluidParcel.set-slab-dirty! fp true)
+                              (sync-fluid-parcel-layer-mask! sc fp)
                               (TlasIndex.update-pose!
                                 (TmblasPocket.tlas (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid))
                                 iid (FluidParcel.pos fp) &q-ident @(FluidParcel.voxel-size fp))))))))))))))))

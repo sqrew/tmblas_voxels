@@ -40,7 +40,7 @@
 #define TMV_MAX_ACTIVE_BRICKS_GPU 4096u
 #define TMV_ACTIVE_BRICKS_BYTES   ((uint64_t)TMV_MAX_ACTIVE_BRICKS_GPU * 16ull) /* 64 KB */
 #define TMV_MAX_ATMOS_SLOTS_GPU   8u
-#define TMV_UNI_BYTES             112ull    /* 28 floats = 7 vec4 (zero @binding(8) / OBB uniform overhead!) */
+#define TMV_UNI_BYTES             224ull    /* 112B camera/params (7 vec4<f32>) + 16B gas_cnt + 96B gas_ids (24 inst IDs) */
 
 /* ============================================================================
  * UI <-> Carp State Bridge
@@ -587,6 +587,33 @@ static void tmv_set_hud_extra(int jkind, int jpend, int jcnt, int bp_idx, int bp
     }
 }
 
+static void tmv_pack_gas_inst_uni(uint32_t* u_tail, const float* tlas_floats, int ni) {
+    /* Pack `gas_cnt: vec4<u32>` (`x = n_gas_32`, `y = n_vol_32_or_64`) + `gas_ids: array<vec4<u32>, 6>` (`24` inst IDs)
+     * directly from `tlas_floats` (`meta_ext.z = layer_mask`) so WGSL never walks `CWBVH8` rock/shard nodes for gas! */
+    memset(u_tail, 0, 28u * sizeof(uint32_t));
+    if (ni <= 0 || !tlas_floats) return;
+    const uint32_t* tu = (const uint32_t*)tlas_floats;
+    uint32_t n_vol = 0u;
+    uint32_t n_gas = 0u;
+    for (int i = 0; i < ni && n_vol < 24u; i++) {
+        uint32_t lmask = tu[i * 16 + 14];
+        if ((lmask & 32u) != 0u) {
+            u_tail[4u + n_vol] = (uint32_t)i;
+            n_vol++;
+            n_gas++;
+        }
+    }
+    for (int i = 0; i < ni && n_vol < 24u; i++) {
+        uint32_t lmask = tu[i * 16 + 14];
+        if ((lmask & 32u) == 0u && (lmask & 64u) != 0u) {
+            u_tail[4u + n_vol] = (uint32_t)i;
+            n_vol++;
+        }
+    }
+    u_tail[0] = n_gas;
+    u_tail[1] = n_vol;
+}
+
 static void tmv_render_frame(
     TmvGPU* g,
     WGPURenderSurface* surf,
@@ -621,7 +648,7 @@ static void tmv_render_frame(
     }
     tmv_upload_cwbvh8(g, bvh_words, nb, bvh_prims, num_bvh_prims);
 
-    float uni[28];
+    float uni[56];
     memset(uni, 0, sizeof(uni));
     uni[0]  = (float)fx;  uni[1]  = (float)fy;  uni[2]  = (float)fz;  uni[3]  = (float)tan_fov;
     uni[4]  = (float)rx;  uni[5]  = (float)ry;  uni[6]  = (float)rz;  uni[7]  = (float)aspect;
@@ -630,6 +657,7 @@ static void tmv_render_frame(
     uni[16] = g_tmv_ao;   uni[17] = (float)log10_scale; uni[18] = (float)g_const_cam; uni[19] = (locked_flag > 0) ? 1.0f : 0.0f;
     uni[20] = 0.48f;      uni[21] = 0.72f;      uni[22] = -0.50f;     uni[23] = g_tmv_sdf_smooth;
     uni[24] = (float)nb;  uni[25] = (float)cone_tan;    uni[26] = (float)dag_nodes;   uni[27] = (float)tgrid_half_span;
+    tmv_pack_gas_inst_uni((uint32_t*)&uni[28], tlas_floats, ni);
     wgpuQueueWriteBuffer(g->ctx->queue, g->uni_buf, 0, uni, TMV_UNI_BYTES);
 
     WGPUFrameState* frame = wgpu_begin_frame(surf, g->ctx);
@@ -1150,7 +1178,7 @@ static int tmv_headless_draw_verify(
     }
     tmv_upload_cwbvh8(g, bvh_words, nb, bvh_prims, num_bvh_prims);
 
-    float uni[28];
+    float uni[56];
     memset(uni, 0, sizeof(uni));
     uni[0]  = -0.25f; uni[1]  = -0.16f; uni[2]  = 0.95f; uni[3]  = 0.57735f;
     uni[4]  = 0.965f; uni[5]  = 0.0f;   uni[6]  = 0.26f; uni[7]  = 1.0f;
@@ -1159,6 +1187,7 @@ static int tmv_headless_draw_verify(
     uni[16] = 0.90f;  uni[17] = 0.0f;   uni[18] = 1.0f;  uni[19] = 0.0f;
     uni[20] = 0.48f;  uni[21] = 0.72f;  uni[22] = -0.50f; uni[23] = 1.0f;
     uni[24] = (float)nb; uni[25] = 0.018f; uni[26] = (float)dag_nodes; uni[27] = (float)tgrid_half_span;
+    tmv_pack_gas_inst_uni((uint32_t*)&uni[28], tlas_floats, ni);
     wgpuQueueWriteBuffer(g->ctx->queue, g->uni_buf, 0, uni, TMV_UNI_BYTES);
 
     WGPUTextureDescriptor td;

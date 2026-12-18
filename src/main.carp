@@ -318,14 +318,15 @@
                   ;; Ensure post-`step-fluids!` thermal/atmos/melt updates ALSO bind active bricks for `cs_fluid_bricks`
                   ;; (`tmv_set_active_fluid_bricks` deduplicates `r_pid` in O(1) so zero duplicate workgroups occur!)
                   (when (not rock-pool?)
-                    (when (PdeParcelGrid.bind-active-bricks-gpu!
-                            (FluidParcel.grid fp)
-                            (Array.unsafe-nth blst fbid)
-                            (GeodeScene.ring-pool sc)
-                            @(FluidParcel.gpu-slot fp)
-                            (GeodeScene.gpu-active-bricks sc))
-                      (Array.aset! bdty fbid true)))
-                  (FluidParcel.set-slab-dirty! fp false)))))))
+                      (when (PdeParcelGrid.bind-active-bricks-gpu!
+                              (FluidParcel.grid fp)
+                              (Array.unsafe-nth blst fbid)
+                              (GeodeScene.ring-pool sc)
+                              @(FluidParcel.gpu-slot fp)
+                              (GeodeScene.gpu-active-bricks sc))
+                        (Array.aset! bdty fbid true)))
+                    (GeodeScene.sync-fluid-parcel-layer-mask! sc fp)
+                    (FluidParcel.set-slab-dirty! fp false)))))))
 
       (when @(GeodeScene.gpu-pde-on sc)
         (GeodeScene.queue-gpu-pde! gpu sc))

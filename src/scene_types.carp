@@ -64,9 +64,10 @@
 (def TMV_ATMOS_ANCHOR_FREE 2)
 (def TMV_SHARD_DENS        450.0)
 (def TMV_MENGER_EXT        1200.0)
-(def TMV_LAYER_FLUID       16)
+(def TMV_LAYER_FLUID            16)
 (def TMV_LAYER_MATTER_AND_FLUID 17)
-(def TMV_LAYER_GAS         32)
+(def TMV_LAYER_GAS              32)
+(def TMV_LAYER_STEAM            64)
 
 (deftype DynBody [
   pocket-id     Int
