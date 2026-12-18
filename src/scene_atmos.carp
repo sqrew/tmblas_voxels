@@ -54,24 +54,47 @@
                 (set! victim i)))))
         victim)))
 
+  (defn deactivate-atmos-tlas! [sc av]
+    (let [tiid @(AtmosVolume.tlas-iid av)
+          pid  @(AtmosVolume.pocket-id av)
+          w    (GeodeScene.world sc)]
+      (when (>= tiid 0)
+        (do
+          (when (and (>= pid 0) (< pid (Array.length (TmblasWorld.pockets w))))
+            (let [pock (Array.unsafe-nth (TmblasWorld.pockets w) pid)
+                  ents (TlasIndex.entries (TmblasPocket.tlas pock))]
+              (when (< tiid (Array.length ents))
+                (TlasIndex.remove! (TmblasPocket.tlas pock) tiid))))
+          (AtmosVolume.set-tlas-iid! av -1)))))
+
   ;; Allocate a new `AtmosVolume` up to `TMV_MAX_ATMOS_VOLS`, or recycle the LRU slot IN PLACE (`0` `malloc`s, `0` `AtmosVolume.copy`s!)
   (defn alloc-or-reuse-atmos-vol! [sc pid akind iid bbid pos rot is-trail? cs]
     (let [avols (GeodeScene.atmos-vols sc)
           tch   (next-atmos-touch! sc)
           vrim  (if (= akind TMV_ATMOS_ANCHOR_FREE) 2 1)]
       (if (< (Array.length avols) TMV_MAX_ATMOS_VOLS)
-        (let [slot (alloc-atmos-gpu-slot sc)
-              av   (AtmosVolume.init
-                     pid akind iid bbid slot
-                     @pos @rot true false is-trail? tch 0.0
-                     tch true false 0.0 vrim 10
-                     (PdeAtmosGrid.new cs))]
+        (let [slot  (alloc-atmos-gpu-slot sc)
+              ablas (PyramidBlas64.new (GeodeScene.ring-pool sc) 64 1)
+              abid  (alloc-dynamic-blas-slot! sc ablas)
+              av    (AtmosVolume.init
+                      pid akind iid bbid abid -1 slot
+                      @pos @rot true false is-trail? tch 0.0
+                      tch true false 0.0 vrim 10
+                      (PdeAtmosGrid.new cs))]
           (do
+            (when (>= abid 0)
+              (Array.aset! (GeodeScene.blas-dirty sc) abid true))
             (Array.push-back! avols av)
             (- (Array.length avols) 1)))
         (let [vidx (lru-atmos-victim-idx sc)
-              vav  (Array.unsafe-nth avols vidx)]
+              vav  (Array.unsafe-nth avols vidx)
+              abid @(AtmosVolume.blas-id vav)]
           (do
+            (deactivate-atmos-tlas! sc vav)
+            (when (and (>= abid TMV_BASE_NUM_BLAS) (< abid (Array.length (GeodeScene.blas-list sc))))
+              (do
+                (PyramidBlas64.clear! (Array.unsafe-nth (GeodeScene.blas-list sc) abid) (GeodeScene.ring-pool sc))
+                (Array.aset! (GeodeScene.blas-dirty sc) abid true)))
             (AtmosVolume.set-pocket-id!      vav pid)
             (AtmosVolume.set-anchor-kind!    vav akind)
             (AtmosVolume.set-inst-id!        vav iid)
@@ -117,6 +140,38 @@
             (do
               (AtmosVolume.set-local-rot! av @(GeodeScene.dag-rot sc))
               true)
+            true)))))
+
+  ;; Keep `AtmosVolume`'s `TMV_LAYER_GAS` `TlasEntry` (`grid-dim = 32`, `half-ext = 16 * cs`) synced in `pock.tlas`
+  ;; whenever visible, and automatically removed from `CWBVH8` (`0` traversal cost!) when dry/evacuated!
+  (defn sync-atmos-vol-tlas-pose! [sc av]
+    (let [alive? (refresh-atmos-vol-pose! sc av)
+          atm    (AtmosVolume.grid av)
+          vis?   (PdeAtmosGrid.has-visible-vol? atm)
+          abid   @(AtmosVolume.blas-id av)]
+      (if (or (not alive?) (or (not vis?) (< abid 0)))
+        (do
+          (deactivate-atmos-tlas! sc av)
+          false)
+        (let [pid  @(AtmosVolume.pocket-id av)
+              pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+              tlas (TmblasPocket.tlas pock)
+              cs   (PdeAtmosGrid.cell-size atm)
+              tiid @(AtmosVolume.tlas-iid av)]
+          (do
+            (if (< tiid 0)
+              (let [niid (TlasIndex.add!
+                           tlas
+                           (AtmosVolume.local-pos av)
+                           (AtmosVolume.local-rot av)
+                           cs 32 abid TMV_LAYER_GAS
+                           (+ 4200 @(AtmosVolume.gpu-slot av)))]
+                (AtmosVolume.set-tlas-iid! av niid))
+              (TlasIndex.update-pose!
+                tlas tiid
+                (AtmosVolume.local-pos av)
+                (AtmosVolume.local-rot av)
+                cs))
             true)))))
 
   ;; Find or allocate a co-moving, co-rotating `AtmosVolume` attached to ANY `PyramidBlas64` instance `(pid, iid)`!
@@ -325,8 +380,68 @@
               (Vector3.zero) (Vector3.init 0.0 1.0 0.0) 0 0.0))
           pyr))))
 
+  ;; Find the tightest enclosing co-aligned coarse `AtmosVolume` parent `pvi` (`cs_c >= 1.75 * cs_f`) for `vi`,
+  ;; writing `vi`'s center in `pvi`'s co-rotating local frame into `out-rel` (`-1` if top-level / unnested).
+  (defn find-nested-atmos-parent [sc vi out-rel]
+    (let [avols (GeodeScene.atmos-vols sc)
+          n-av  (Array.length avols)]
+      (if (or (< vi 0) (>= vi n-av))
+        -1
+        (let [av-f (Array.unsafe-nth avols vi)]
+          (if (or @(AtmosVolume.is-wake-trail av-f) (not (refresh-atmos-vol-pose! sc av-f)))
+            -1
+            (let [pid     @(AtmosVolume.pocket-id av-f)
+                  atm-f   (AtmosVolume.grid av-f)
+                  cs-f    (PdeAtmosGrid.cell-size atm-f)
+                  pos-f   (AtmosVolume.local-pos av-f)
+                  rot-f   (AtmosVolume.local-rot av-f)
+                  hf-span (* 16.0 cs-f)
+                  best-i  -1
+                  best-cs (Double.pow 10.0 295.0)]
+              (do
+                (for [ci 0 n-av]
+                  (when (/= ci vi)
+                    (let [av-c (Array.unsafe-nth avols ci)]
+                      (when (and (= @(AtmosVolume.pocket-id av-c) pid)
+                                 (and (not @(AtmosVolume.is-wake-trail av-c))
+                                      (refresh-atmos-vol-pose! sc av-c)))
+                        (let [atm-c (AtmosVolume.grid av-c)
+                              cs-c  (PdeAtmosGrid.cell-size atm-c)
+                              rot-c (AtmosVolume.local-rot av-c)
+                              qdot  (+ (+ (* @(Quaternion.x rot-c) @(Quaternion.x rot-f))
+                                          (* @(Quaternion.y rot-c) @(Quaternion.y rot-f)))
+                                       (+ (* @(Quaternion.z rot-c) @(Quaternion.z rot-f))
+                                          (* @(Quaternion.w rot-c) @(Quaternion.w rot-f))))]
+                          (when (and (>= cs-c (* 1.75 cs-f))
+                                     (and (< cs-c best-cs)
+                                          (and (or (PdeAtmosGrid.has-gas? atm-c) (PdeAtmosGrid.awake? atm-c))
+                                               (> (Double.abs qdot) 0.985))))
+                            (let [irot-c (Quaternion.conjugate (AtmosVolume.local-rot av-c))
+                                  rel    (Quaternion.rotate &irot-c &(Vector3.sub pos-f (AtmosVolume.local-pos av-c)))
+                                  m-rel  (max (Double.abs @(Vector3.x &rel))
+                                              (max (Double.abs @(Vector3.y &rel)) (Double.abs @(Vector3.z &rel))))]
+                              (when (<= (+ m-rel hf-span) (* 14.5 cs-c))
+                                (do
+                                  (set! best-i ci)
+                                  (set! best-cs cs-c)
+                                  (Vector3.set-x! out-rel @(Vector3.x &rel))
+                                  (Vector3.set-y! out-rel @(Vector3.y &rel))
+                                  (Vector3.set-z! out-rel @(Vector3.z &rel)))))))))))
+                best-i)))))))
+
+  ;; Seed all open fine gas cells of nested `AtmosVolume` `vi` from its enclosing coarse parent `AtmosVolume`!
+  (defn- seed-nested-atmos-vol-grid! [sc vi]
+    (let [rel (Vector3.zero)
+          pvi (find-nested-atmos-parent sc vi &rel)]
+      (if (< pvi 0)
+        0
+        (let [avols (GeodeScene.atmos-vols sc)
+              atm-c (AtmosVolume.grid (Array.unsafe-nth avols pvi))
+              atm-f (AtmosVolume.grid (Array.unsafe-nth avols vi))]
+          (PdeAtmosGrid.seed-from-coarse! atm-c atm-f &rel)))))
+
   ;; Rasterize all overlapping `StaticBody`s, 6-DOF `DynBody`s (including the host `DynBody` itself for 6-DOF cold-gas
-  ;; thruster recoil!), and `HashDag64` Menger fractal walls into `AtmosVolume` `vi`'s co-rotating local frame!
+  ;; thruster recoil!), `TelescopingPlug`s, and `HashDag64` Menger fractal walls into `AtmosVolume` `vi`'s co-rotating local frame!
   (defn sync-atmos-vol-solids! [sc vi]
     (let [avols (GeodeScene.atmos-vols sc)]
       (when (and (>= vi 0) (< vi (Array.length avols)))
@@ -395,128 +510,258 @@
                                   (Array.aset! &aff12 9  @(Vector3.x &ez))
                                   (Array.aset! &aff12 10 @(Vector3.y &ez))
                                   (Array.aset! &aff12 11 @(Vector3.z &ez))
-                                  (tmv-patm-raster-blas-c
-                                    (cinterop-u32-arr-ptr (PyramidBlas64.dir sblas))
-                                    (cinterop-u32-arr-ptr (PyramidBlas64.headers sblas))
-                                    (RingPool.raw-ptr pool)
-                                    @(PyramidBlas64.dim sblas)
-                                    @(PyramidBlas64.bdim sblas)
-                                    (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
-                                    (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
-                                    (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
-                                    (cinterop-u8-arr-ptr (PdeAtmosGrid.next-sdf atm))
-                                    1 30 1 30 1 30
-                                    1 0 thr-v (cinterop-f64-arr-ptr &aff12)))))))))
+                                  (ignore (tmv-patm-raster-blas-c
+                                            (cinterop-u32-arr-ptr (PyramidBlas64.dir sblas))
+                                            (cinterop-u32-arr-ptr (PyramidBlas64.headers sblas))
+                                            (RingPool.raw-ptr pool)
+                                            @(PyramidBlas64.dim sblas)
+                                            @(PyramidBlas64.bdim sblas)
+                                            (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+                                            (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
+                                            (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                            (cinterop-u8-arr-ptr (PdeAtmosGrid.next-sdf atm))
+                                            1 30 1 30 1 30
+                                            1 0 0 thr-v (cinterop-f64-arr-ptr &aff12))))))))))
 
-                    ;; 2. Rasterize host `DynBody` + any large overlapping `DynBody`s (`dyn-owner = di + 1`) in `-O3` C!
-                    (when (not @(AtmosVolume.is-wake-trail av))
-                      (let [nd-cap (min 63 (Array.length dlist))]
-                        (for [di 0 nd-cap]
-                          (let [db (Array.unsafe-nth dlist di)]
-                            (when (= @(DynBody.pocket-id db) pid)
-                              (let [dbody (DynBody.body db)
-                                    diid  @(BlasRigidBody.inst-id dbody)
-                                    dgpos (BlasDynamics.geometric-center dbody)
-                                    hd    @(DynBody.half-diag db)
-                                    host? (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= diid viid))]
-                                (when (and (or host? (>= hd (* 0.95 cs)))
-                                           (< (Vector3.mag &(Vector3.sub &dgpos &vpos)) (+ r-vol hd)))
-                                  (let [dbid  @(BlasRigidBody.blas-id dbody)
-                                        dblas (Array.unsafe-nth blst dbid)
-                                        idrot (Quaternion.conjugate (BlasRigidBody.rot dbody))
-                                        dvs   @(BlasRigidBody.voxel-size dbody)
-                                        inv-d (/ 1.0 (max tiny dvs))
-                                        dm-f  (* 0.5 (Double.from-int @(PyramidBlas64.dim dblas)))
-                                        thr-d (if host?
-                                                (min 0.85 (/ (* 0.24 cs) (max tiny dvs)))
-                                                (min 0.45 (/ (* 0.18 cs) (max tiny dvs))))
-                                        dc-av (if host?
-                                                (Vector3.init 0.0 0.0 0.0)
-                                                (Quaternion.rotate &ivrot &(Vector3.sub &dgpos &vpos)))
-                                        gx0   (if host? 1  (max 1  (- (Double.to-int (Double.floor (+ (/ (- @(Vector3.x &dc-av) hd) cs) 16.0))) 1)))
-                                        gx1   (if host? 30 (min 30 (+ (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.x &dc-av) hd) cs) 16.0))) 1)))
-                                        gy0   (if host? 1  (max 1  (- (Double.to-int (Double.floor (+ (/ (- @(Vector3.y &dc-av) hd) cs) 16.0))) 1)))
-                                        gy1   (if host? 30 (min 30 (+ (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.y &dc-av) hd) cs) 16.0))) 1)))
-                                        gz0   (if host? 1  (max 1  (- (Double.to-int (Double.floor (+ (/ (- @(Vector3.z &dc-av) hd) cs) 16.0))) 1)))
-                                        gz1   (if host? 30 (min 30 (+ (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.z &dc-av) hd) cs) 16.0))) 1)))
-                                        stp-d (* cs inv-d)
-                                        dloc0 (if host?
-                                                (Vector3.copy &v0-av)
-                                                (Quaternion.rotate &idrot
-                                                  &(Vector3.sub &(Vector3.add &vpos &(Quaternion.rotate &vrot &v0-av)) &dgpos)))
-                                        ex    (if host?
-                                                (Vector3.init stp-d 0.0 0.0)
-                                                (Quaternion.rotate &idrot &(Quaternion.rotate &vrot &(Vector3.init stp-d 0.0 0.0))))
-                                        ey    (if host?
-                                                (Vector3.init 0.0 stp-d 0.0)
-                                                (Quaternion.rotate &idrot &(Quaternion.rotate &vrot &(Vector3.init 0.0 stp-d 0.0))))
-                                        ez    (if host?
-                                                (Vector3.init 0.0 0.0 stp-d)
-                                                (Quaternion.rotate &idrot &(Quaternion.rotate &vrot &(Vector3.init 0.0 0.0 stp-d))))]
-                                    (do
-                                      (Array.aset! &aff12 0  (+ (* @(Vector3.x &dloc0) inv-d) dm-f))
-                                      (Array.aset! &aff12 1  (+ (* @(Vector3.y &dloc0) inv-d) dm-f))
-                                      (Array.aset! &aff12 2  (+ (* @(Vector3.z &dloc0) inv-d) dm-f))
-                                      (Array.aset! &aff12 3  @(Vector3.x &ex))
-                                      (Array.aset! &aff12 4  @(Vector3.y &ex))
-                                      (Array.aset! &aff12 5  @(Vector3.z &ex))
-                                      (Array.aset! &aff12 6  @(Vector3.x &ey))
-                                      (Array.aset! &aff12 7  @(Vector3.y &ey))
-                                      (Array.aset! &aff12 8  @(Vector3.z &ey))
-                                      (Array.aset! &aff12 9  @(Vector3.x &ez))
-                                      (Array.aset! &aff12 10 @(Vector3.y &ez))
-                                      (Array.aset! &aff12 11 @(Vector3.z &ez))
-                                      (tmv-patm-raster-blas-c
-                                        (cinterop-u32-arr-ptr (PyramidBlas64.dir dblas))
-                                        (cinterop-u32-arr-ptr (PyramidBlas64.headers dblas))
-                                        (RingPool.raw-ptr pool)
-                                        @(PyramidBlas64.dim dblas)
-                                        @(PyramidBlas64.bdim dblas)
-                                        (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
-                                        (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
-                                        (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
-                                        (cinterop-u8-arr-ptr (PdeAtmosGrid.next-sdf atm))
-                                        gx0 gx1 gy0 gy1 gz0 gz1
-                                        2 (+ di 1) thr-d (cinterop-f64-arr-ptr &aff12)))))))))))))
+                    ;; 2. Rasterize host `DynBody` + any large overlapping `DynBody`s (`dyn-owner = di + 1`,
+                    ;;    moving cut-cell tag `64 + wslot` for `carp-pde` `PdeGrid.set-wall-motion!`) in `-O3` C!
+                    (let [w-dis  [-1 -1 -1 -1 -1 -1 -1 -1]
+                          w-mats [1 1 1 1 1 1 1 1]
+                          wslot  0]
+                      (do
+                        (when (not @(AtmosVolume.is-wake-trail av))
+                          (let [nd-cap (min 63 (Array.length dlist))]
+                            (for [di 0 nd-cap]
+                              (let [db (Array.unsafe-nth dlist di)]
+                                (when (= @(DynBody.pocket-id db) pid)
+                                  (let [dbody (DynBody.body db)
+                                        diid  @(BlasRigidBody.inst-id dbody)
+                                        dgpos (BlasDynamics.geometric-center dbody)
+                                        hd    @(DynBody.half-diag db)
+                                        host? (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= diid viid))]
+                                    (when (and (or host? (>= hd (* 0.95 cs)))
+                                               (< (Vector3.mag &(Vector3.sub &dgpos &vpos)) (+ r-vol hd)))
+                                      (let [dbid  @(BlasRigidBody.blas-id dbody)
+                                            dblas (Array.unsafe-nth blst dbid)
+                                            idrot (Quaternion.conjugate (BlasRigidBody.rot dbody))
+                                            dvs   @(BlasRigidBody.voxel-size dbody)
+                                            inv-d (/ 1.0 (max tiny dvs))
+                                            dm-f  (* 0.5 (Double.from-int @(PyramidBlas64.dim dblas)))
+                                            thr-d (if host?
+                                                    (min 0.85 (/ (* 0.24 cs) (max tiny dvs)))
+                                                    (min 0.45 (/ (* 0.18 cs) (max tiny dvs))))
+                                            dc-av (if host?
+                                                    (Vector3.init 0.0 0.0 0.0)
+                                                    (Quaternion.rotate &ivrot &(Vector3.sub &dgpos &vpos)))
+                                            gx0   (if host? 1  (max 1  (- (Double.to-int (Double.floor (+ (/ (- @(Vector3.x &dc-av) hd) cs) 16.0))) 1)))
+                                            gx1   (if host? 30 (min 30 (+ (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.x &dc-av) hd) cs) 16.0))) 1)))
+                                            gy0   (if host? 1  (max 1  (- (Double.to-int (Double.floor (+ (/ (- @(Vector3.y &dc-av) hd) cs) 16.0))) 1)))
+                                            gy1   (if host? 30 (min 30 (+ (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.y &dc-av) hd) cs) 16.0))) 1)))
+                                            gz0   (if host? 1  (max 1  (- (Double.to-int (Double.floor (+ (/ (- @(Vector3.z &dc-av) hd) cs) 16.0))) 1)))
+                                            gz1   (if host? 30 (min 30 (+ (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.z &dc-av) hd) cs) 16.0))) 1)))
+                                            stp-d (* cs inv-d)
+                                            dloc0 (if host?
+                                                    (Vector3.copy &v0-av)
+                                                    (Quaternion.rotate &idrot
+                                                      &(Vector3.sub &(Vector3.add &vpos &(Quaternion.rotate &vrot &v0-av)) &dgpos)))
+                                            ex    (if host?
+                                                    (Vector3.init stp-d 0.0 0.0)
+                                                    (Quaternion.rotate &idrot &(Quaternion.rotate &vrot &(Vector3.init stp-d 0.0 0.0))))
+                                            ey    (if host?
+                                                    (Vector3.init 0.0 stp-d 0.0)
+                                                    (Quaternion.rotate &idrot &(Quaternion.rotate &vrot &(Vector3.init 0.0 stp-d 0.0))))
+                                            ez    (if host?
+                                                    (Vector3.init 0.0 0.0 stp-d)
+                                                    (Quaternion.rotate &idrot &(Quaternion.rotate &vrot &(Vector3.init 0.0 0.0 stp-d))))
+                                            wtag  (if (and (not host?) (< wslot 8)) (+ 64 wslot) 0)]
+                                        (do
+                                          (Array.aset! &aff12 0  (+ (* @(Vector3.x &dloc0) inv-d) dm-f))
+                                          (Array.aset! &aff12 1  (+ (* @(Vector3.y &dloc0) inv-d) dm-f))
+                                          (Array.aset! &aff12 2  (+ (* @(Vector3.z &dloc0) inv-d) dm-f))
+                                          (Array.aset! &aff12 3  @(Vector3.x &ex))
+                                          (Array.aset! &aff12 4  @(Vector3.y &ex))
+                                          (Array.aset! &aff12 5  @(Vector3.z &ex))
+                                          (Array.aset! &aff12 6  @(Vector3.x &ey))
+                                          (Array.aset! &aff12 7  @(Vector3.y &ey))
+                                          (Array.aset! &aff12 8  @(Vector3.z &ey))
+                                          (Array.aset! &aff12 9  @(Vector3.x &ez))
+                                          (Array.aset! &aff12 10 @(Vector3.y &ez))
+                                          (Array.aset! &aff12 11 @(Vector3.z &ez))
+                                          (let [bm (tmv-patm-raster-blas-c
+                                                     (cinterop-u32-arr-ptr (PyramidBlas64.dir dblas))
+                                                     (cinterop-u32-arr-ptr (PyramidBlas64.headers dblas))
+                                                     (RingPool.raw-ptr pool)
+                                                     @(PyramidBlas64.dim dblas)
+                                                     @(PyramidBlas64.bdim dblas)
+                                                     (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+                                                     (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
+                                                     (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                                     (cinterop-u8-arr-ptr (PdeAtmosGrid.next-sdf atm))
+                                                     gx0 gx1 gy0 gy1 gz0 gz1
+                                                     2 (+ di 1) wtag thr-d (cinterop-f64-arr-ptr &aff12))]
+                                            (when (and (> wtag 0) (> bm 0))
+                                              (do
+                                                (Array.aset! &w-dis  wslot di)
+                                                (Array.aset! &w-mats wslot bm)
+                                                (set! wslot (+ wslot 1))))))))))))))
 
-                ;; 3. Rasterize overlapping `HashDag64` Menger Megastructure fractal walls in `pock-macro`!
-                (when (and (= pid @(GeodeScene.pock-macro sc)) (sphere-overlaps-menger-pillars? sc &vpos r-vol))
-                  (let [dpos (GeodeScene.dag-pos sc)
-                        ext  (max 0.0001 @(GeodeScene.dag-ext sc))]
-                    (when true
-                      (let [idag-r (Quaternion.conjugate (GeodeScene.dag-rot sc))
-                            dag    (GeodeScene.menger-dag sc)
-                            dpool  (GeodeScene.dag-pool sc)
-                            ddim   (HashDag64.dim dag)
-                            dfdim  (Double.from-int ddim)
-                            stp    (Int.clamp 1 16 (Double.to-int (* (/ cs ext) (* dfdim 0.30))))
-                            z-u    (Uint32.from-long 0l)]
-                        (for [az 1 31]
-                          (for [ay 1 31]
-                            (for [ax 1 31]
-                              (let [v-av (Vector3.init (* (- (+ (Double.from-int ax) 0.5) 16.0) cs)
-                                                       (* (- (+ (Double.from-int ay) 0.5) 16.0) cs)
-                                                       (* (- (+ (Double.from-int az) 0.5) 16.0) cs))
-                                    wpt  (Vector3.add &vpos &(Quaternion.rotate &vrot &v-av))
-                                    dloc (Quaternion.rotate &idag-r &(Vector3.sub &wpt dpos))
-                                    ux   (+ (/ @(Vector3.x &dloc) ext) 0.5)
-                                    uy   (+ (/ @(Vector3.y &dloc) ext) 0.5)
-                                    uz   (+ (/ @(Vector3.z &dloc) ext) 0.5)]
-                                (when (and (>= ux 0.0) (and (< ux 1.0)
-                                           (and (>= uy 0.0) (and (< uy 1.0)
-                                                (and (>= uz 0.0) (< uz 1.0))))))
-                                  (let [ix  (Int.clamp 0 (- ddim 1) (Double.to-int (* ux dfdim)))
-                                        iy  (Int.clamp 0 (- ddim 1) (Double.to-int (* uy dfdim)))
-                                        iz  (Int.clamp 0 (- ddim 1) (Double.to-int (* uz dfdim)))
-                                        h0  (if (Uint32.= (HashDag64.get-voxel dag dpool ix iy iz) z-u) 0 1)
-                                        hx  (if (Uint32.= (HashDag64.get-voxel dag dpool (min (- ddim 1) (+ ix stp)) iy iz) z-u) 0 1)
-                                        hy  (if (Uint32.= (HashDag64.get-voxel dag dpool ix (min (- ddim 1) (+ iy stp)) iz) z-u) 0 1)
-                                        hz  (if (Uint32.= (HashDag64.get-voxel dag dpool ix iy (min (- ddim 1) (+ iz stp))) z-u) 0 1)]
-                                    (when (>= (+ (+ h0 hx) (+ hy hz)) 2)
-                                      (PdeAtmosGrid.set-solid-cell-mat! atm ax ay az 1 0 8))))))))))))
+                        ;; 2B. Rasterize active `16x`-per-hop `TelescopingPlug` micro-pocket walls in `pid` so shallow
+                        ;;     telescoping surface carves keep parent pressurized rooms airtight while sub-coarse pinholes
+                        ;;     open cleanly at fine `AtmosVolume` resolution!
+                        (when (not @(AtmosVolume.is-wake-trail av))
+                          (let [plgs (GeodeScene.plugs sc)
+                                pock (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                                ents (TlasIndex.entries (TmblasPocket.tlas pock))]
+                            (for [pi 0 (Array.length plgs)]
+                              (let [plg (Array.unsafe-nth plgs pi)]
+                                (when (= @(TelescopingPlug.pocket-id plg) pid)
+                                  (let [tiid @(TelescopingPlug.plug-iid plg)
+                                        tbid @(TelescopingPlug.plug-bid plg)]
+                                    (when (and (>= tiid 0) (and (< tiid (Array.length ents))
+                                               (and (>= tbid 0) (< tbid (Array.length blst)))))
+                                      (let [tent (Array.unsafe-nth ents tiid)]
+                                        (when @(TlasEntry.active tent)
+                                          (let [tgpos @(TlasEntry.pos tent)
+                                                trot  @(TlasEntry.rot tent)
+                                                tvs   @(TlasEntry.voxel-size tent)
+                                                tblas (Array.unsafe-nth blst tbid)
+                                                thd   (* (* 0.8660254 (Double.from-int @(PyramidBlas64.dim tblas))) tvs)]
+                                            (when (< (Vector3.mag &(Vector3.sub &tgpos &vpos)) (+ r-vol thd))
+                                              (let [riid   (TmblasPlugs.resolve-root-inst plgs pid tiid)
+                                                    di-r   (find-dyn-body-idx sc pid riid)
+                                                    self?  (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= tiid viid))
+                                                    host?  (or self? (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= riid viid)))
+                                                    itrot  (Quaternion.conjugate &trot)
+                                                    inv-t  (/ 1.0 (max tiny tvs))
+                                                    dm-f   (* 0.5 (Double.from-int @(PyramidBlas64.dim tblas)))
+                                                    thr-t  (min 0.85 (/ (* 0.24 cs) (max tiny tvs)))
+                                                    tc-av  (if self?
+                                                             (Vector3.zero)
+                                                             (Quaternion.rotate &ivrot &(Vector3.sub &tgpos &vpos)))
+                                                    gx0    (if self? 1  (max 1  (- (Double.to-int (Double.floor (+ (/ (- @(Vector3.x &tc-av) thd) cs) 16.0))) 1)))
+                                                    gx1    (if self? 30 (min 30 (+ (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.x &tc-av) thd) cs) 16.0))) 1)))
+                                                    gy0    (if self? 1  (max 1  (- (Double.to-int (Double.floor (+ (/ (- @(Vector3.y &tc-av) thd) cs) 16.0))) 1)))
+                                                    gy1    (if self? 30 (min 30 (+ (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.y &tc-av) thd) cs) 16.0))) 1)))
+                                                    gz0    (if self? 1  (max 1  (- (Double.to-int (Double.floor (+ (/ (- @(Vector3.z &tc-av) thd) cs) 16.0))) 1)))
+                                                    gz1    (if self? 30 (min 30 (+ (Double.to-int (Double.ceil  (+ (/ (+ @(Vector3.z &tc-av) thd) cs) 16.0))) 1)))
+                                                    stp-t  (* cs inv-t)
+                                                    tloc0  (if self?
+                                                             (Vector3.copy &v0-av)
+                                                             (Quaternion.rotate &itrot
+                                                               &(Vector3.sub &(Vector3.add &vpos &(Quaternion.rotate &vrot &v0-av)) &tgpos)))
+                                                    ex     (if self?
+                                                             (Vector3.init stp-t 0.0 0.0)
+                                                             (Quaternion.rotate &itrot &(Quaternion.rotate &vrot &(Vector3.init stp-t 0.0 0.0))))
+                                                    ey     (if self?
+                                                             (Vector3.init 0.0 stp-t 0.0)
+                                                             (Quaternion.rotate &itrot &(Quaternion.rotate &vrot &(Vector3.init 0.0 stp-t 0.0))))
+                                                    ez     (if self?
+                                                             (Vector3.init 0.0 0.0 stp-t)
+                                                             (Quaternion.rotate &itrot &(Quaternion.rotate &vrot &(Vector3.init 0.0 0.0 stp-t))))
+                                                    sk     (if (>= di-r 0) 2 1)
+                                                    own    (if (>= di-r 0) (+ di-r 1) 0)
+                                                    wtag   (if (and (>= di-r 0) (and (not host?) (< wslot 8))) (+ 64 wslot) 0)]
+                                                (when (and (<= gx0 gx1) (and (<= gy0 gy1) (<= gz0 gz1)))
+                                                  (do
+                                                    (Array.aset! &aff12 0  (+ (* @(Vector3.x &tloc0) inv-t) dm-f))
+                                                    (Array.aset! &aff12 1  (+ (* @(Vector3.y &tloc0) inv-t) dm-f))
+                                                    (Array.aset! &aff12 2  (+ (* @(Vector3.z &tloc0) inv-t) dm-f))
+                                                    (Array.aset! &aff12 3  @(Vector3.x &ex))
+                                                    (Array.aset! &aff12 4  @(Vector3.y &ex))
+                                                    (Array.aset! &aff12 5  @(Vector3.z &ex))
+                                                    (Array.aset! &aff12 6  @(Vector3.x &ey))
+                                                    (Array.aset! &aff12 7  @(Vector3.y &ey))
+                                                    (Array.aset! &aff12 8  @(Vector3.z &ey))
+                                                    (Array.aset! &aff12 9  @(Vector3.x &ez))
+                                                    (Array.aset! &aff12 10 @(Vector3.y &ez))
+                                                    (Array.aset! &aff12 11 @(Vector3.z &ez))
+                                                    (let [bm (tmv-patm-raster-blas-c
+                                                               (cinterop-u32-arr-ptr (PyramidBlas64.dir tblas))
+                                                               (cinterop-u32-arr-ptr (PyramidBlas64.headers tblas))
+                                                               (RingPool.raw-ptr pool)
+                                                               @(PyramidBlas64.dim tblas)
+                                                               @(PyramidBlas64.bdim tblas)
+                                                               (cinterop-u8-arr-ptr (PdeAtmosGrid.next-solid atm))
+                                                               (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm))
+                                                               (cinterop-u8-arr-ptr (PdeAtmosGrid.next-mat atm))
+                                                               (cinterop-u8-arr-ptr (PdeAtmosGrid.next-sdf atm))
+                                                               gx0 gx1 gy0 gy1 gz0 gz1
+                                                               sk own wtag thr-t (cinterop-f64-arr-ptr &aff12))]
+                                                      (when (and (> wtag 0) (> bm 0))
+                                                        (do
+                                                          (Array.aset! &w-dis  wslot di-r)
+                                                          (Array.aset! &w-mats wslot bm)
+                                                          (set! wslot (+ wslot 1)))))))))))))))))))
 
-                (PdeAtmosGrid.finalize-solids! atm)
-                (AtmosVolume.set-solids-dirty! av false))))))))
+                        ;; 3. Rasterize overlapping `HashDag64` Menger Megastructure fractal walls in `pock-macro`!
+                        (when (and (= pid @(GeodeScene.pock-macro sc)) (sphere-overlaps-menger-pillars? sc &vpos r-vol))
+                          (let [dpos (GeodeScene.dag-pos sc)
+                                ext  (max 0.0001 @(GeodeScene.dag-ext sc))]
+                            (when true
+                              (let [idag-r (Quaternion.conjugate (GeodeScene.dag-rot sc))
+                                    dag    (GeodeScene.menger-dag sc)
+                                    dpool  (GeodeScene.dag-pool sc)
+                                    ddim   (HashDag64.dim dag)
+                                    dfdim  (Double.from-int ddim)
+                                    stp    (Int.clamp 1 16 (Double.to-int (* (/ cs ext) (* dfdim 0.30))))
+                                    z-u    (Uint32.from-long 0l)]
+                                (for [az 1 31]
+                                  (for [ay 1 31]
+                                    (for [ax 1 31]
+                                      (let [v-av (Vector3.init (* (- (+ (Double.from-int ax) 0.5) 16.0) cs)
+                                                               (* (- (+ (Double.from-int ay) 0.5) 16.0) cs)
+                                                               (* (- (+ (Double.from-int az) 0.5) 16.0) cs))
+                                            wpt  (Vector3.add &vpos &(Quaternion.rotate &vrot &v-av))
+                                            dloc (Quaternion.rotate &idag-r &(Vector3.sub &wpt dpos))
+                                            ux   (+ (/ @(Vector3.x &dloc) ext) 0.5)
+                                            uy   (+ (/ @(Vector3.y &dloc) ext) 0.5)
+                                            uz   (+ (/ @(Vector3.z &dloc) ext) 0.5)]
+                                        (when (and (>= ux 0.0) (and (< ux 1.0)
+                                                   (and (>= uy 0.0) (and (< uy 1.0)
+                                                        (and (>= uz 0.0) (< uz 1.0))))))
+                                          (let [ix  (Int.clamp 0 (- ddim 1) (Double.to-int (* ux dfdim)))
+                                                iy  (Int.clamp 0 (- ddim 1) (Double.to-int (* uy dfdim)))
+                                                iz  (Int.clamp 0 (- ddim 1) (Double.to-int (* uz dfdim)))
+                                                h0  (if (Uint32.= (HashDag64.get-voxel dag dpool ix iy iz) z-u) 0 1)
+                                                hx  (if (Uint32.= (HashDag64.get-voxel dag dpool (min (- ddim 1) (+ ix stp)) iy iz) z-u) 0 1)
+                                                hy  (if (Uint32.= (HashDag64.get-voxel dag dpool ix (min (- ddim 1) (+ iy stp)) iz) z-u) 0 1)
+                                                hz  (if (Uint32.= (HashDag64.get-voxel dag dpool ix iy (min (- ddim 1) (+ iz stp))) z-u) 0 1)]
+                                            (when (>= (+ (+ h0 hx) (+ hy hz)) 2)
+                                              (PdeAtmosGrid.set-solid-cell-mat! atm ax ay az 1 0 8))))))))))))
+
+                        (PdeAtmosGrid.finalize-solids! atm)
+                        ;; 4. Bind 6-DOF moving cut-cell wall kinematics (`carp-pde` `PdeGrid.set-wall-motion!`) for both CPU & WebGPU!
+                        (let [td-on-w @(GeodeScene.time-dilation-on sc)
+                              ats-w   (atmos-vol-time-scale sc pid akind cs)
+                              pts-w   (pocket-time-scale sc pid)
+                              t-rat-w (if td-on-w (/ (max 0.000000000001 pts-w) (max 0.000001 ats-w)) 1.0)]
+                          (for [ws 0 wslot]
+                            (let [di    @(Array.unsafe-nth &w-dis ws)
+                                  bm    @(Array.unsafe-nth &w-mats ws)
+                                  db    (Array.unsafe-nth dlist di)
+                                  dbody (DynBody.body db)
+                                  c-rel (Quaternion.rotate &ivrot &(Vector3.sub (BlasRigidBody.com-pos dbody) &vpos))
+                                  v-rel (Vector3.mul &(Quaternion.rotate &ivrot (BlasRigidBody.vel dbody)) t-rat-w)
+                                  w-rel (Vector3.mul &(Quaternion.rotate &ivrot (BlasRigidBody.omega dbody)) t-rat-w)]
+                              (PdeAtmosGrid.register-moving-wall! atm ws bm &v-rel &w-rel &c-rel @(DynBody.half-diag db)))))
+                        (let [was-dirty? @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))]
+                          (do
+                            (AtmosVolume.set-solids-dirty! (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi) false)
+                            (when (and was-dirty?
+                                       (and (= akind TMV_ATMOS_ANCHOR_BLAS)
+                                            (and (not (PdeAtmosGrid.has-gas? (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))))
+                                                 (TmblasPlugs.is-plug? (GeodeScene.plugs sc) pid viid))))
+                              (ignore (seed-nested-atmos-vol-grid! sc vi))))))))))))))))
+
+  (defn seed-nested-atmos-vol! [sc vi]
+    (let [rel (Vector3.zero)
+          pvi (find-nested-atmos-parent sc vi &rel)]
+      (if (< pvi 0)
+        0
+        (do
+          (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) pvi))
+            (sync-atmos-vol-solids! sc pvi))
+          (seed-nested-atmos-vol-grid! sc vi)))))
 
   ;; Carve a physical breach crater out of ANY overlapping `StaticBody`, `DynBody`, or `HashDag64` at pocket-local `loc-pt`
   ;; (`Griffith overpressure bulkhead blowout!`) and spawn a high-velocity 6-DOF `BLAS 6` shrapnel boulder!
@@ -1313,38 +1558,63 @@
           rec6  (the (Array Double) [])
           rup7  (the (Array Double) [])]
       (do
-        ;; 1. Couple boiling `FluidParcel` steam & incandescent Magma ignition into enclosing/local `AtmosVolume`!
-        (for [fi 0 (Array.length fls)]
-          (let [fp (Array.unsafe-nth fls fi)]
-            (when @(FluidParcel.awake fp)
-              (let [cmass (PdeParcelGrid.channel-masses (FluidParcel.grid fp))
-                    st-m  @(Vector3.z &cmass)
-                    mg-m  @(Vector3.y &cmass)
-                    pid   @(FluidParcel.pocket-id fp)
-                    fpos  (FluidParcel.pos fp)
-                    fvs   @(FluidParcel.voxel-size fp)]
-                (do
-                  (when (and (> st-m 1.8)
-                             (or (not @(GeodeScene.time-dilation-on sc))
-                                 (= (Int.mod @(GeodeScene.therm-tick sc) 4) 0)))
-                    (let [vi (find-or-create-atmos-at-point! sc pid fpos (* 12.0 fvs))]
-                      (when (>= vi 0)
-                        (do
-                          (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
-                            (sync-atmos-vol-solids! sc vi))
-                          (let [av (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi)]
-                            (when (or (not @(GeodeScene.gpu-pde-on sc))
-                                      (not @(AtmosVolume.gpu-in-flight av)))
-                              (let [atm  (AtmosVolume.grid av)
-                                    cs   (PdeAtmosGrid.cell-size atm)
-                                    irot (Quaternion.conjugate (AtmosVolume.local-rot av))
-                                    rel  (Quaternion.rotate &irot &(Vector3.sub fpos (AtmosVolume.local-pos av)))
-                                    gx   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.x &rel) cs) 16.0))
-                                    gy   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.y &rel) cs) 16.0))
-                                    gz   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.z &rel) cs) 16.0))]
-                                (ignore (PdeAtmosGrid.inject-sphere!
-                                          atm gx gy gz 2.2 TMV_ATMOS_STEAM (min 42.0 (* 1.6 st-m)) 640.0)))))))))
-                  (when (> mg-m 1.0)
+        ;; 1. Conservatively drain boiling `FluidParcel` steam into scale-matched buoyant `AtmosVolume` plumes
+        ;;    (`0` double-counting, `0` CoM-caged spherical steam forcefield!) & couple Magma ignition!
+        (let [st-info5 [0.0 0.0 0.0 0.0 0.0]
+              tiny-st  (Double.pow 10.0 -290.0)]
+          (for [fi 0 (Array.length fls)]
+            (let [fp (Array.unsafe-nth fls fi)]
+              (when @(FluidParcel.awake fp)
+                (let [cmass   (PdeParcelGrid.channel-masses (FluidParcel.grid fp))
+                      wt-m    @(Vector3.x &cmass)
+                      mg-m    @(Vector3.y &cmass)
+                      st-m    @(Vector3.z &cmass)
+                      dry-st? (< (+ wt-m mg-m) 0.05)
+                      pid     @(FluidParcel.pocket-id fp)
+                      fpos    (FluidParcel.pos fp)
+                      fvs     @(FluidParcel.voxel-size fp)]
+                  (do
+                    (when (or (> st-m 1.35) (and dry-st? (> st-m 0.08)))
+                      (let [vi (find-or-create-atmos-at-point! sc pid fpos (* 2.2 fvs))]
+                        (when (>= vi 0)
+                          (do
+                            (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+                              (sync-atmos-vol-solids! sc vi))
+                            (let [av (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi)]
+                              (when (or (not @(GeodeScene.gpu-pde-on sc))
+                                        (not @(AtmosVolume.gpu-in-flight av)))
+                                (let [drained (PdeParcelGrid.drain-steam! (FluidParcel.grid fp) &st-info5)]
+                                  (when (> drained 0.01)
+                                    (let [atm   (AtmosVolume.grid av)
+                                          cs    (PdeAtmosGrid.cell-size atm)
+                                          b-off (Vector3.init (* (- @(Array.unsafe-nth &st-info5 1) 16.0) fvs)
+                                                              (* (- @(Array.unsafe-nth &st-info5 2) 16.0) fvs)
+                                                              (* (- @(Array.unsafe-nth &st-info5 3) 16.0) fvs))
+                                          b-pos (Vector3.add fpos &b-off)
+                                          pock  (Array.unsafe-nth (TmblasWorld.pockets w) pid)
+                                          fev   (TmblasWorld.eval-total-field-excluding w pid &b-pos -1)
+                                          g-raw (if (>= @(TmblasPocket.host-inst-id pock) 0)
+                                                  (Vector3.sub (MlasFieldEval.grav &fev) (TmblasPocket.host-accel pock))
+                                                  @(MlasFieldEval.grav &fev))
+                                          g-mag (Vector3.mag &g-raw)
+                                          up-w  (if (> g-mag 0.05)
+                                                  (Vector3.mul &g-raw (/ -1.0 g-mag))
+                                                  (Vector3.init 0.0 1.0 0.0))
+                                          irot  (Quaternion.conjugate (AtmosVolume.local-rot av))
+                                          up-l  (Vector3.mul &(Quaternion.rotate &irot &up-w)
+                                                             (Double.clamp 4.5 34.0 (* 7.5 cs)))
+                                          rel   (Quaternion.rotate &irot &(Vector3.sub &b-pos (AtmosVolume.local-pos av)))
+                                          gx    (Double.clamp 2.5 29.5 (+ (/ @(Vector3.x &rel) (max tiny-st cs)) 16.0))
+                                          gy    (Double.clamp 2.5 29.5 (+ (/ @(Vector3.y &rel) (max tiny-st cs)) 16.0))
+                                          gz    (Double.clamp 2.5 29.5 (+ (/ @(Vector3.z &rel) (max tiny-st cs)) 16.0))
+                                          v-rat (/ (* fvs (* fvs fvs)) (max tiny-st (* cs (* cs cs))))
+                                          p-add (Double.clamp 10.0 95.0 (* (* drained v-rat) 95.0))
+                                          tk-st (Double.clamp 440.0 1650.0 @(Array.unsafe-nth &st-info5 4))]
+                                      (do
+                                        (FluidParcel.set-slab-dirty! fp true)
+                                        (ignore (PdeAtmosGrid.inject-buoyant-steam!
+                                                  atm gx gy gz 2.1 p-add tk-st &up-l))))))))))))
+                    (when (> mg-m 1.0)
                     (let [avols (GeodeScene.atmos-vols sc)]
                       (for [vi 0 (Array.length avols)]
                         (let [av  (Array.unsafe-nth avols vi)
@@ -1362,7 +1632,7 @@
                               (when (and (>= gx 2.0) (and (<= gx 30.0)
                                          (and (>= gy 2.0) (and (<= gy 30.0)
                                               (and (>= gz 2.0) (<= gz 30.0))))))
-                                (ignore (PdeAtmosGrid.spark-sphere! atm gx gy gz 2.5 1620.0))))))))))))))
+                                (ignore (PdeAtmosGrid.spark-sphere! atm gx gy gz 2.5 1620.0)))))))))))))))
 
         ;; 2. Step each active `AtmosVolume` & couple 6-DOF forces/torques/ruptures!
         (let [gpu?        @(GeodeScene.gpu-pde-on sc)
@@ -1377,8 +1647,33 @@
                                 (if (> tot-ab 160) 0.0144 0.0252))))
               dyn-mod     (if (and (not gpu?) (> tot-ab 300)) 4 2)
               dyn-sync-ct 0
-              rup-done?   false]
-          (for [vi 0 n-av]
+              rup-done?   false
+              par-map     (Array.replicate n-av &-1)
+              par-rels    (Array.replicate n-av &(Vector3.zero))]
+          (do
+            ;; Discover co-aligned 2-way nested `(coarse <-> fine)` `AtmosVolume` pairs (`PdeNestedSeam`)
+            ;; and wake sleeping/state-folded coarse parents whenever a nested fine child is awake!
+            (when (not gpu?)
+              (let [rel-tmp (Vector3.zero)]
+                (do
+                  (for [ci 0 n-av]
+                    (let [pvi (find-nested-atmos-parent sc ci &rel-tmp)]
+                      (when (>= pvi 0)
+                        (do
+                          (Array.aset! &par-map  ci pvi)
+                          (Array.aset! &par-rels ci (Vector3.copy &rel-tmp))))))
+                  (for [ci 0 n-av]
+                    (let [pvi @(Array.unsafe-nth &par-map ci)]
+                      (when (>= pvi 0)
+                        (if (>= @(Array.unsafe-nth &par-map pvi) 0)
+                          ;; Keep 2-way seam tree 1-hop flat per step so a parent never double-steps as a child!
+                          (Array.aset! &par-map ci -1)
+                          (when (PdeAtmosGrid.awake? (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci)))
+                            (let [atm-p (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) pvi))]
+                              (do
+                                (PdeAtmosGrid.set-awake!      atm-p true)
+                                (PdeAtmosGrid.set-calm-ticks! atm-p 0)))))))))))
+            (for [vi 0 n-av]
             (when (< vi (Array.length (GeodeScene.atmos-vols sc)))
               (let [pid @(AtmosVolume.pocket-id (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))]
                 (when (not (pocket-hibernating? sc pid))
@@ -1412,10 +1707,10 @@
                                         (when (and (not host?) (>= hd (* 0.95 cs)))
                                           (let [dgpos (BlasDynamics.geometric-center dbody)
                                                 rel-d (Quaternion.rotate &ivrot &(Vector3.sub &dgpos &vpos))]
-                                            (when (and (< (Vector3.mag &rel-d) (+ (* 17.5 cs) hd))
+                                            (when (and (< (Vector3.mag &rel-d) (+ (* 17.5 cs) (* 0.56 hd)))
                                                        (PdeAtmosGrid.box-has-gas?
                                                          (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
-                                                         @(Vector3.x &rel-d) @(Vector3.y &rel-d) @(Vector3.z &rel-d) hd))
+                                                         @(Vector3.x &rel-d) @(Vector3.y &rel-d) @(Vector3.z &rel-d) (* 0.56 hd)))
                                               (set! dyn-near true)))))))))
 
                               (if @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
@@ -1423,7 +1718,7 @@
                                 (when (and dyn-near
                                            (and (< dyn-sync-ct 2)
                                                 (and (= (Int.mod (+ @(GeodeScene.therm-tick sc) vi) dyn-mod) 0)
-                                                     (PdeAtmosGrid.awake? (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))))))
+                                                     (PdeAtmosGrid.has-gas? (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))))))
                                   (do
                                     (set! dyn-sync-ct (+ dyn-sync-ct 1))
                                     (sync-atmos-vol-solids! sc vi))))
@@ -1441,9 +1736,17 @@
                                               (+ @(AtmosVolume.dt-accum (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
                                                  (* dt-sim (if td-on ats 1.0)))
                                               dt)
+                                    has-ch? (let [hc false]
+                                              (do
+                                                (when (not gpu?)
+                                                  (for [ci 0 n-av]
+                                                    (when (= @(Array.unsafe-nth &par-map ci) vi)
+                                                      (set! hc true))))
+                                                hc))
                                     stg-ok? (or gpu?
-                                                (or (<= tot-ab 340)
-                                                    (= (Int.mod (+ @(GeodeScene.therm-tick sc) vi) (if (> tot-ab 680) 3 2)) 0)))
+                                                (or has-ch?
+                                                    (or (<= tot-ab 340)
+                                                        (= (Int.mod (+ @(GeodeScene.therm-tick sc) vi) (if (> tot-ab 680) 3 2)) 0))))
                                     run-a?  (and stg-ok? (or (not td-on) (>= acc-a 0.002)))]
                                 (if (not run-a?)
                                   (AtmosVolume.set-dt-accum! (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi) (min (* 2.2 max-adt) acc-a))
@@ -1502,26 +1805,9 @@
 
                                       (for [ast 0 1]
                                         (do
-                                          ;; 2B. Impart 6-DOF moving-wall velocity `v_lin + omega x (r - r_com)` & adiabatic `P * dV` compression
-                                          (when (and cpu-mut-ok? dyn-near)
-                                            (let [atm-m (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))]
-                                              (for [di 0 (min 63 (Array.length dlist))]
-                                                (let [db (Array.unsafe-nth dlist di)]
-                                                  (when (and (= @(DynBody.pocket-id db) pid) @(DynBody.awake db))
-                                                    (let [dbody (DynBody.body db)
-                                                          diid  @(BlasRigidBody.inst-id dbody)
-                                                          hd    @(DynBody.half-diag db)
-                                                          host? (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= diid viid))]
-                                                      (when (and (not host?) (>= hd (* 0.95 cs)))
-                                                        (let [c-rel (Quaternion.rotate &ivrot &(Vector3.sub (BlasRigidBody.com-pos dbody) &vpos))]
-                                                          (when (< (Vector3.mag &c-rel) (+ (* 17.5 cs) hd))
-                                                            (let [v-rel (Vector3.mul &(Quaternion.rotate &ivrot (BlasRigidBody.vel dbody)) t-rat-a)
-                                                                  w-rel (Vector3.mul &(Quaternion.rotate &ivrot (BlasRigidBody.omega dbody)) t-rat-a)]
-                                                              (ignore (PdeAtmosGrid.inject-moving-wall-bounded!
-                                                                        atm-m (+ di 1) &v-rel &w-rel &c-rel hd sub-adt))))))))))))
-
-                                          ;; 2B-2. Continuous 3D Swept Bow-Shock, Wake Tunnel Evacuation, Karman Vortex Street & Spin Swirl
-                                          ;;       for moving 6-DOF `DynBody`s (round-robin capped to <= 6 active gas sweeps/vol/frame!) & `FluidParcel` globs!
+                                          ;; 2B. Continuous 3D Swept Bow-Shock, Wake Tunnel Evacuation, Karman Vortex Street & Spin Swirl
+                                          ;;     for moving 6-DOF `DynBody`s (6-DOF cut-cell wall compression & `P * dV` now run natively
+                                          ;;     in CPU/GPU `TmvAtmosPde` via `PdeGrid.set-wall-motion!` + `(div-moving ...)`!)
                                           (let [atm-w (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))]
                                             (when (and cpu-mut-ok? (PdeAtmosGrid.has-gas? atm-w))
                                               (let [nd-w0   (min 63 (Array.length dlist))
@@ -1613,11 +1899,56 @@
                                                           (AtmosVolume.set-gpu-pend-dt! av-g (+ @(AtmosVolume.gpu-pend-dt av-g) sub-adt))
                                                           (AtmosVolume.set-gpu-pend-vrim! av-g vrim-v)
                                                           (AtmosVolume.set-gpu-pend-msub! av-g v-msub)))))
-                                                  (ignore (PdeAtmosGrid.step-ex!
-                                                            (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
-                                                            sub-adt
-                                                            vrim-v
-                                                            v-msub)))
+                                                  (if (>= @(Array.unsafe-nth &par-map vi) 0)
+                                                    () ;; Stepped in 2-way Berger-Colella sub-cycled lockstep by coarse parent `par-map[vi]`!
+                                                    (if (not has-ch?)
+                                                      (ignore (PdeAtmosGrid.step-ex!
+                                                                (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+                                                                sub-adt
+                                                                vrim-v
+                                                                v-msub))
+                                                      (let [dt-eff (let [d0 (min sub-adt (PdeAtmosGrid.effective-dt-cap
+                                                                                           (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))))]
+                                                                     (do
+                                                                       (for [ci 0 n-av]
+                                                                         (when (= @(Array.unsafe-nth &par-map ci) vi)
+                                                                           (do
+                                                                             (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci))
+                                                                               (sync-atmos-vol-solids! sc ci))
+                                                                             (let [atm-c  (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+                                                                                   atm-f  (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci))
+                                                                                   tiny-n (Double.pow 10.0 -295.0)
+                                                                                   rat    (Double.clamp 1.0 16.0 (/ (max tiny-n (PdeAtmosGrid.cell-size atm-c))
+                                                                                                                    (max tiny-n (PdeAtmosGrid.cell-size atm-f))))
+                                                                                   nsub   (Int.clamp 1 16 (Double.to-int (Double.ceil rat)))]
+                                                                               (set! d0 (min d0 (/ (* (PdeAtmosGrid.effective-dt-cap atm-f) (Double.from-int nsub)) rat)))))))
+                                                                       d0))]
+                                                        (do
+                                                          (for [ci 0 n-av]
+                                                            (when (= @(Array.unsafe-nth &par-map ci) vi)
+                                                              (ignore (PdeAtmosGrid.begin-nested-step!
+                                                                        (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+                                                                        (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci))
+                                                                        (Array.unsafe-nth &par-rels ci)))))
+                                                          (for [ci 0 n-av]
+                                                            (when (= @(Array.unsafe-nth &par-map ci) vi)
+                                                              (ignore (PdeAtmosGrid.step-nested-fine-subcycles!
+                                                                        (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+                                                                        (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci))
+                                                                        (Array.unsafe-nth &par-rels ci)
+                                                                        dt-eff
+                                                                        v-msub))))
+                                                          (ignore (PdeAtmosGrid.step-ex!
+                                                                    (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+                                                                    dt-eff
+                                                                    vrim-v
+                                                                    v-msub))
+                                                          (for [ci 0 n-av]
+                                                            (when (= @(Array.unsafe-nth &par-map ci) vi)
+                                                              (PdeAtmosGrid.end-nested-step!
+                                                                (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+                                                                (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci))
+                                                                (Array.unsafe-nth &par-rels ci)))))))))
 
                                                 ;; Feed sub-rupture chamber overpressure (`> 515 kPa`) as real hoop-stress tension into `TmvSolidPde` (throttled every 6 ticks)!
                                                 (when (and (= akind TMV_ATMOS_ANCHOR_BLAS)
@@ -1778,7 +2109,7 @@
                                                       (when gpu?
                                                         (do
                                                           (tmv-patm-zero-f32! (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-force atm-cur))  192)
-                                                          (tmv-patm-zero-f32! (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-torque atm-cur)) 192)))))))))))))))))))))))))))
+                                                          (tmv-patm-zero-f32! (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-torque atm-cur)) 192))))))))))))))))))))))))))))
 
         ;; 3. Shed continuous capsule-swept flame-and-charcoal-smoke blowout streamers behind 6-DOF projectiles
         ;;    emerging from ANY fiery/smoky cloud (capped to 4 active streamers/frame so 30+ boulders stay 60 FPS)!
@@ -1866,7 +2197,12 @@
                                                   (ignore (PdeAtmosGrid.shed-swept-wake-streamer!
                                                             watm wg0x wg0y wg0z wg1x wg1y wg1z r-puff p-puff t-puff &v-rel-w s-seed)))))))))))))))))))))))
         ;; 3B. Shed hollow 3D toroidal smoke / fire / SS13-purple-plasma / Venturi-steam rings emerging from gas clouds!
-        (step-vortex-ring-puffs! sc dt))))
+        (step-vortex-ring-puffs! sc dt)
+
+        ;; 4. Sync co-moving `TMV_LAYER_GAS` `TlasEntry` poses across all active `AtmosVolume`s for unified `CWBVH8` raymarching!
+        (let [avols (GeodeScene.atmos-vols sc)]
+          (for [vi 0 (Array.length avols)]
+            (ignore (sync-atmos-vol-tlas-pose! sc (Array.unsafe-nth avols vi))))))))
 
   ;; Peak pressure (`kPa`) across all visible `AtmosVolume`s near `(cam-pos, cam-scale)` (for HUD telemetry!)
   (defn active-pocket-max-pres-kpa [sc cam-pos cam-scale]
@@ -1908,7 +2244,7 @@
         (for [i 0 (Array.length avols)]
           (let [av  (Array.unsafe-nth avols i)
                 atm (AtmosVolume.grid av)]
-            (when (and (PdeAtmosGrid.has-visible-vol? atm) (refresh-atmos-vol-pose! sc av))
+            (when (and (PdeAtmosGrid.has-visible-vol? atm) (sync-atmos-vol-tlas-pose! sc av))
               (let [slot  @(AtmosVolume.gpu-slot av)
                     pid   @(AtmosVolume.pocket-id av)
                     pock  (Array.unsafe-nth (TmblasWorld.pockets w) pid)
@@ -1944,17 +2280,70 @@
               (set! pend? true))))
         pend?)))
 
-  ;; Pack the next GPU-dirty `AtmosVolume` (`256 KB`, `65,536 x u32`) into `out-words` and write its `[0..7]` slot into `out-slot1[0]`!
-  ;;   - Pass 1 prioritizes newly created/recycled volumes (`not slot-uploaded`) so fresh explosions never defer or flash stale VRAM!
+  ;; Sync CPU `AtmosVolume` `vi` directly into its `64^3` `PyramidBlas64` (`[16..47]^3`, `phase == 2u`, `FOLD_BIT` + surgical `dirty-pool-slots`)!
+  (defn sync-atmos-vol-to-blas! [sc vi]
+    (let [avols (GeodeScene.atmos-vols sc)]
+      (when (and (>= vi 0) (< vi (Array.length avols)))
+        (let [av   (Array.unsafe-nth avols vi)
+              atm  (AtmosVolume.grid av)
+              abid @(AtmosVolume.blas-id av)]
+          (do
+            (ignore (sync-atmos-vol-tlas-pose! sc av))
+            (when (and (>= abid TMV_BASE_NUM_BLAS) (< abid (Array.length (GeodeScene.blas-list sc))))
+              (let [blas  (Array.unsafe-nth (GeodeScene.blas-list sc) abid)
+                    dpids (the (Array Int) [])
+                    tchg? (PdeAtmosGrid.sync-to-blas64! atm blas (GeodeScene.ring-pool sc) &dpids)]
+                (do
+                  (for [k 0 (Array.length &dpids)]
+                    (queue-dirty-pool-slot! sc blas @(Array.unsafe-nth &dpids k)))
+                  (when tchg?
+                    (do
+                      (Array.aset! (GeodeScene.blas-dirty sc) abid true)
+                      (refresh-folded-total! sc)))
+                  (AtmosVolume.set-slot-uploaded! av true)))))))))
+
+  ;; Bind active `RingPool` brick slots for all visible GPU `AtmosVolume`s before `blas_topos` upload & `cs_atmos_pack`!
+  (defn bind-all-gpu-atmos-bricks! [sc force-pack?]
+    (let [avols (GeodeScene.atmos-vols sc)]
+      (for [vi 0 (Array.length avols)]
+        (let [av   (Array.unsafe-nth avols vi)
+              atm  (AtmosVolume.grid av)
+              abid @(AtmosVolume.blas-id av)
+              vis? (sync-atmos-vol-tlas-pose! sc av)]
+          (when (and (>= abid TMV_BASE_NUM_BLAS) (< abid (Array.length (GeodeScene.blas-list sc))))
+            (let [blas (Array.unsafe-nth (GeodeScene.blas-list sc) abid)]
+              (if (not vis?)
+                (let [s1   (PyramidBlas64.s1-occ blas)
+                      z0   (Uint32.from-long 0l)
+                      occ? false]
+                  (do
+                    (for [si 0 (Array.length s1)]
+                      (when (not (Uint32.= @(Array.unsafe-nth s1 si) z0))
+                        (set! occ? true)))
+                    (when occ?
+                      (do
+                        (PyramidBlas64.clear! blas (GeodeScene.ring-pool sc))
+                        (cslab-zero! (cinterop-u32-arr-ptr (PdeAtmosGrid.rpid-scratch atm)) 0 512)
+                        (Array.aset! (GeodeScene.blas-dirty sc) abid true)))))
+                (let [tchg? (PdeAtmosGrid.bind-gpu-bricks! atm blas (GeodeScene.ring-pool sc))]
+                  (do
+                    (when tchg?
+                      (do
+                        (Array.aset! (GeodeScene.blas-dirty sc) abid true)
+                        (AtmosVolume.set-slot-uploaded! av false)))
+                    (when force-pack?
+                      (AtmosVolume.set-slot-uploaded! av false)))))))))))
+
+  ;; Sync the next dirty CPU `AtmosVolume` directly into `PyramidBlas64` + `RingPool` (`FOLD_BIT` + surgical `dirty-pool-slots`)!
+  ;;   - Pass 1 prioritizes newly created/recycled volumes (`not slot-uploaded`) so fresh explosions never defer!
   ;;   - Pass 2 advances a true round-robin cursor in `out-slot1[1]` so active slots `2..7` are NEVER starved by slots `0..1`!
-  (defn pack-next-dirty-atmos-slot! [sc out-slot1 out-words]
+  (defn sync-next-dirty-cpu-atmos-blas! [sc out-slot1]
     (let [avols (GeodeScene.atmos-vols sc)
           nav   (Array.length avols)
           done? false]
       (do
         (while (< (Array.length out-slot1) 2)
           (Array.push-back! out-slot1 -1))
-        ;; Pass 1: un-uploaded visible volumes first
         (for [i 0 nav]
           (when (not done?)
             (let [av  (Array.unsafe-nth avols i)
@@ -1963,10 +2352,8 @@
                 (do
                   (Array.aset! out-slot1 0 @(AtmosVolume.gpu-slot av))
                   (Array.aset! out-slot1 1 i)
-                  (PdeAtmosGrid.pack-gpu-vol! atm out-words)
-                  (AtmosVolume.set-slot-uploaded! av true)
+                  (sync-atmos-vol-to-blas! sc i)
                   (set! done? true))))))
-        ;; Pass 2: round-robin dirty volumes starting after `out-slot1[1]`
         (when (and (not done?) (> nav 0))
           (let [start (Int.mod (max 0 (+ @(Array.unsafe-nth out-slot1 1) 1)) nav)]
             (for [k 0 nav]
@@ -1978,10 +2365,14 @@
                     (do
                       (Array.aset! out-slot1 0 @(AtmosVolume.gpu-slot av))
                       (Array.aset! out-slot1 1 i)
-                      (PdeAtmosGrid.pack-gpu-vol! atm out-words)
-                      (AtmosVolume.set-slot-uploaded! av true)
+                      (sync-atmos-vol-to-blas! sc i)
                       (set! done? true))))))))
         done?)))
+
+  (defn pack-next-dirty-atmos-slot! [sc out-slot1 out-words]
+    (do
+      (ignore out-words)
+      (sync-next-dirty-cpu-atmos-blas! sc out-slot1)))
 
   ;; Pocket-local vacuum line-of-sight shadow test: returns `true` iff no solid `TLAS_LAYER_MATTER`
   ;; shield occludes the segment `(src-pt -> dst-pt)` inside scale pocket `pid`!

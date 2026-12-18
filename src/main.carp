@@ -262,6 +262,15 @@
         nb         (Array.length blst)
         rock-pool? @(GeodeScene.pool-dirty sc)]
     (do
+      ;; Sync CPU `AtmosVolume`s -> `PyramidBlas64` + `dirty-pool-slots` BEFORE pool upload when running CPU fallback,
+      ;; OR bind GPU `AtmosVolume` `RingPool` slots & queue `cs_atmos_pack` BEFORE `blas_topos` upload!
+      (when (not @(GeodeScene.gpu-pde-on sc))
+        (let [slot1 (TmvApp.atmos-last-pid app)
+              u-cnt 0]
+          (while (and (or (< u-cnt 4) (and (< u-cnt 8) (GeodeScene.has-unuploaded-atmos-vol? sc)))
+                      (GeodeScene.sync-next-dirty-cpu-atmos-blas! sc slot1))
+            (set! u-cnt (+ u-cnt 1)))))
+
       (if rock-pool?
         (do
           (GeodeScene.sync-merged-headers! sc)
@@ -272,10 +281,12 @@
             @(RingPool.cap-pow2 (GeodeScene.ring-pool sc)))
           (GeodeScene.set-pool-dirty! sc false)
           (GeodeScene.clear-dirty-pool-slots! sc)
-          ;; Clear stale active-brick entries first, then re-queue all fluid parcels over the rock pool upload!
+          ;; Clear stale active-brick entries first, then re-queue all fluid & GPU gas parcels over the rock pool upload!
           (while (> (Array.length (GeodeScene.gpu-active-bricks sc)) 0)
             (ignore (Array.pop-back! (GeodeScene.gpu-active-bricks sc))))
-          (GeodeScene.rebind-all-fluid-bricks-for-gpu! sc))
+          (GeodeScene.rebind-all-fluid-bricks-for-gpu! sc)
+          (when @(GeodeScene.gpu-pde-on sc)
+            (GeodeScene.bind-all-gpu-atmos-bricks! sc true)))
         (let [dslots (GeodeScene.dirty-pool-slots sc)
               nd     (Array.length dslots)]
           (when (> nd 0)
@@ -316,8 +327,11 @@
                       (Array.aset! bdty fbid true)))
                   (FluidParcel.set-slab-dirty! fp false)))))))
 
-      ;; Upload dirty `blas_topo` AFTER `FluidParcel` `bind-active-bricks-gpu!` so newly flash-boiled
-      ;; Steam `RingPool` bricks always upload `s1_occ`/`dir` on the exact same frame `cs_fluid_bricks` runs!
+      (when @(GeodeScene.gpu-pde-on sc)
+        (GeodeScene.queue-gpu-pde! gpu sc))
+
+      ;; Upload dirty `blas_topo` AFTER both `FluidParcel.bind-active-bricks-gpu!` AND `AtmosVolume.bind-gpu-bricks!`
+      ;; so newly flash-boiled Steam & dilated Gas `RingPool` bricks always upload `s1_occ`/`dir` on the exact same frame!
       (for [b 0 nb]
         (when @(Array.unsafe-nth bdty b)
           (let [blas (Array.unsafe-nth blst b)]
@@ -345,16 +359,6 @@
               (cinterop-u32-arr-ptr &gchild) (Array.length &gchild))
             (GeodeScene.set-dag-dirty! sc false))))
 
-      (if @(GeodeScene.gpu-pde-on sc)
-        (GeodeScene.queue-gpu-pde! gpu sc)
-        (let [slot1 (TmvApp.atmos-last-pid app)
-              u-cnt 0]
-          (while (and (or (< u-cnt 4) (and (< u-cnt 8) (GeodeScene.has-unuploaded-atmos-vol? sc)))
-                      (GeodeScene.pack-next-dirty-atmos-slot! sc slot1 (TmvApp.atmos-vol-buf app)))
-            (do
-              (tmv-upload-atmos-vol gpu @(Array.unsafe-nth slot1 0) (cinterop-u32-arr-ptr (TmvApp.atmos-vol-buf app)))
-              (set! u-cnt (+ u-cnt 1))))))
-      (GeodeScene.pack-atmos-xforms-gpu! sc (TmvApp.cam-pos app) (TmvApp.cam-scale app) (TmvApp.atmos-xform app))
       (tmv-set-atmos-xform
         (cinterop-f32-arr-ptr (TmvApp.atmos-xform app))
         (GeodeScene.active-pocket-max-pres-kpa sc (TmvApp.cam-pos app) (TmvApp.cam-scale app))

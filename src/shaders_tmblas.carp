@@ -22,17 +22,15 @@
         "cwbvh_data.nodes" "cwbvh_data.prims"
         "dag_data.nodes"   "dag_data.children")
       @"
-// --- tmblas_voxels Stage 4: Multiscale CWBVH8 + HashDag64 + ALE Fluid/Thermal Raymarcher ---
+// --- tmblas_voxels Stage 5: Unified 3-Phase (`Solid / Liquid / Gas`) Multiscale CWBVH8 + HashDag64 + RingPool Raymarcher ---
 struct TmvUniforms {
-    cam_fwd:     vec4<f32>, // xyz = forward, w = tan_half_fov
-    cam_rgt:     vec4<f32>, // xyz = right,   w = aspect
-    cam_up:      vec4<f32>, // xyz = up,      w = time_sec
-    params0:     vec4<f32>, // x = f32(num_insts), y = f32(num_mlas_nodes), z = shade_mode (0..4), w = shadows_on
-    params1:     vec4<f32>, // x = ao_strength, y = log10_scale, z = g_const_cam, w = locked_flag
-    sun_dir:     vec4<f32>, // xyz = directional key light, w = sdf_smooth_flag
-    params2:     vec4<f32>, // x = f32(num_cwbvh_nodes), y = cone_tan, z = f32(num_dag_nodes), w = taylor_half_span
-    atmos_boxes: array<vec4<f32>, 8>, // [slot]: xyz = camera-rebased OBB center, w = half_span_cam (0 = empty/skip!)
-    atmos_irots: array<vec4<f32>, 8>, // [slot]: xyzw = camera-rebased OBB inv_rot quaternion
+    cam_fwd: vec4<f32>, // xyz = forward, w = tan_half_fov
+    cam_rgt: vec4<f32>, // xyz = right,   w = aspect
+    cam_up:  vec4<f32>, // xyz = up,      w = time_sec
+    params0: vec4<f32>, // x = f32(num_insts), y = f32(num_mlas_nodes), z = shade_mode (0..4), w = shadows_on
+    params1: vec4<f32>, // x = ao_strength, y = log10_scale, z = g_const_cam, w = locked_flag
+    sun_dir: vec4<f32>, // xyz = directional key light, w = sdf_smooth_flag
+    params2: vec4<f32>, // x = f32(num_cwbvh_nodes), y = cone_tan, z = f32(num_dag_nodes), w = taylor_half_span
 }
 
 struct BlasTopoGPU {
@@ -57,8 +55,8 @@ struct MlasBufGPU {
 }
 
 struct CwbvhBufGPU {
-    nodes: array<Cwbvh8NodeGPU, 128>,
-    prims: array<u32, 128>,
+    nodes: array<Cwbvh8NodeGPU, 160>,
+    prims: array<u32, 160>,
 }
 
 struct HashDagBufGPU {
@@ -74,7 +72,6 @@ struct HashDagBufGPU {
 @group(0) @binding(5) var<storage, read> pool_cells: array<u32>;
 @group(0) @binding(6) var<storage, read> cwbvh_data: CwbvhBufGPU;
 @group(0) @binding(7) var<storage, read> dag_data:   HashDagBufGPU;
-@group(0) @binding(8) var<storage, read> atmos_vol:  array<vec2<u32>, 262144>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -130,7 +127,7 @@ fn tmv_read_voxel_raw(blas_id: u32, vx: i32, vy: i32, vz: i32) -> u32 {
 
 fn tmv_voxel_solid_or_interior(blas_id: u32, vx: i32, vy: i32, vz: i32) -> bool {
     let raw = tmv_read_voxel_raw(blas_id, vx, vy, vz);
-    if (raw == 0u) { return false; }
+    if (raw == 0u || cblas_voxel_phase(raw) == 2u) { return false; }
     let q8 = (raw >> 8u) & 0xFFu;
     return (q8 == 0u) || (q8 <= 128u);
 }
@@ -142,7 +139,11 @@ fn tmv_voxel_sdf(blas_id: u32, vx: i32, vy: i32, vz: i32) -> f32 {
     let bz   = u32(vz >> 2);
     let slot = blas_topos[blas_id].dir[(bz * 16u + by) * 16u + bx];
     if (slot == 0u) { return 1.25; }
-    if ((slot & CBLAS_FOLD_BIT) != 0u) { return cblas_voxel_sdf(slot & CBLAS_PAYLOAD30); }
+    if ((slot & CBLAS_FOLD_BIT) != 0u) {
+        let fraw = slot & CBLAS_PAYLOAD30;
+        if (cblas_voxel_phase(fraw) == 2u) { return 1.25; }
+        return cblas_voxel_sdf(fraw);
+    }
     let pid  = slot & CBLAS_PAYLOAD30;
     let hdr  = pool_hdrs[pid];
     let lbit = u32((vx & 3) | ((vy & 3) << 2) | ((vz & 3) << 4));
@@ -172,7 +173,11 @@ fn tmv_sample_sdf(blas_id: u32, p: vec3<f32>) -> f32 {
         let bz   = u32(i0.z >> 2);
         let slot = blas_topos[blas_id].dir[(bz * 16u + by) * 16u + bx];
         if (slot == 0u) { return 1.25; }
-        if ((slot & CBLAS_FOLD_BIT) != 0u) { return cblas_voxel_sdf(slot & CBLAS_PAYLOAD30); }
+        if ((slot & CBLAS_FOLD_BIT) != 0u) {
+            let fraw = slot & CBLAS_PAYLOAD30;
+            if (cblas_voxel_phase(fraw) == 2u) { return 1.25; }
+            return cblas_voxel_sdf(fraw);
+        }
         let pid  = slot & CBLAS_PAYLOAD30;
         let hdr  = pool_hdrs[pid];
         let occ  = vec2<u32>(hdr.occ_lo, hdr.occ_hi);
@@ -299,7 +304,7 @@ fn tmv_fracture_fissure(p_vox: vec3<f32>, dmg: f32, pix_vox: f32) -> f32 {
 
 fn tmv_fluid_density(blas_id: u32, vx: i32, vy: i32, vz: i32) -> f32 {
     let raw = tmv_read_voxel_raw(blas_id, vx, vy, vz);
-    if (raw == 0u) { return 0.0; }
+    if (raw == 0u || cblas_voxel_phase(raw) == 2u) { return 0.0; }
     let q8 = (raw >> 8u) & 0xFFu;
     if (cblas_voxel_phase(raw) == 1u && q8 > 132u) { return 0.0; }
     return cblas_voxel_fill01(raw);
@@ -387,106 +392,6 @@ fn tmv_measure_fluid_slab(inst: TlasInstanceGPU, ro_cam: vec3<f32>, rd_cam: vec3
     return tau;
 }
 
-fn tmv_steam_cell(blas_id: u32, vx: i32, vy: i32, vz: i32) -> f32 {
-    let raw = tmv_read_voxel_raw(blas_id, vx, vy, vz);
-    if (raw == 0u || cblas_voxel_phase(raw) != 2u) { return 0.0; }
-    return cblas_voxel_fill01(raw);
-}
-
-fn tmv_sample_steam(blas_id: u32, p: vec3<f32>) -> f32 {
-    let q    = p - vec3<f32>(0.5);
-    let i0   = vec3<i32>(floor(q));
-    let f    = q - vec3<f32>(i0);
-    let c000 = tmv_steam_cell(blas_id, i0.x,     i0.y,     i0.z);
-    let c100 = tmv_steam_cell(blas_id, i0.x + 1, i0.y,     i0.z);
-    let c010 = tmv_steam_cell(blas_id, i0.x,     i0.y + 1, i0.z);
-    let c110 = tmv_steam_cell(blas_id, i0.x + 1, i0.y + 1, i0.z);
-    let c001 = tmv_steam_cell(blas_id, i0.x,     i0.y,     i0.z + 1);
-    let c101 = tmv_steam_cell(blas_id, i0.x + 1, i0.y,     i0.z + 1);
-    let c011 = tmv_steam_cell(blas_id, i0.x,     i0.y + 1, i0.z + 1);
-    let c111 = tmv_steam_cell(blas_id, i0.x + 1, i0.y + 1, i0.z + 1);
-    let c00  = mix(c000, c100, f.x);
-    let c10  = mix(c010, c110, f.x);
-    let c01  = mix(c001, c101, f.x);
-    let c11  = mix(c011, c111, f.x);
-    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
-}
-
-// 4-Tap Trilinear Steam Density Gradient Normal (`billowing cloud self-shading without flat cube faces!`)
-fn tmv_steam_grad_normal(blas_id: u32, p: vec3<f32>, fallback_ln: vec3<f32>) -> vec3<f32> {
-    let h  = 0.45;
-    let k0 = vec3<f32>( 1.0, -1.0, -1.0);
-    let k1 = vec3<f32>(-1.0, -1.0,  1.0);
-    let k2 = vec3<f32>(-1.0,  1.0, -1.0);
-    let k3 = vec3<f32>( 1.0,  1.0,  1.0);
-    let g  = -(k0 * tmv_sample_steam(blas_id, p + k0 * h)
-             + k1 * tmv_sample_steam(blas_id, p + k1 * h)
-             + k2 * tmv_sample_steam(blas_id, p + k2 * h)
-             + k3 * tmv_sample_steam(blas_id, p + k3 * h));
-    let gl = length(g);
-    return select(fallback_ln, g / max(gl, 1.0e-5), gl > 1.0e-4);
-}
-
-// Phase-Locked Trilinear + 2-Octave 3D Gyroid Cauliflower Volfog Steam Integrator (`matches AtmosVolume volfog!`)
-// Ray-jittered Beer-Lambert optical depth clamped at `t_bg_cam` (`0` wood-grain lattice bands, `0` cube silhouettes!)
-fn tmv_measure_steam_slab(inst: TlasInstanceGPU, ro_cam: vec3<f32>, rd_cam: vec3<f32>, t_hit_cam: f32, t_bg_cam: f32, out_nrm: ptr<function, vec3<f32>>) -> vec3<f32> {
-    let blas_id = bitcast<u32>(inst.meta_ext.y);
-    if (ctmblas_is_hashdag_id(blas_id)) { return vec3<f32>(0.0, t_hit_cam + 0.05, 0.6); }
-    let vs      = max(1.0e-6, inst.pos_vs.w);
-    let box     = tmv_intersect_obb(inst, ro_cam, rd_cam);
-    let t0_cam  = max(0.0, min(t_hit_cam, max(0.0, box.x)));
-    let t1      = min(t_bg_cam, max(t_hit_cam + vs * 0.5, box.y));
-    if (t1 <= t0_cam + vs * 0.05) { return vec3<f32>(0.0, t1, 0.6); }
-    let ro_v    = ctlas_quat_rot(inst.inv_rot, ro_cam - inst.pos_vs.xyz) / vs + vec3<f32>(32.0);
-    let rd_v    = ctlas_quat_rot(inst.inv_rot, rd_cam);
-    let tv0_raw = max(0.0, (t_hit_cam - vs * 0.95) / vs);
-    let tv1     = max(tv0_raw + 0.08, t1 / vs);
-    let step_v  = max(0.42, (tv1 - tv0_raw) / 18.0);
-    let jit     = fract(sin(dot(rd_cam * 2048.0, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
-    let sw_t    = u.cam_up.w;
-    var tv      = tv0_raw + (0.15 + 0.70 * jit) * step_v;
-    var tau: f32    = 0.0;
-    var dome_w: f32 = 0.0;
-    var w_sum: f32  = 0.0;
-    var peak_d: f32 = -1.0;
-    var p_peak      = ro_v + rd_v * (tv0_raw + 0.5);
-    for (var s: u32 = 0u; s < 18u; s = s + 1u) {
-        if (tv > tv1) { break; }
-        let p     = ro_v + rd_v * tv;
-        let u_rel = (p - vec3<f32>(32.0)) * (1.0 / 15.5);
-        let rad_r = length(u_rel);
-        if (rad_r < 0.98) {
-            let base_d = max(0.0, tmv_sample_steam(blas_id, p) - 0.025);
-            if (base_d > 0.002) {
-                let pg1  = p * 0.48 + vec3<f32>(sw_t * 0.55, -sw_t * 1.95, -sw_t * 0.45);
-                let g1   = dot(sin(pg1), cos(pg1.yzx)) * 0.3333;
-                let b1   = 1.0 - abs(g1);
-                let pg2  = p * 1.22 + vec3<f32>(g1 * 1.35 - sw_t * 0.95, -sw_t * 3.20, g1 * 1.15 + sw_t * 0.85);
-                let g2   = dot(sin(pg2), cos(pg2.yzx)) * 0.3333;
-                let b2   = 1.0 - abs(g2);
-                let dome = clamp(b1 * 0.64 + b2 * 0.36, 0.0, 1.0);
-                let env  = 1.0 - smoothstep(0.62, 0.98, rad_r + (0.58 - dome) * 0.24);
-                let puff = smoothstep(0.18, 0.76, dome + base_d * 0.35);
-                let d    = base_d * (0.45 + 1.35 * dome) * puff * env;
-                if (d > peak_d) {
-                    peak_d = d;
-                    p_peak = p;
-                }
-                tau    += d * step_v;
-                dome_w += dome * d;
-                w_sum  += d;
-            }
-        }
-        tv += step_v;
-    }
-    if (peak_d > 0.004) {
-        let ln_s = tmv_steam_grad_normal(blas_id, p_peak, -rd_v);
-        *out_nrm = normalize(ctlas_quat_rot(inst.rot, ln_s));
-    }
-    let avg_dome = select(0.62, dome_w / max(w_sum, 1.0e-5), w_sum > 1.0e-4);
-    return vec3<f32>(tau, t1 + vs * 0.15, avg_dome);
-}
-
 // Unconditional Sub-Voxel Secant/Bisection Root Polish (even across `occ == 0 -> 1` diagonal entries!)
 fn tmv_polish_sdf_root(
     blas_id: u32, ro_v: vec3<f32>, rd_v: vec3<f32>,
@@ -533,7 +438,6 @@ fn tmv_march_instance(
     ray_flags:   u32
 ) -> BlasHit {
     let shadow_only = (ray_flags & 1u) != 0u;
-    let skip_steam  = (ray_flags & 2u) != 0u;
     var res = BlasHit(false, 1.0e30, vec3<f32>(0.0, 1.0, 0.0), vec3<i32>(0), 0u, 0u, 1.0, 295.0, 0.0, false, false, 0u, 1.0, 1.0, inst_idx, 0u);
     let blas_id = bitcast<u32>(inst.meta_ext.y);
 
@@ -640,7 +544,11 @@ fn tmv_march_instance(
                 skip = 4;
             } else if ((slot & CBLAS_FOLD_BIT) != 0u) {
                 let raw = slot & CBLAS_PAYLOAD30;
-                if (shadow_only || !sdf_on) {
+                if (cblas_voxel_phase(raw) == 2u) {
+                    // Folded `phase == 2` Gas bricks (`460 kPa` chambers) never block primary/refraction/shadow surface rays!
+                    has_prev = false;
+                    skip = 4;
+                } else if (shadow_only || !sdf_on) {
                     res.hit       = true;
                     res.t_cam     = tv * vs;
                     res.world_nrm = normalize(ctlas_quat_rot(inst.rot, ln));
@@ -651,32 +559,33 @@ fn tmv_march_instance(
                     res.temp_k    = cblas_voxel_temp_k(raw);
                     res.is_folded = true;
                     return res;
+                } else {
+                    let d = tmv_sample_sdf(blas_id, pos);
+                    if (d <= 0.004) {
+                        let tv_hit     = tmv_polish_sdf_root(blas_id, ro_v, rd_v, t_start_v, tv_prev, d_prev, has_prev, tv, d);
+                        let p_hit_v    = ro_v + rd_v * tv_hit;
+                        let eff_ln     = tmv_sdf_grad_normal(blas_id, p_hit_v, ln);
+                        var sm_tk: f32 = 295.0;
+                        var sm_dm: f32 = 0.0;
+                        let mraw       = tmv_pick_sdf_material_and_temp(blas_id, p_hit_v, raw, &sm_tk, &sm_dm);
+                        res.hit        = true;
+                        res.t_cam      = tv_hit * vs;
+                        res.world_nrm  = normalize(ctlas_quat_rot(inst.rot, eff_ln));
+                        res.local_vox  = vec3<i32>(floor(p_hit_v));
+                        res.mat_id     = max(1u, mraw & 0xFFu);
+                        res.phase      = cblas_voxel_phase(mraw);
+                        res.fill       = cblas_voxel_fill01(mraw);
+                        res.temp_k     = sm_tk;
+                        res.dmg        = sm_dm;
+                        res.is_folded  = true;
+                        return res;
+                    }
+                    tv_prev  = tv;
+                    d_prev   = d;
+                    has_prev = true;
+                    tv       = tv + max(0.16, d * 0.88);
+                    continue;
                 }
-                let d = tmv_sample_sdf(blas_id, pos);
-                if (d <= 0.004) {
-                    let tv_hit     = tmv_polish_sdf_root(blas_id, ro_v, rd_v, t_start_v, tv_prev, d_prev, has_prev, tv, d);
-                    let p_hit_v    = ro_v + rd_v * tv_hit;
-                    let eff_ln     = tmv_sdf_grad_normal(blas_id, p_hit_v, ln);
-                    var sm_tk: f32 = 295.0;
-                    var sm_dm: f32 = 0.0;
-                    let mraw       = tmv_pick_sdf_material_and_temp(blas_id, p_hit_v, raw, &sm_tk, &sm_dm);
-                    res.hit        = true;
-                    res.t_cam      = tv_hit * vs;
-                    res.world_nrm  = normalize(ctlas_quat_rot(inst.rot, eff_ln));
-                    res.local_vox  = vec3<i32>(floor(p_hit_v));
-                    res.mat_id     = max(1u, mraw & 0xFFu);
-                    res.phase      = cblas_voxel_phase(mraw);
-                    res.fill       = cblas_voxel_fill01(mraw);
-                    res.temp_k     = sm_tk;
-                    res.dmg        = sm_dm;
-                    res.is_folded  = true;
-                    return res;
-                }
-                tv_prev  = tv;
-                d_prev   = d;
-                has_prev = true;
-                tv       = tv + max(0.16, d * 0.88);
-                continue;
             } else {
                 let pid  = slot & CBLAS_PAYLOAD30;
                 let hdr  = pool_hdrs[pid];
@@ -685,24 +594,8 @@ fn tmv_march_instance(
                     let raw = pool_cells[pid * 64u + lbit];
                     let ph  = cblas_voxel_phase(raw);
                     if (ph == 2u) {
-                        if (shadow_only || skip_steam) {
-                            skip = 1;
-                        } else if (sdf_on || cblas_test_u64(vec2<u32>(hdr.solid_lo, hdr.solid_hi), lbit)) {
-                            let vox_i     = vec3<i32>(vx, vy, vz);
-                            let st_ln     = select(ln, tmv_smooth_fluid_normal(blas_id, vox_i, ln), sdf_on);
-                            res.hit       = true;
-                            res.t_cam     = tv * vs;
-                            res.world_nrm = normalize(ctlas_quat_rot(inst.rot, st_ln));
-                            res.local_vox = vox_i;
-                            res.mat_id    = max(1u, raw & 0xFFu);
-                            res.phase     = ph;
-                            res.fill      = cblas_voxel_fill01(raw);
-                            res.temp_k    = cblas_voxel_temp_k(raw);
-                            res.is_folded = false;
-                            return res;
-                        } else {
-                            skip = 1;
-                        }
+                        // Unfolded `phase == 2` Gas/Steam voxels integrate volumetrically — never terminate surface/refraction rays!
+                        skip = 1;
                     } else if (!sdf_on) {
                         if (cblas_test_u64(vec2<u32>(hdr.solid_lo, hdr.solid_hi), lbit)) {
                             res.hit   = true;
@@ -815,7 +708,9 @@ fn tmv_trace_multiscale(
     while (leaf_guard < 96u && ctlas_cwbvh8_next_leaf(num_bvh, ro_cam, inv_d, best.t_cam, &stack_id, &stack_t, &sp, &leaf_id, &leaf_tn)) {
         leaf_guard = leaf_guard + 1u;
         if (leaf_id >= n_inst || i32(leaf_id) == skip_inst || leaf_tn >= best.t_cam) { continue; }
-        let inst    = tlas_insts[leaf_id];
+        let inst  = tlas_insts[leaf_id];
+        let lmask = bitcast<u32>(inst.meta_ext.z);
+        if ((lmask & 32u) != 0u) { continue; } // Pure `TMV_LAYER_GAS` BLASes contain `0` solid/liquid surfaces!
         let hit_box = tmv_intersect_obb(inst, ro_cam, rd_cam);
         let t_ent   = max(0.0, hit_box.x);
         let t_ext   = min(hit_box.y, best.t_cam);
@@ -1191,7 +1086,7 @@ fn tmv_shade_surface(hit: BlasHit, ro: vec3<f32>, rd: vec3<f32>, cone_tan: f32, 
     return col;
 }
 
-// --- Stage 5: 8-Slot Multi-OBB 6-DOF `32^3` `f16x2 + u8x4` Vacuum Pressure, Soot/Vapor, Venturi Jet & SS13 Plasma Fire Integrator ---
+// --- Stage 5: Unified 3-Phase (`phase == 2u`) `PyramidBlas64` + `RingPool` + `CWBVH8` Gas Integrator (`0` `@binding(8)`!) ---
 struct AtmosSamp {
     pkpa:  f32,
     tkel:  f32,
@@ -1201,39 +1096,80 @@ struct AtmosSamp {
     arc:   f32,
 }
 
-fn tmv_read_atmos_cell(slot_base: u32, ix: i32, iy: i32, iz: i32) -> AtmosSamp {
+fn tmv_decode_gas_voxel(raw: u32, is_fluid_layer: bool) -> AtmosSamp {
+    if (raw == 0u || cblas_voxel_phase(raw) != 2u) {
+        return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0);
+    }
+    let mat  = raw & 0xFFu;
+    let q8   = (raw >> 8u) & 0xFFu;
+    let tkel = cblas_voxel_temp_k(raw);
+    let fq   = (raw >> 23u) & 0x1Fu;
+    let f01  = f32(fq) * (1.0 / 31.0);
+    if (is_fluid_layer) {
+        // Interfacial boiling steam froth (`mat 11u`) inside `TMV_LAYER_FLUID` (`FluidParcel`)
+        return AtmosSamp(f01 * 75.0, tkel, -0.21, 0.0, f01 * 1.65, 0.0);
+    }
+    let up   = f32(q8) * (1.0 / 255.0);
+    let pkpa = 1600.0 * up * up;
+    switch (mat) {
+        case 11u: { return AtmosSamp(pkpa, tkel, -0.21, 0.0, f01 * 2.55, 0.0); }
+        case 12u: {
+            let o2_f = f32(max(1u, fq) - 1u) * (0.30 / 30.0);
+            return AtmosSamp(pkpa, tkel, -o2_f, 0.0, 0.0, 0.0);
+        }
+        case 13u: { return AtmosSamp(pkpa, tkel, f01 * 4.5, 0.0, 0.0, 0.0); }
+        case 14u: { return AtmosSamp(pkpa, tkel, -0.05, f01 * 2.55, 0.0, 0.0); }
+        case 15u: {
+            let sv  = f32(q8 & 0xFu) * (2.4 / 15.0);
+            let up4 = f32((q8 >> 4u) & 0xFu) * (1.0 / 15.0);
+            return AtmosSamp(1600.0 * up4 * up4, max(tkel, 2840.0), 0.0, sv, 0.0, f01 * 3.1);
+        }
+        default: { return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0); }
+    }
+}
+
+fn tmv_read_gas_cell(blas_id: u32, is_fluid_layer: bool, ix: i32, iy: i32, iz: i32) -> AtmosSamp {
     if (ix < 0 || iy < 0 || iz < 0 || ix >= 32 || iy >= 32 || iz >= 32) {
         return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0);
     }
-    let pk = atmos_vol[slot_base + u32((iz * 32 + iy) * 32 + ix)];
-    if ((pk.x | pk.y) == 0u) {
-        return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0);
-    }
-    let pt     = unpack2x16float(pk.x);
-    let pkpa   = select(0.0, clamp(pt.x, 0.0, 65000.0), pt.x >= 0.0 && pt.x <= 65500.0);
-    let tkel   = select(2.7, clamp(pt.y, 0.0, 65000.0), pt.y >= 0.0 && pt.y <= 65500.0);
-    let w1     = pk.y;
-    let b_soot = w1 & 0xFFu;
-    let b_vap  = (w1 >> 8u) & 0xFFu;
-    let b_arc  = (w1 >> 16u) & 0xFFu;
-    let b_spec = (w1 >> 24u) & 0xFFu;
-    let spec_v = select(-f32(b_spec) * 0.01, (f32(b_spec - 128u) / 127.0) * 4.0, b_spec > 128u);
-    return AtmosSamp(pkpa, tkel, spec_v, f32(b_soot) * 0.01, f32(b_vap) * 0.01, f32(b_arc) * (1.0 / 85.0));
+    let raw = tmv_read_voxel_raw(blas_id, ix + 16, iy + 16, iz + 16);
+    return tmv_decode_gas_voxel(raw, is_fluid_layer);
 }
 
-fn tmv_sample_atmos_trilinear(slot_base: u32, q_grid: vec3<f32>) -> AtmosSamp {
+fn tmv_sample_gas_trilinear(blas_id: u32, is_fluid_layer: bool, q_grid: vec3<f32>) -> AtmosSamp {
     let q  = clamp(q_grid - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(31.0));
     let i0 = min(vec3<i32>(floor(q)), vec3<i32>(30));
-    let f  = clamp(q - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
-    let c000 = tmv_read_atmos_cell(slot_base, i0.x,     i0.y,     i0.z);
-    let c100 = tmv_read_atmos_cell(slot_base, i0.x + 1, i0.y,     i0.z);
-    let c010 = tmv_read_atmos_cell(slot_base, i0.x,     i0.y + 1, i0.z);
-    let c110 = tmv_read_atmos_cell(slot_base, i0.x + 1, i0.y + 1, i0.z);
-    let c001 = tmv_read_atmos_cell(slot_base, i0.x,     i0.y,     i0.z + 1);
-    let c101 = tmv_read_atmos_cell(slot_base, i0.x + 1, i0.y,     i0.z + 1);
-    let c011 = tmv_read_atmos_cell(slot_base, i0.x,     i0.y + 1, i0.z + 1);
-    let c111 = tmv_read_atmos_cell(slot_base, i0.x + 1, i0.y + 1, i0.z + 1);
-    // Activity-weighted intensive `tkel` prevents `2.7 K` vacuum cells from chilling fireball rims!
+    let v0 = i0 + vec3<i32>(16);
+
+    // Sparse `4x4x4` brick + `FOLD_BIT` fast path (`75%` of queries lie inside 1 brick -> `0` RingPool reads on empty/folded bricks!)
+    if ((v0.x & 3) < 3 && (v0.y & 3) < 3 && (v0.z & 3) < 3) {
+        let bx   = u32(v0.x >> 2);
+        let by   = u32(v0.y >> 2);
+        let bz   = u32(v0.z >> 2);
+        let slot = blas_topos[blas_id].dir[(bz * 16u + by) * 16u + bx];
+        if (slot == 0u) {
+            return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0);
+        }
+        if ((slot & CBLAS_FOLD_BIT) != 0u) {
+            return tmv_decode_gas_voxel(slot & CBLAS_PAYLOAD30, is_fluid_layer);
+        }
+        let pid = slot & CBLAS_PAYLOAD30;
+        let hdr = pool_hdrs[pid];
+        if ((hdr.occ_lo | hdr.occ_hi) == 0u) {
+            return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0);
+        }
+    }
+
+    let f    = clamp(q - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
+    let c000 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x,     i0.y,     i0.z);
+    let c100 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x + 1, i0.y,     i0.z);
+    let c010 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x,     i0.y + 1, i0.z);
+    let c110 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x + 1, i0.y + 1, i0.z);
+    let c001 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x,     i0.y,     i0.z + 1);
+    let c101 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x + 1, i0.y,     i0.z + 1);
+    let c011 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x,     i0.y + 1, i0.z + 1);
+    let c111 = tmv_read_gas_cell(blas_id, is_fluid_layer, i0.x + 1, i0.y + 1, i0.z + 1);
+    // Activity-weighted intensive `tkel` prevents `2.7 K` vacuum cells from chilling fireball & steam rims!
     let w000 = max(c000.pkpa + (c000.soot + c000.vapor + c000.arc) * 14.0, 1.0e-5);
     let w100 = max(c100.pkpa + (c100.soot + c100.vapor + c100.arc) * 14.0, 1.0e-5);
     let w010 = max(c010.pkpa + (c010.soot + c010.vapor + c010.arc) * 14.0, 1.0e-5);
@@ -1258,44 +1194,46 @@ fn tmv_sample_atmos_trilinear(slot_base: u32, q_grid: vec3<f32>) -> AtmosSamp {
 }
 
 // Evaluate single-step volumetric optical depth increment `d_tau = out.w` and weighted radiance `d_tau * col = out.xyz`
-// for `AtmosVolume` `slot` at camera ray distance `tc` across physical camera step `dt_cam`.
-fn tmv_eval_atmos_step(
-    slot:   u32,
-    tc:     f32,
-    dt_cam: f32,
-    ro_cam: vec3<f32>,
-    rd_cam: vec3<f32>,
-    mode:   i32
+// for unified `PyramidBlas64` instance `inst_idx` (`TMV_LAYER_GAS` or `TMV_LAYER_FLUID` steam froth) at `tc`.
+fn tmv_eval_gas_blas_step(
+    inst_idx: u32,
+    tc:       f32,
+    dt_cam:   f32,
+    ro_cam:   vec3<f32>,
+    rd_cam:   vec3<f32>,
+    mode:     i32
 ) -> vec4<f32> {
-    let abox  = u.atmos_boxes[slot];
-    let hspan = abox.w;
-    let airot = u.atmos_irots[slot];
-    let ploc  = ctlas_quat_rot(airot, (ro_cam + rd_cam * tc) - abox.xyz);
-    let u_rel = ploc / max(hspan, 1.0e-5);
-    let au    = abs(u_rel);
-    let box_m = max(au.x, max(au.y, au.z));
+    let inst    = tlas_insts[inst_idx];
+    let blas_id = bitcast<u32>(inst.meta_ext.y);
+    let lmask   = bitcast<u32>(inst.meta_ext.z);
+    let is_fl   = (lmask & 16u) != 0u;
+    let vs      = max(inst.pos_vs.w, 1.0e-6);
+    let hspan   = 16.0 * vs;
+    let ploc    = ctlas_quat_rot(inst.inv_rot, (ro_cam + rd_cam * tc) - inst.pos_vs.xyz);
+    let u_rel   = ploc / hspan;
+    let au      = abs(u_rel);
+    let box_m   = max(au.x, max(au.y, au.z));
     if (box_m >= 0.985) {
         return vec4<f32>(0.0);
     }
 
-    let slot_base = slot * 32768u;
-    let qg        = (u_rel * 0.5 + vec3<f32>(0.5)) * 32.0;
-    let av        = tmv_sample_atmos_trilinear(slot_base, qg);
-    let pkpa      = av.pkpa;
-    let soot      = av.soot;
-    let vapor     = av.vapor;
-    let arc       = av.arc;
+    let qg    = (u_rel * 0.5 + vec3<f32>(0.5)) * 32.0;
+    let av    = tmv_sample_gas_trilinear(blas_id, is_fl, qg);
+    let pkpa  = av.pkpa;
+    let soot  = av.soot;
+    let vapor = av.vapor;
+    let arc   = av.arc;
     if (pkpa <= 0.10 && soot <= 0.006 && vapor <= 0.006 && arc <= 0.012) {
         return vec4<f32>(0.0);
     }
 
-    let cell_w  = max(hspan * 0.0625, 1.0e-5);
-    let dt_norm = dt_cam / cell_w; // Step length in `32^3` atmos cells
+    let dt_norm = dt_cam / vs; // Step length in `32^3` gas cells
     let tkel    = av.tkel;
     let spec    = av.spec; // > 0 = c_plasma (mol/m^3), <= 0 = -o2_frac
     let sw_t    = u.cam_up.w;
 
     if (mode == 4) {
+        if (is_fl) { return vec4<f32>(0.0); }
         // Mode 4: SS13 3D Volumetric Pressure Isobar, O2 Breathability, Overpressure & Tesla Arc Inspector!
         let obb_w4 = (1.0 - smoothstep(0.88, 0.985, box_m)) * smoothstep(0.10, 2.0, pkpa + arc * 25.0);
         if (obb_w4 <= 0.002) { return vec4<f32>(0.0); }
@@ -1335,27 +1273,26 @@ fn tmv_eval_atmos_step(
         let b2  = 1.0 - abs(g2);
         dome    = clamp(b1 * 0.64 + b2 * 0.36, 0.0, 1.0);
         crease  = clamp((1.0 - b1) * 0.62 + (1.0 - b2) * 0.38, 0.0, 1.0);
-        bill    = 0.24 * (0.62 - dome);
+        bill    = 0.20 * (0.62 - dome);
     } else {
         bill = 0.04 * sin(qg.x * 0.85 + sw_t * 2.2) * cos(qg.y * 0.85 - sw_t * 1.8);
     }
 
-    // L4 Rounded-OBB superellipsoid envelope (`0.64..0.96`): soft organic edges with 0 bowling-ball orb clipping & 0 cube corners!
+    // Soft L4 rounded-OBB rim feather (`0.76..0.98`): organic cloud rims with ZERO `rad_r < 0.98` bowling-ball cage!
     let au2   = au * au;
     let r_obl = pow(dot(au2, au2), 0.25);
-    let obb_w = (1.0 - smoothstep(0.64, 0.96, r_obl + bill * 0.85))
-              * (1.0 - smoothstep(0.86, 0.985, box_m))
+    let obb_w = (1.0 - smoothstep(0.76, 0.98, r_obl + bill * 0.65))
+              * (1.0 - smoothstep(0.88, 0.99, box_m))
               * smoothstep(0.08, 1.8, pkpa + (soot + vapor) * 14.0 + arc * 22.0);
     if (obb_w <= 0.002) {
         return vec4<f32>(0.0);
     }
 
-    // World-space directional sun lighting transformed into OBB local frame (never flips when host 6-DOF body tumbles!)
-    let sun_loc = ctlas_quat_rot(airot, normalize(u.sun_dir.xyz));
+    // World-space directional sun lighting transformed into BLAS local frame (never flips when host 6-DOF body tumbles!)
+    let sun_loc = ctlas_quat_rot(inst.inv_rot, normalize(u.sun_dir.xyz));
     let u_dir   = u_rel / max(length(u_rel), 0.35);
     let sun_lit = 0.34 + 0.66 * clamp(dot(u_dir, sun_loc) * 0.5 + 0.52, 0.0, 1.0) * (0.55 + 0.65 * dome);
 
-    // Mode 0..3: Orthogonal Carbon Soot (always dark charcoal/ash) vs. Water Vapor/Venturi Mist (always white) + Fire Creases!
     let rho_n = clamp((pkpa * 120.0) / (max(tkel, 180.0) * 32.0), 0.0, 1.5);
     let vein  = clamp(crease * 1.25, 0.0, 1.0);
     var sig   = 0.0;
@@ -1386,11 +1323,11 @@ fn tmv_eval_atmos_step(
         emi += d_smoke * smk_col;
     }
     if (vapor > 0.008) {
-        // Clean Boiled Water Steam & Cold Venturi Condensation: sunlit white/cyan mist at ANY temperature (never stamps black wakes!)
-        let vap_fold = 0.65 + 0.90 * dome;
-        let d_vap    = 0.10 * clamp(vapor, 0.0, 2.55) * vap_fold * obb_w;
+        // Clean Boiled Water Steam & Cold Venturi Condensation: sunlit white/cyan mist at ANY temperature!
+        let vap_fold = 0.65 + 0.95 * dome;
+        let d_vap    = 0.105 * clamp(vapor, 0.0, 2.55) * vap_fold * obb_w;
         let vap_lit  = 0.48 + 0.52 * sun_lit;
-        let vap_col  = vec3<f32>(0.72, 0.85, 0.98) * vap_lit + tmv_blackbody_glow(tkel) * 0.16;
+        let vap_col  = vec3<f32>(0.74, 0.86, 0.98) * vap_lit + tmv_blackbody_glow(tkel) * 0.18;
         sig += d_vap * 0.80;
         emi += d_vap * vap_col;
     }
@@ -1402,7 +1339,7 @@ fn tmv_eval_atmos_step(
         sig += d_arc * 0.32;
         emi += d_arc * a_col * 1.75;
     }
-    if (tkel > 530.0) {
+    if (tkel > 530.0 && (!is_fl)) {
         // Sharp Molten Fire Creases between Puffy Charcoal Domes (`vein` high in creases & hot core!)
         let core_boost = smoothstep(1650.0, 2900.0, tkel) * 0.38;
         let t_turb     = tkel * (0.26 + 0.98 * clamp(vein + core_boost, 0.0, 1.15));
@@ -1431,39 +1368,64 @@ fn tmv_eval_atmos_step(
     return vec4<f32>(0.0);
 }
 
-// Sorted front-to-back intersection of all 8 co-moving 6-DOF `AtmosVolume` OBBs along `[0, max_t_cam]`
-fn tmv_collect_atmos_hits(
+// Unified `80-Byte` `CWBVH8` Front-to-Back Priority-Stack Gas Segment Collector (`layer_msk`: `32u = Gas`, `48u = Gas + Boiling Froth`)
+fn tmv_collect_gas_cwbvh(
     ro_cam:    vec3<f32>,
     rd_cam:    vec3<f32>,
     max_t_cam: f32,
-    hit_slots: ptr<function, array<u32, 8>>,
-    hit_tent:  ptr<function, array<f32, 8>>,
-    hit_text:  ptr<function, array<f32, 8>>
+    layer_msk: u32,
+    hit_insts: ptr<function, array<u32, 12>>,
+    hit_tent:  ptr<function, array<f32, 12>>,
+    hit_text:  ptr<function, array<f32, 12>>
 ) -> u32 {
-    var nhit: u32 = 0u;
-    for (var s: u32 = 0u; s < 8u; s = s + 1u) {
-        let abox  = u.atmos_boxes[s];
-        let hspan = abox.w;
-        if (hspan <= 0.0) { continue; }
-        let airot  = u.atmos_irots[s];
-        let ro_loc = ctlas_quat_rot(airot, ro_cam - abox.xyz);
-        let rd_loc = ctlas_quat_rot(airot, rd_cam);
-        let inv_d  = vec3<f32>(cblas_safe_rcp(rd_loc.x), cblas_safe_rcp(rd_loc.y), cblas_safe_rcp(rd_loc.z));
-        let t0b    = (-vec3<f32>(hspan) - ro_loc) * inv_d;
-        let t1b    = ( vec3<f32>(hspan) - ro_loc) * inv_d;
+    let n_inst  = u32(u.params0.x);
+    let num_bvh = u32(u.params2.x);
+    if (n_inst == 0u || num_bvh == 0u) { return 0u; }
+
+    let inv_d = ctlas_cwbvh8_inv_dir(rd_cam);
+    var stack_id: array<u32, 24>;
+    var stack_t:  array<f32, 24>;
+    var sp:       u32 = 0u;
+    var leaf_id:  u32 = 0u;
+    var leaf_tn:  f32 = 0.0;
+    ctlas_cwbvh8_init_stack(&stack_id, &stack_t, &sp, num_bvh);
+
+    var nhit: u32  = 0u;
+    var guard: u32 = 0u;
+    while (guard < 96u && ctlas_cwbvh8_next_leaf(num_bvh, ro_cam, inv_d, max_t_cam, &stack_id, &stack_t, &sp, &leaf_id, &leaf_tn)) {
+        guard = guard + 1u;
+        if (leaf_id >= n_inst || leaf_tn >= max_t_cam) { continue; }
+        let inst  = tlas_insts[leaf_id];
+        let lmask = bitcast<u32>(inst.meta_ext.z);
+        if ((lmask & layer_msk) == 0u) { continue; }
+        let blas_id = bitcast<u32>(inst.meta_ext.y);
+        if (ctmblas_is_hashdag_id(blas_id)) { continue; }
+        let vs = inst.pos_vs.w;
+        if (vs <= 1.0e-7 || vs > 1.0e7) { continue; }
+
+        let hspan  = 16.0 * vs;
+        let ro_loc = ctlas_quat_rot(inst.inv_rot, ro_cam - inst.pos_vs.xyz);
+        let rd_loc = ctlas_quat_rot(inst.inv_rot, rd_cam);
+        let inv_dl = vec3<f32>(cblas_safe_rcp(rd_loc.x), cblas_safe_rcp(rd_loc.y), cblas_safe_rcp(rd_loc.z));
+        let t0b    = (-vec3<f32>(hspan) - ro_loc) * inv_dl;
+        let t1b    = ( vec3<f32>(hspan) - ro_loc) * inv_dl;
         let tmin3  = min(t0b, t1b);
         let tmax3  = max(t0b, t1b);
         let t_ent  = max(0.0, max(tmin3.x, max(tmin3.y, tmin3.z)));
         let t_ext  = min(max_t_cam, min(tmax3.x, min(tmax3.y, tmax3.z)));
         if (t_ent + 1.0e-5 < t_ext) {
+            if (nhit >= 12u) {
+                if (t_ent >= (*hit_tent)[11u]) { continue; }
+                nhit = 11u;
+            }
             var ins = nhit;
             while (ins > 0u && t_ent < (*hit_tent)[ins - 1u]) {
-                (*hit_slots)[ins] = (*hit_slots)[ins - 1u];
+                (*hit_insts)[ins] = (*hit_insts)[ins - 1u];
                 (*hit_tent)[ins]  = (*hit_tent)[ins - 1u];
                 (*hit_text)[ins]  = (*hit_text)[ins - 1u];
                 ins = ins - 1u;
             }
-            (*hit_slots)[ins] = s;
+            (*hit_insts)[ins] = leaf_id;
             (*hit_tent)[ins]  = t_ent;
             (*hit_text)[ins]  = t_ext;
             nhit = nhit + 1u;
@@ -1472,19 +1434,15 @@ fn tmv_collect_atmos_hits(
     return nhit;
 }
 
-// Fast 1-tap `AtmosVolume` Plume Opacity Scout (`0` trilinear 8-taps, `0` gyroid FBM, `0` duplicate SPIR-V IR!):
-// Returns `vec3<f32>(t_opaque, est_trans, t_plume_lod)`:
-//   x = conservative `t_opaque` depth cap where plume transmittance is guaranteed `< 0.035` (`2.0e6` if non-opaque)
-//   y = conservative transmittance upper bound `[0.0 .. 1.0]` (`1.0` in clear air)
-//   z = ray distance `t_plume_lod` where hazy plume blurring begins (`2.0e6` in clear air; foreground `< z` stays 100% crisp!)
+// Fast 1-tap `CWBVH8` `TMV_LAYER_GAS` Plume Opacity Scout (`0` trilinear 8-taps, `0` gyroid FBM, `0` overhead in clear air!)
 fn tmv_scout_atmos_plume(ro_cam: vec3<f32>, rd_cam: vec3<f32>, mode: i32) -> vec3<f32> {
     if (mode == 4) {
         return vec3<f32>(2.0e6, 1.0, 2.0e6);
     }
-    var hit_slots: array<u32, 8>;
-    var hit_tent:  array<f32, 8>;
-    var hit_text:  array<f32, 8>;
-    let nhit = tmv_collect_atmos_hits(ro_cam, rd_cam, 2.0e6, &hit_slots, &hit_tent, &hit_text);
+    var hit_insts: array<u32, 12>;
+    var hit_tent:  array<f32, 12>;
+    var hit_text:  array<f32, 12>;
+    let nhit = tmv_collect_gas_cwbvh(ro_cam, rd_cam, 2.0e6, 32u, &hit_insts, &hit_tent, &hit_text);
     if (nhit == 0u) {
         return vec3<f32>(2.0e6, 1.0, 2.0e6);
     }
@@ -1497,11 +1455,11 @@ fn tmv_scout_atmos_plume(ro_cam: vec3<f32>, rd_cam: vec3<f32>, mode: i32) -> vec
     while (i0 < nhit && est_trans >= 0.028) {
         let seg_t0 = hit_tent[i0];
         var seg_t1 = hit_text[i0];
-        var min_cw = max(u.atmos_boxes[hit_slots[i0]].w * 0.0625, 1.0e-5);
+        var min_cw = max(tlas_insts[hit_insts[i0]].pos_vs.w, 1.0e-5);
         var i1     = i0 + 1u;
         while (i1 < nhit && hit_tent[i1] < seg_t1) {
             seg_t1 = max(seg_t1, hit_text[i1]);
-            min_cw = min(min_cw, max(u.atmos_boxes[hit_slots[i1]].w * 0.0625, 1.0e-5));
+            min_cw = min(min_cw, max(tlas_insts[hit_insts[i1]].pos_vs.w, 1.0e-5));
             i1     = i1 + 1u;
         }
         let seg_len = max(1.0e-5, seg_t1 - seg_t0);
@@ -1513,29 +1471,28 @@ fn tmv_scout_atmos_plume(ro_cam: vec3<f32>, rd_cam: vec3<f32>, mode: i32) -> vec
             var sum_tau = 0.0;
             for (var k: u32 = i0; k < i1; k = k + 1u) {
                 if (tc < hit_tent[k] || tc > hit_text[k]) { continue; }
-                let slot  = hit_slots[k];
-                let abox  = u.atmos_boxes[slot];
-                let hspan = abox.w;
-                let ploc  = ctlas_quat_rot(u.atmos_irots[slot], (ro_cam + rd_cam * tc) - abox.xyz);
-                let u_rel = ploc / max(hspan, 1.0e-5);
-                let au    = abs(u_rel);
-                let box_m = max(au.x, max(au.y, au.z));
-                if (box_m >= 0.86) { continue; }
-                let qv    = clamp(vec3<i32>(floor((u_rel * 0.5 + vec3<f32>(0.5)) * 32.0)), vec3<i32>(0), vec3<i32>(31));
-                let av    = tmv_read_atmos_cell(slot * 32768u, qv.x, qv.y, qv.z);
+                let inst    = tlas_insts[hit_insts[k]];
+                let blas_id = bitcast<u32>(inst.meta_ext.y);
+                let cw_s    = max(inst.pos_vs.w, 1.0e-5);
+                let hspan   = 16.0 * cw_s;
+                let ploc    = ctlas_quat_rot(inst.inv_rot, (ro_cam + rd_cam * tc) - inst.pos_vs.xyz);
+                let u_rel   = ploc / hspan;
+                let au      = abs(u_rel);
+                let box_m   = max(au.x, max(au.y, au.z));
+                if (box_m >= 0.88) { continue; }
+                let qv      = clamp(vec3<i32>(floor((u_rel * 0.5 + vec3<f32>(0.5)) * 32.0)), vec3<i32>(0), vec3<i32>(31));
+                let av      = tmv_read_gas_cell(blas_id, false, qv.x, qv.y, qv.z);
                 if (av.pkpa <= 0.25 && av.soot <= 0.02 && av.vapor <= 0.02) { continue; }
 
-                // Conservative lower-bound envelope (accounts for max `+0.13` gyroid billow displacement)
                 let au2   = au * au;
                 let r_obl = pow(dot(au2, au2), 0.25);
-                let obb_w = (1.0 - smoothstep(0.64, 0.96, r_obl + 0.14))
-                          * (1.0 - smoothstep(0.86, 0.985, box_m))
+                let obb_w = (1.0 - smoothstep(0.76, 0.98, r_obl + 0.12))
+                          * (1.0 - smoothstep(0.88, 0.99, box_m))
                           * smoothstep(0.15, 2.0, av.pkpa + (av.soot + av.vapor) * 14.0);
                 if (obb_w <= 0.01) { continue; }
 
                 let hot_s  = smoothstep(340.0, 620.0, av.tkel);
                 let k_soot = (0.14 + 0.24 * hot_s) * clamp(av.soot, 0.0, 2.55);
-                // Check both gyroid extremes (`dome = 0` fire-crease vs `dome = 1` soot-dome) and take `min`!
                 let puf0   = smoothstep(0.20, 0.72, clamp(av.soot * 0.26, 0.0, 0.36));
                 let soot0  = k_soot * 0.58 * puf0;
                 let soot1  = k_soot * 2.68;
@@ -1548,9 +1505,8 @@ fn tmv_scout_atmos_plume(ro_cam: vec3<f32>, rd_cam: vec3<f32>, mode: i32) -> vec
                 let fire0  = 0.216 * tf0 * r_fire * 1.20;
                 let fire1  = 0.216 * tf1 * r_fire * (0.28 + 0.92 * cb);
 
-                let vap_m  = 0.052 * clamp(av.vapor, 0.0, 2.55);
+                let vap_m  = 0.055 * clamp(av.vapor, 0.0, 2.55);
                 let sig_m  = (min(soot0 + fire0, soot1 + fire1) + vap_m) * obb_w * 0.78;
-                let cw_s   = max(hspan * 0.0625, 1.0e-5);
                 sum_tau   += min(sig_m * (dt_cam / cw_s), 0.55);
             }
             if (sum_tau > 1.0e-4) {
@@ -1570,17 +1526,17 @@ fn tmv_scout_atmos_plume(ro_cam: vec3<f32>, rd_cam: vec3<f32>, mode: i32) -> vec
     return vec3<f32>(t_opaque, est_trans, t_lod);
 }
 
-// Front-to-back Beer-Lambert composite across all 8 co-moving 6-DOF `AtmosVolume`s along `[0, max_t_cam]`!
+// Unified front-to-back `CWBVH8` Beer-Lambert composite across all `phase == 2u` Gas BLASes (`AtmosVolume` + boiling froth)!
 fn tmv_integrate_atmos_vol(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t_cam: f32, mode: i32, frag_xy: vec2<f32>) -> vec4<f32> {
-    var hit_slots: array<u32, 8>;
-    var hit_tent:  array<f32, 8>;
-    var hit_text:  array<f32, 8>;
-    let nhit = tmv_collect_atmos_hits(ro_cam, rd_cam, max_t_cam, &hit_slots, &hit_tent, &hit_text);
+    var hit_insts: array<u32, 12>;
+    var hit_tent:  array<f32, 12>;
+    var hit_text:  array<f32, 12>;
+    let nhit = tmv_collect_gas_cwbvh(ro_cam, rd_cam, max_t_cam, 48u, &hit_insts, &hit_tent, &hit_text);
     if (nhit == 0u) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
-    // Jimenez screen-space Interleaved Gradient Noise (eliminates `sin(rd * 2048)` concentric moire rings!)
+    // Jimenez screen-space Interleaved Gradient Noise (zero `sin(rd * 2048)` concentric moire rings!)
     let jit       = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
     var tot_accum = vec3<f32>(0.0);
     var tot_trans = 1.0;
@@ -1589,11 +1545,11 @@ fn tmv_integrate_atmos_vol(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t_cam: f32,
     while (i0 < nhit && tot_trans >= 0.04) {
         let seg_t0 = hit_tent[i0];
         var seg_t1 = hit_text[i0];
-        var min_cw = max(u.atmos_boxes[hit_slots[i0]].w * 0.0625, 1.0e-5);
+        var min_cw = max(tlas_insts[hit_insts[i0]].pos_vs.w, 1.0e-5);
         var i1     = i0 + 1u;
         while (i1 < nhit && hit_tent[i1] < seg_t1) {
             seg_t1 = max(seg_t1, hit_text[i1]);
-            min_cw = min(min_cw, max(u.atmos_boxes[hit_slots[i1]].w * 0.0625, 1.0e-5));
+            min_cw = min(min_cw, max(tlas_insts[hit_insts[i1]].pos_vs.w, 1.0e-5));
             i1     = i1 + 1u;
         }
 
@@ -1609,7 +1565,6 @@ fn tmv_integrate_atmos_vol(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t_cam: f32,
             n_steps = clamp(u32(ceil(seg_len / dt_cam)), 1u, max_st);
         }
 
-        // Front shell (`tot_trans >= 0.36`) steps at full crisp `dt_cam`; deep murky interior widens stride up to `2.2x`!
         var tc = seg_t0 + (0.15 + 0.70 * jit) * dt_cam;
         for (var st: u32 = 0u; st < n_steps; st = st + 1u) {
             if (tc > seg_t1) { break; }
@@ -1620,7 +1575,7 @@ fn tmv_integrate_atmos_vol(ro_cam: vec3<f32>, rd_cam: vec3<f32>, max_t_cam: f32,
             var sum_tau    = 0.0;
             for (var k: u32 = i0; k < i1; k = k + 1u) {
                 if (tc >= hit_tent[k] && tc <= hit_text[k]) {
-                    let ev = tmv_eval_atmos_step(hit_slots[k], tc, ds, ro_cam, rd_cam, mode);
+                    let ev = tmv_eval_gas_blas_step(hit_insts[k], tc, ds, ro_cam, rd_cam, mode);
                     sum_emi += ev.xyz;
                     sum_tau += ev.w;
                 }
@@ -1649,7 +1604,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ro       = vec3<f32>(0.0, 0.0, 0.0);
     let mode     = i32(round(u.params0.z));
 
-    // Pre-scout `AtmosVolume` plumes (`0` overhead in clear air!) to depth-cap primary/secondary rays at `t_opaque`
+    // Pre-scout `CWBVH8` `TMV_LAYER_GAS` plumes (`0` overhead in clear air!) to depth-cap primary/secondary rays at `t_opaque`
     // and widen Cone-LOD behind dense fireballs without softening crisp foreground SDF silhouettes!
     let plume       = tmv_scout_atmos_plume(ro, rd, mode);
     let t_opaque    = plume.x;
@@ -1668,9 +1623,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         atmos_max       = hit.t_cam;
         let behind_haze = (hit.t_cam > t_plume_lod);
         let is_water    = ((mode == 0 || mode == 4) && hit.phase == 1u && hit.mat_id == 9u);
-        let is_steam    = ((mode == 0 || mode == 4) && hit.phase == 2u);
 
-        // Unified secondary raymarch + single `tmv_shade_surface` call site (halves SPIR-V IR & Polaris VGPR pressure!)
+        // Primary rays NEVER stop on `phase == 2u` Gas/Steam, so boiling Water behind Steam ALWAYS hits `is_water`
+        // and preserves full underwater refraction, Beer-Lambert cyan scatter, Fresnel reflection & specular!
         var shade_hit  = hit;
         var shade_ro   = ro;
         var shade_rd   = rd;
@@ -1678,35 +1633,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var allow_sh   = !(behind_haze && plume_trans < 0.24);
         var t_bg0      = 0.0;
 
-        if (is_water || is_steam) {
+        if (is_water) {
             if (behind_haze && plume_trans < 0.18) {
                 shade_hit.hit = false;
             } else {
-                var sec_steps: u32 = 120u;
-                var sec_skip:  i32 = -1;
-                var sec_flags: u32 = 2u;
-                if (is_water) {
-                    let vs_w   = max(1.0e-6, hit.eff_vs);
-                    t_bg0      = hit.t_cam + vs_w * 0.05;
-                    shade_ro   = ro + rd * t_bg0;
-                    shade_rd   = normalize(rd - hit.world_nrm * 0.10);
-                    shade_cone = shade_cone * 1.35;
-                    sec_steps  = 128u;
-                    sec_skip   = i32(hit.inst_idx);
-                    sec_flags  = 0u;
-                } else {
-                    let vs_st  = max(1.0e-6, hit.eff_vs);
-                    t_bg0      = max(0.0, hit.t_cam - vs_st * 0.04);
-                    shade_ro   = ro + rd * t_bg0;
-                    shade_rd   = rd;
-                    shade_cone = shade_cone * 1.3;
-                }
+                let vs_w      = max(1.0e-6, hit.eff_vs);
+                t_bg0         = hit.t_cam + vs_w * 0.05;
+                shade_ro      = ro + rd * t_bg0;
+                shade_rd      = normalize(rd - hit.world_nrm * 0.10);
+                shade_cone    = shade_cone * 1.35;
                 let sec_max_t = select(2.0e6, max(0.05, t_opaque * 1.15 - t_bg0), t_opaque < 1.0e6);
-                shade_hit = tmv_trace_multiscale(shade_ro, shade_rd, sec_max_t, sec_steps, shade_cone, sec_skip, sec_flags, max(0.0, t_plume_lod - t_bg0), bg_cone_mul);
+                shade_hit = tmv_trace_multiscale(shade_ro, shade_rd, sec_max_t, 128u, shade_cone, i32(hit.inst_idx), 0u, max(0.0, t_plume_lod - t_bg0), bg_cone_mul);
             }
         }
 
-        var surf_col  = tmv_shade_surface(shade_hit, shade_ro, shade_rd, shade_cone, allow_sh);
+        let surf_col  = tmv_shade_surface(shade_hit, shade_ro, shade_rd, shade_cone, allow_sh);
         var col       = surf_col;
         var eff_t_fog = hit.t_cam;
 
@@ -1728,29 +1669,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let spec    = pow(max(0.0, dot(nrm, half_v)), 110.0) * 1.45;
             let boil_gl = tmv_blackbody_glow(hit.temp_k) * 0.35;
             col = mix(surf_col * absorb + scatter, refl_c, fresnel) + vec3<f32>(spec) + boil_gl;
-        } else if (is_steam) {
-            // Beer-Lambert 3D Gyroid Cauliflower Volfog Steam Plume (`phase == 2`, `mat_id == 11`)!
-            let s_inst  = tlas_insts[hit.inst_idx];
-            let t_bg_c  = select(t_opaque, min(t_opaque, t_bg0 + shade_hit.t_cam), shade_hit.hit);
-            atmos_max   = t_bg_c;
-            eff_t_fog   = select(hit.t_cam, t_bg_c, shade_hit.hit);
-            var st_nrm  = hit.world_nrm;
-            let slab    = tmv_measure_steam_slab(s_inst, ro, rd, hit.t_cam, t_bg_c, &st_nrm);
-            if (shade_hit.hit && shade_hit.phase == 1u && shade_hit.mat_id == 9u) {
-                let sun_w  = normalize(u.sun_dir.xyz);
-                let hw_v   = normalize(sun_w - rd);
-                let w_spec = pow(max(0.0, dot(shade_hit.world_nrm, hw_v)), 90.0) * 1.1;
-                surf_col   = surf_col * vec3<f32>(0.35, 0.82, 0.98) + vec3<f32>(0.04, 0.24, 0.42) + vec3<f32>(w_spec);
-            }
-            let tau_st  = clamp(slab.x * 0.34, 0.0, 1.35);
-            let a_st    = (1.0 - exp(-tau_st)) * smoothstep(0.008, 0.09, slab.x);
-            let sun_l   = normalize(u.sun_dir.xyz);
-            let dome_l  = 0.45 + 0.55 * slab.z;
-            let lit     = (0.42 + 0.58 * max(0.0, dot(st_nrm, sun_l))) * dome_l;
-            let bg_tk   = select(hit.temp_k, max(hit.temp_k, shade_hit.temp_k * 0.82), shade_hit.hit);
-            let warm_st = tmv_blackbody_glow(bg_tk) * (0.28 * (1.15 - slab.z));
-            let st_col  = vec3<f32>(0.68, 0.80, 0.94) * lit + warm_st;
-            col = surf_col * (1.0 - a_st) + st_col * a_st;
         }
 
         let sky_0   = tmv_sky_bg(rd);
@@ -1759,7 +1677,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         final_c     = mix(col, sky_0 + halo_fg, fog_w) + halo_fg * (1.0 - fog_w) * 0.65;
     }
 
-    // Single unified front-to-back volumetric `AtmosVolume` pass (`1` inlined copy instead of `2`!)
+    // Single unified front-to-back `CWBVH8` `phase == 2u` volumetric Gas + Steam pass!
     let av_fg = tmv_integrate_atmos_vol(ro, rd, atmos_max, mode, in.pos.xy);
     final_c   = final_c * av_fg.w + av_fg.xyz;
 

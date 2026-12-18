@@ -152,15 +152,26 @@
                   (when more?
                     (GeodeScene.set-plugs! sc kept))))))))))
 
+  (defn atmos-owns-blas-id? [sc bid]
+    (let [avols (GeodeScene.atmos-vols sc)
+          owned false]
+      (do
+        (for [i 0 (Array.length avols)]
+          (when (= @(AtmosVolume.blas-id (Array.unsafe-nth avols i)) bid)
+            (set! owned true)))
+        owned)))
+
   ;; Allocate or recycle an unused dynamic BLAS slot (`>= TMV_BASE_NUM_BLAS`) so endless fluid bonks/merges
-  ;; and voxel fractures never exhaust the 128 GPU `blas_topos` slots!
+  ;; and voxel fractures never exhaust the 160 GPU `blas_topos` slots!
   (defn alloc-dynamic-blas-slot! [sc new-blas]
     (let [blst  (GeodeScene.blas-list sc)
           nb    (Array.length blst)
           reuse -1]
       (do
         (for [b TMV_BASE_NUM_BLAS nb]
-          (when (and (< reuse 0) (= (TmblasWorld.count-blas-users (GeodeScene.world sc) b) 0))
+          (when (and (< reuse 0)
+                     (and (= (TmblasWorld.count-blas-users (GeodeScene.world sc) b) 0)
+                          (not (atmos-owns-blas-id? sc b))))
             (set! reuse b)))
         ;; If all `TMV_MAX_BLAS_SLOTS` are currently occupied, evict the oldest projectile holding a unique dynamic BLAS!
         (when (and (< reuse 0) (>= nb TMV_MAX_BLAS_SLOTS))

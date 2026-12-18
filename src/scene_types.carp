@@ -4,41 +4,56 @@
 ;; (`DynBody`, `StaticBody`, `FluidParcel`, `AtmosVolume`, `SolidVolume`, `GeodeScene`)
 ;; =============================================================================
 
-(load-once "../../carp-csg/csg.carp")
-(load-once "../../carp-tmblas/carp-tmblas.carp")
-(load-once "../../carp-blas-physics/carp-blas-physics.carp")
+(load-once "../../carp-pde/carp-pde.carp")
 (load-once "pde_solid.carp")
 (load-once "pde_vof.carp")
 
-(use Double)
-(use Vector3)
-(use Quaternion)
-
-;; Material Palette IDs (`mat_u8` in low 8 bits of voxel payload; bit 8..15 = SDF/ao q8)
-;;   1 = Volcanic Basalt        (dark slate-indigo stone)
-;;   2 = Rift Aether Core       (emissive golden-amber sun/core)
-;;   3 = Cyan Grotto Crystal    (emissive bioluminescent cyan)
-;;   4 = Obsidian Altar Stone   (polished dark bronze-black)
-;;   5 = Emerald Shard Vault    (emissive emerald-jade lattice)
-;;   6 = Trans-Planck Relic     (emissive violet-magenta hyper-crystal)
-;;   7 = Sculpted Gold          (warm metallic gold)
-;;   8 = Gilded Amethyst Stone  (low-emission architectural Menger fractal stone)
-
 ;; Unified `carp-pde` 3D 19-Point Isotropic Cut-Cell Acoustic / Shockwave PDE
-;; (`:storage :f16` `pack2x16float` = 50% VRAM, 2-stage Shu-Osher `:integrator :rk2`!)
+;; (`:storage :f16` `pack2x16float` = 50% VRAM, 2-stage Shu-Osher `:integrator :rk2`,
+;;  `wall-vn` 6-DOF moving cut-cell piston wave source, & `etd1!` integrating-factor damping!)
 (defpde TmvAcousticPde
   [:channels   [u v]
    :params     [c2 m2 damp]
    :storage    :f16
    :integrator :rk2]
-  (let [acc (- (* c2 (laplacian19 u)) (+ (* m2 u) (* damp v)))]
+  (let [w-src (* -0.35 (* c2 (* inv-h wall-vn)))
+        acc   (+ (- (* c2 (laplacian19 u)) (* m2 u)) w-src)
+        acc-d (- acc (* damp v))]
     (cfl-speed! (* 1.7320508 (sqrt (max 0.0001 c2))))
-    (dt! v acc)
-    (dt! u (+ v (* dt acc)))))
+    (etd1! v acc 0.0 damp)
+    (dt! u (+ v (* dt acc-d)))))
+
+(load-once "../../carp-csg/csg.carp")
+(load-once "../../carp-tmblas/carp-tmblas.carp")
+(load-once "../../carp-blas-physics/carp-blas-physics.carp")
+
+(use Double)
+(use Vector3)
+(use Quaternion)
+
+;; Material Palette IDs (`mat_u8` in low 8 bits of voxel payload; bit 8..15 = SDF/pressure q8; bit 28..29 = phase)
+;;   Phase 0 (Solid):
+;;     1 = Volcanic Basalt        (dark slate-indigo stone)
+;;     2 = Rift Aether Core       (emissive golden-amber sun/core)
+;;     3 = Cyan Grotto Crystal    (emissive bioluminescent cyan)
+;;     4 = Obsidian Altar Stone   (polished dark bronze-black)
+;;     5 = Emerald Shard Vault    (emissive emerald-jade lattice)
+;;     6 = Trans-Planck Relic     (emissive violet-magenta hyper-crystal)
+;;     7 = Sculpted Gold          (warm metallic gold)
+;;     8 = Gilded Amethyst Stone  (low-emission architectural Menger fractal stone)
+;;   Phase 1 (Liquid):
+;;     9 = Liquid Water           (refractive Beer-Lambert cyan liquid)
+;;    10 = Molten Magma           (incandescent crusted lava)
+;;   Phase 2 (Unified Gas — `PyramidBlas64` + `RingPool` + `CWBVH8`):
+;;    11 = Boiled Steam / Mist    (white/cyan water vapor & Venturi condensation)
+;;    12 = Pressurized Air        (O2/N2 chamber gas + Mode 4 breathability isobars)
+;;    13 = SS13 Purple Plasma     (volatile violet plasma mist & purple-laced fire)
+;;    14 = Pyrogenic Soot / Fire  (dark charcoal/ash domes & molten fire creases)
+;;    15 = 3D Tesla Lightning Arc (dielectric plasma streamer + coexisting soot)
 
 (def TMV_POOL_CAP          32768)
 (def TMV_BASE_NUM_BLAS     7)
-(def TMV_MAX_BLAS_SLOTS    128)
+(def TMV_MAX_BLAS_SLOTS    160)
 (def TMV_MAX_DYN_BODIES    52)
 (def TMV_MAX_FLUID_PARCELS 14)
 (def TMV_MAX_ATMOS_VOLS    8)
@@ -51,6 +66,7 @@
 (def TMV_MENGER_EXT        1200.0)
 (def TMV_LAYER_FLUID       16)
 (def TMV_LAYER_MATTER_AND_FLUID 17)
+(def TMV_LAYER_GAS         32)
 
 (deftype DynBody [
   pocket-id     Int
@@ -92,7 +108,9 @@
   anchor-kind    Int             ;; `0 = PyramidBlas64 (pid, inst-id)`, `1 = HashDag64 Menger`, `2 = Free-Space`
   inst-id        Int
   base-blas-id   Int             ;; Original template `blas-id` (`0..6`) for smart airlock dome geometry
-  gpu-slot       Int             ;; Persistent `[0..7]` VRAM slice in `atmos_buf` (`256 KB` / slot)
+  blas-id        Int             ;; Persistent `64^3` `PyramidBlas64` slot (`[16..47]^3` `phase = 2` Gas bricks!)
+  tlas-iid       Int             ;; Active `TlasEntry` `inst-id` (`TMV_LAYER_GAS = 32`, `grid-dim = 32`; `-1` when dry!)
+  gpu-slot       Int             ;; Persistent `[0..7]` VRAM session index in `TmvPdeGpuBank.atmos`
   local-pos      (Vector3 Double)
   local-rot      Quaternion
   solids-dirty   Bool

@@ -601,8 +601,8 @@
                         gx     (Int.mod frem dm)
                         bid    (ensure-unique-blas! sc pid iid raw-bid)
                         nsol-0 (PyramidBlas64.count-solid-capped (Array.unsafe-nth (GeodeScene.blas-list sc) bid) 262144)
-                        fg     (PdeGrid.new 3 dm 2048 1.0 1 0.0005 0.0001)
-                        f-par  [0.12 3.20]
+                        fg     (PdeGrid.new 4 dm 2048 1.0 1 0.0005 0.0001)
+                        f-par  [3.20]
                         mat-a  (Int.bit-and (cinterop-u2i (PyramidBlas64.get-u32 (Array.unsafe-nth (GeodeScene.blas-list sc) bid) (GeodeScene.ring-pool sc) ax ay az)) 255)
                         mat-g  (Int.bit-and (cinterop-u2i (PyramidBlas64.get-u32 (Array.unsafe-nth (GeodeScene.blas-list sc) bid) (GeodeScene.ring-pool sc) gx gy gz)) 255)]
                     (do

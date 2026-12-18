@@ -562,6 +562,104 @@ static inline void tmv_parcel_extract_mean_velocity(
     tmv_parcel_add_velocity(meta, dir, hdr, sbuf, dbuf, -umx, -umy, -umz);
 }
 
+/* Conservatively drain rising boiled steam above an interfacial froth floor (`1.25` when liquid >= `0.05`,
+ * `0.0` when liquid boiled dry!) out of `PdeParcelGrid` so `step-atmos!` transfers it 1:1 into `AtmosVolume`!
+ * Writes `[drained_steam, cx_cell, cy_cell, cz_cell, avg_temp_k]` into `out_info5`. */
+static inline double tmv_parcel_drain_steam(
+    TmvParcelMeta*  meta,
+    const uint32_t* dir,
+    uint32_t*       hdr,
+    float*          sbuf,
+    float*          dbuf,
+    double*         out_info5
+) {
+    for (int k = 0; k < 5; k++) out_info5[k] = 0.0;
+    if (!meta || !dir || !sbuf) return 0.0;
+
+    float liq_tot = 0.0f, st_tot = 0.0f;
+    float sx = 0.0f, sy = 0.0f, sz = 0.0f, st_tk = 0.0f;
+    for (int bz = 0; bz < TMV_PARCEL_BDIM; bz++) {
+        for (int by = 0; by < TMV_PARCEL_BDIM; by++) {
+            for (int bx = 0; bx < TMV_PARCEL_BDIM; bx++) {
+                uint32_t sl = dir[(bz * TMV_PARCEL_BDIM + by) * TMV_PARCEL_BDIM + bx];
+                if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
+                uint32_t pid = sl & CPDE_PAYLOAD30;
+                size_t bbase = (size_t)pid * (size_t)(TMV_PARCEL_NCH * 64);
+                for (int lz = 0; lz < 4; lz++) {
+                    int z = (bz << 2) | lz;
+                    for (int ly = 0; ly < 4; ly++) {
+                        int y = (by << 2) | ly;
+                        for (int lx = 0; lx < 4; lx++) {
+                            int x = (bx << 2) | lx;
+                            int bit = (lz << 4) | (ly << 2) | lx;
+                            float mw = fmaxf(0.0f, sbuf[bbase + 0u * 64u + (size_t)bit]);
+                            float mm = fmaxf(0.0f, sbuf[bbase + 1u * 64u + (size_t)bit]);
+                            float ms = fmaxf(0.0f, sbuf[bbase + 2u * 64u + (size_t)bit]);
+                            liq_tot += (mw + mm);
+                            if (ms > 1.0e-5f) {
+                                float tk = tmv_parcel_clampf(295.0f + sbuf[bbase + 3u * 64u + (size_t)bit], 295.0f, 3200.0f);
+                                st_tot += ms;
+                                sx     += ms * ((float)x + 0.5f);
+                                sy     += ms * ((float)y + 0.5f);
+                                sz     += ms * ((float)z + 0.5f);
+                                st_tk  += ms * tk;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    float keep_st = (liq_tot >= 0.05f) ? 1.25f : 0.0f;
+    if (st_tot <= keep_st + 0.08f) return 0.0;
+
+    float target_keep = (keep_st == 0.0f && st_tot < 0.40f) ? 0.0f : (keep_st + (st_tot - keep_st) * 0.25f);
+    float retain      = fmaxf(0.0f, fminf(1.0f, target_keep / fmaxf(1.0e-6f, st_tot)));
+    float drained     = st_tot * (1.0f - retain);
+    if (drained <= 1.0e-4f) return 0.0;
+
+    for (int bz = 0; bz < TMV_PARCEL_BDIM; bz++) {
+        for (int by = 0; by < TMV_PARCEL_BDIM; by++) {
+            for (int bx = 0; bx < TMV_PARCEL_BDIM; bx++) {
+                uint32_t sl = dir[(bz * TMV_PARCEL_BDIM + by) * TMV_PARCEL_BDIM + bx];
+                if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
+                uint32_t pid = sl & CPDE_PAYLOAD30;
+                size_t bbase = (size_t)pid * (size_t)(TMV_PARCEL_NCH * 64);
+                uint32_t* h8 = hdr ? &hdr[(size_t)pid * 8u] : NULL;
+                for (int bit = 0; bit < 64; bit++) {
+                    float ms = sbuf[bbase + 2u * 64u + (size_t)bit];
+                    if (ms <= 0.0f) continue;
+                    float mw     = fmaxf(0.0f, sbuf[bbase + 0u * 64u + (size_t)bit]);
+                    float mm     = fmaxf(0.0f, sbuf[bbase + 1u * 64u + (size_t)bit]);
+                    float new_ms = ms * retain;
+                    if (mw + mm + new_ms <= 1.0e-5f) {
+                        for (size_t c = 0; c < 8u; c++) {
+                            sbuf[bbase + c * 64u + (size_t)bit] = 0.0f;
+                            if (dbuf) dbuf[bbase + c * 64u + (size_t)bit] = 0.0f;
+                        }
+                        if (h8 && ((h8[2 + (bit >> 5)] >> (uint32_t)(bit & 31)) & 1u) == 0u) {
+                            h8[0 + (bit >> 5)] &= ~(1u << (uint32_t)(bit & 31));
+                        }
+                    } else {
+                        sbuf[bbase + 2u * 64u + (size_t)bit] = new_ms;
+                        if (dbuf) dbuf[bbase + 2u * 64u + (size_t)bit] = new_ms;
+                    }
+                }
+            }
+        }
+    }
+
+    tmv_parcel_recompute_bounds(meta, dir, sbuf);
+    float inv_st = 1.0f / fmaxf(1.0e-5f, st_tot);
+    out_info5[0] = (double)drained;
+    out_info5[1] = (double)(sx * inv_st);
+    out_info5[2] = (double)(sy * inv_st);
+    out_info5[3] = (double)(sz * inv_st);
+    out_info5[4] = (double)(st_tk * inv_st);
+    return (double)drained;
+}
+
 /* Partition-of-unity 8-corner trilinear forward splat into `g_tmv_parcel_pad` (`sum of 8 weights == 1.000000`!) */
 static inline void tmv_parcel_pad_splat_cell(
     TmvParcelMeta* meta,

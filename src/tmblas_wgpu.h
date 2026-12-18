@@ -15,20 +15,20 @@
 #include <emscripten.h>
 #endif
 
-#define TMV_MAX_BLAS_GPU     128u
+#define TMV_MAX_BLAS_GPU     160u
 #define TMV_BLAS_TOPO_STR    16896ull   /* 128 u32 s1_occ (512B) + 4096 u32 dir (16384B) */
 #define TMV_POOL_CAP_GPU     32768u
-#define TMV_MAX_INSTS_GPU     128u
+#define TMV_MAX_INSTS_GPU     160u
 #define TMV_MAX_MLAS_GPU      2048u
 #define TMV_TAYLOR_GRID_DIM   8u
 #define TMV_TAYLOR_GRID_CELLS 512u
 #define TMV_MLAS_NODES_BYTES  ((uint64_t)TMV_MAX_MLAS_GPU * 128ull)      /* 262144B (256 KB) */
 #define TMV_TAYLOR_GRID_BYTES ((uint64_t)TMV_TAYLOR_GRID_CELLS * 128ull) /*  65536B ( 64 KB) */
 #define TMV_MLAS_TOTAL_BYTES  (TMV_MLAS_NODES_BYTES + TMV_TAYLOR_GRID_BYTES) /* 327680B (320 KB) */
-#define TMV_MAX_CWBVH_NODES   128u
-#define TMV_MAX_CWBVH_PRIMS  128u
-#define TMV_CWBVH_NODES_BYTES ((uint64_t)TMV_MAX_CWBVH_NODES * 80ull) /* 10240B */
-#define TMV_CWBVH_TOTAL_BYTES (TMV_CWBVH_NODES_BYTES + (uint64_t)TMV_MAX_CWBVH_PRIMS * 4ull) /* 10752B */
+#define TMV_MAX_CWBVH_NODES   160u
+#define TMV_MAX_CWBVH_PRIMS  160u
+#define TMV_CWBVH_NODES_BYTES ((uint64_t)TMV_MAX_CWBVH_NODES * 80ull) /* 12800B */
+#define TMV_CWBVH_TOTAL_BYTES (TMV_CWBVH_NODES_BYTES + (uint64_t)TMV_MAX_CWBVH_PRIMS * 4ull) /* 13440B */
 #define TMV_MAX_DAG_NODES    65536u
 #define TMV_MAX_DAG_CHILDS   2097152u
 #define TMV_DAG_NODES_BYTES  ((uint64_t)TMV_MAX_DAG_NODES * 16ull)    /* 1048576B (1 MB) */
@@ -40,9 +40,7 @@
 #define TMV_MAX_ACTIVE_BRICKS_GPU 4096u
 #define TMV_ACTIVE_BRICKS_BYTES   ((uint64_t)TMV_MAX_ACTIVE_BRICKS_GPU * 16ull) /* 64 KB */
 #define TMV_MAX_ATMOS_SLOTS_GPU   8u
-#define TMV_ATMOS_SLOT_BYTES      262144ull /* 32^3 * vec2<u32> f16x2 = 256 KB / slot */
-#define TMV_ATMOS_TOTAL_BYTES     ((uint64_t)TMV_MAX_ATMOS_SLOTS_GPU * TMV_ATMOS_SLOT_BYTES) /* 2 MB */
-#define TMV_UNI_BYTES             368ull    /* 92 floats = 7 vec4 + 8 atmos_boxes + 8 atmos_irots */
+#define TMV_UNI_BYTES             112ull    /* 28 floats = 7 vec4 (zero @binding(8) / OBB uniform overhead!) */
 
 /* ============================================================================
  * UI <-> Carp State Bridge
@@ -105,7 +103,6 @@ typedef struct TmvGPU {
     WGPUBuffer          pool_cell_buf;
     WGPUBuffer          cwbvh_buf;
     WGPUBuffer          dag_buf;
-    WGPUBuffer          atmos_buf;
 
     WGPUBuffer          comp_uni_buf;
     WGPUBuffer          active_brick_buf;
@@ -261,23 +258,22 @@ static TmvGPU* tmv_gpu_create(WGPUContext* ctx, const char* render_wgsl, const c
     g->pool_cell_buf = tmv_make_buf(ctx->device, (uint64_t)TMV_POOL_CAP_GPU * 256ull, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc);
     g->cwbvh_buf     = tmv_make_buf(ctx->device, TMV_CWBVH_TOTAL_BYTES,                WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
     g->dag_buf       = tmv_make_buf(ctx->device, TMV_DAG_TOTAL_BYTES,                  WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
-    g->atmos_buf     = tmv_make_buf(ctx->device, TMV_ATMOS_TOTAL_BYTES,                WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc);
 
-    /* 1 Uniform + 8 ReadOnlyStorage = 9 bindings (`8 <= 8` WebGPU default storage buffer limit everywhere!) */
-    WGPUBindGroupLayoutEntry entries[9];
+    /* 1 Uniform + 7 ReadOnlyStorage = 8 bindings (`7 <= 8` WebGPU default storage buffer limit everywhere!) */
+    WGPUBindGroupLayoutEntry entries[8];
     memset(entries, 0, sizeof(entries));
     entries[0].binding = 0;
     entries[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
     entries[0].buffer.type = WGPUBufferBindingType_Uniform;
     entries[0].buffer.minBindingSize = TMV_UNI_BYTES;
 
-    for (int i = 1; i < 9; i++) {
+    for (int i = 1; i < 8; i++) {
         entries[i].binding = (uint32_t)i;
         entries[i].visibility = WGPUShaderStage_Fragment;
         entries[i].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
     }
 
-    WGPUBindGroupLayoutDescriptor bgld = { .entryCount = 9, .entries = entries };
+    WGPUBindGroupLayoutDescriptor bgld = { .entryCount = 8, .entries = entries };
     g->bgl_ren = wgpuDeviceCreateBindGroupLayout(ctx->device, &bgld);
     WGPUPipelineLayoutDescriptor pld = { .bindGroupLayoutCount = 1, .bindGroupLayouts = &g->bgl_ren };
     g->pl_ren = wgpuDeviceCreatePipelineLayout(ctx->device, &pld);
@@ -304,7 +300,7 @@ static TmvGPU* tmv_gpu_create(WGPUContext* ctx, const char* render_wgsl, const c
     wgpuShaderModuleRelease(sm);
     if (!g->p_render) { free(g); return NULL; }
 
-    WGPUBindGroupEntry bge[9];
+    WGPUBindGroupEntry bge[8];
     memset(bge, 0, sizeof(bge));
     bge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g->uni_buf,       .offset = 0, .size = TMV_UNI_BYTES };
     bge[1] = (WGPUBindGroupEntry){ .binding = 1, .buffer = g->tlas_buf,      .offset = 0, .size = (uint64_t)TMV_MAX_INSTS_GPU * 64ull };
@@ -314,9 +310,8 @@ static TmvGPU* tmv_gpu_create(WGPUContext* ctx, const char* render_wgsl, const c
     bge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g->pool_cell_buf, .offset = 0, .size = (uint64_t)TMV_POOL_CAP_GPU * 256ull };
     bge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g->cwbvh_buf,     .offset = 0, .size = TMV_CWBVH_TOTAL_BYTES };
     bge[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = g->dag_buf,       .offset = 0, .size = TMV_DAG_TOTAL_BYTES };
-    bge[8] = (WGPUBindGroupEntry){ .binding = 8, .buffer = g->atmos_buf,     .offset = 0, .size = TMV_ATMOS_TOTAL_BYTES };
 
-    WGPUBindGroupDescriptor bgd = { .layout = g->bgl_ren, .entryCount = 9, .entries = bge };
+    WGPUBindGroupDescriptor bgd = { .layout = g->bgl_ren, .entryCount = 8, .entries = bge };
     g->bg_ren = wgpuDeviceCreateBindGroup(ctx->device, &bgd);
     return g;
 }
@@ -544,14 +539,13 @@ static void tmv_upload_hashdag(TmvGPU* g, const uint32_t* nodes_ptr, int node_wo
 }
 
 static void tmv_set_atmos_xform(const float* xf64, double max_kpa, int atmos_bricks) {
-    if (xf64) memcpy(g_tmv_atmos_xforms, xf64, 64u * sizeof(float));
+    (void)xf64;
     g_tmv_atmos_max_kpa = (float)max_kpa;
     g_tmv_atmos_bricks  = atmos_bricks;
 }
 
 static void tmv_upload_atmos_vol(TmvGPU* g, int slot, const uint32_t* words65536) {
-    if (!g || !g->atmos_buf || !words65536 || slot < 0 || (uint32_t)slot >= TMV_MAX_ATMOS_SLOTS_GPU) return;
-    wgpuQueueWriteBuffer(g->ctx->queue, g->atmos_buf, (uint64_t)slot * TMV_ATMOS_SLOT_BYTES, words65536, TMV_ATMOS_SLOT_BYTES);
+    (void)g; (void)slot; (void)words65536;
 }
 
 static void tmv_upload_cwbvh8(TmvGPU* g, const uint32_t* bvh_words, int num_nodes, const uint32_t* prim_words, int num_prims) {
@@ -627,7 +621,7 @@ static void tmv_render_frame(
     }
     tmv_upload_cwbvh8(g, bvh_words, nb, bvh_prims, num_bvh_prims);
 
-    float uni[92];
+    float uni[28];
     memset(uni, 0, sizeof(uni));
     uni[0]  = (float)fx;  uni[1]  = (float)fy;  uni[2]  = (float)fz;  uni[3]  = (float)tan_fov;
     uni[4]  = (float)rx;  uni[5]  = (float)ry;  uni[6]  = (float)rz;  uni[7]  = (float)aspect;
@@ -636,7 +630,6 @@ static void tmv_render_frame(
     uni[16] = g_tmv_ao;   uni[17] = (float)log10_scale; uni[18] = (float)g_const_cam; uni[19] = (locked_flag > 0) ? 1.0f : 0.0f;
     uni[20] = 0.48f;      uni[21] = 0.72f;      uni[22] = -0.50f;     uni[23] = g_tmv_sdf_smooth;
     uni[24] = (float)nb;  uni[25] = (float)cone_tan;    uni[26] = (float)dag_nodes;   uni[27] = (float)tgrid_half_span;
-    memcpy(&uni[28], g_tmv_atmos_xforms, 64u * sizeof(float));
     wgpuQueueWriteBuffer(g->ctx->queue, g->uni_buf, 0, uni, TMV_UNI_BYTES);
 
     WGPUFrameState* frame = wgpu_begin_frame(surf, g->ctx);
@@ -829,8 +822,8 @@ static int tmv_gpu_init_pde_bank(
     TmvGPU* g, const char* acou_wgsl, const char* atmos_wgsl,
     const char* solid_wgsl, const char* solid_copy_wgsl
 ) {
-    if (!g || !g->ctx || !g->atmos_buf) return 0;
-    return tmv_pde_init_bank_impl(g->ctx, g->atmos_buf, &g->pde,
+    if (!g || !g->ctx || !g->pool_hdr_buf || !g->pool_cell_buf) return 0;
+    return tmv_pde_init_bank_impl(g->ctx, g->pool_hdr_buf, g->pool_cell_buf, &g->pde,
                                   acou_wgsl, atmos_wgsl, solid_wgsl, solid_copy_wgsl);
 }
 
@@ -875,7 +868,7 @@ static int tmv_pde_acou_harvest(
 static void tmv_pde_acou_queue_step(
     TmvGPU* g,
     const uint32_t* dir, const uint32_t* hdr, const uint8_t* mat_pool, const uint8_t* sdf_pool, const uint32_t* src_f16,
-    const float* mat_lut, const float* fold_pal, const float* solid_amb,
+    const float* mat_lut, const float* fold_pal, const float* solid_amb, const float* wall_kin, int n_wkin,
     int wall_mode, double cell_h, double wake_eps, double fold_eps,
     const double* params3, double total_dt, int max_sub,
     const int* unf_slots, int n_unf, int epoch
@@ -892,7 +885,7 @@ static void tmv_pde_acou_queue_step(
 
     cpde_async_session_queue_substeps(
         &g->pde.acou, g->ctx->queue, dir, hdr, mat_pool, sdf_pool, src_f16,
-        mat_lut, fold_pal, solid_amb, wall_mode, cell_h, wake_eps, fold_eps, 0,
+        mat_lut, fold_pal, solid_amb, wall_kin, n_wkin, wall_mode, cell_h, wake_eps, fold_eps, 0,
         params3, 3, dt_sub, n_sub, unf_slots, n_unf, 0, epoch);
 }
 
@@ -902,9 +895,9 @@ static void tmv_pde_atmos_reset_slot(TmvGPU* g, int slot, int new_epoch) {
     cpde_async_session_reset(&as->core, new_epoch);
     as->queued_arc_decay = 0;
     as->queued_pack      = 0;
-    uint32_t kcfg[4] = { (uint32_t)slot, 0u, 1u, 0u };
-    wgpuQueueWriteBuffer(g->ctx->queue, as->b_pack_uni, 0ull, kcfg, 16ull);
-    as->queued_clear = 1;
+    as->queued_clear     = 0;
+    memset(as->last_rpids, 0, sizeof(as->last_rpids));
+    wgpuQueueWriteBuffer(g->ctx->queue, as->b_rpids, 0ull, as->last_rpids, sizeof(as->last_rpids));
 }
 
 static void tmv_pde_atmos_sync_solids(TmvGPU* g, int slot, const uint8_t* dyn_owner32768) {
@@ -919,7 +912,7 @@ static void tmv_pde_atmos_sync_arc(TmvGPU* g, int slot, const float* arc32768) {
 
 static int tmv_pde_atmos_harvest(
     TmvGPU* g, int slot, int expected_epoch,
-    const uint32_t* dir, float* src_f32,
+    const uint32_t* dir, float* src_f32, const float* fold_pal,
     float* dyn_force192, float* dyn_torque192, double* out_stats5,
     int* out_act, int* out_dil, double* out_peaks, int max_n
 ) {
@@ -988,6 +981,27 @@ static int tmv_pde_atmos_harvest(
         }
     }
 
+    if (fold_pal) {
+        for (int bi = 0; bi < 512; bi++) {
+            uint32_t sl = dir[bi];
+            if ((sl & CBLAS_FOLD_BIT) == 0u) continue;
+            uint32_t pay = sl & CBLAS_PAYLOAD30;
+            if ((pay & CPDE_FOLD_TAG_MASK) != CPDE_STATE_FOLD_TAG) continue;
+            const float* fp = &fold_pal[(size_t)(pay & 0x3Fu) * 8u];
+            float rho = fp[0], co2 = fp[1], cpl = fp[3], tk = fp[4];
+            float ux  = fp[5], uy  = fp[6], uz  = fp[7];
+            if (!isfinite(rho) || rho <= 8.0e-3f || !isfinite(tk)) continue;
+            float p_pa  = rho * 8.3144626f * tk;
+            float p_kpa = 0.001f * p_pa;
+            float spd   = sqrtf(ux * ux + uy * uy + uz * uz);
+            if (p_pa > 5.0f) has_gas = 1;
+            if (p_kpa > max_pkpa) max_pkpa = p_kpa;
+            if (tk > max_tk)      max_tk   = tk;
+            if (spd > max_spd)    max_spd  = spd;
+            if (tk > 535.0f && cpl > 0.02f && co2 > 0.02f) active_fire = 1;
+        }
+    }
+
     out_stats5[0] = (double)max_pkpa;
     out_stats5[1] = (max_tk > 0.0f) ? (double)max_tk : 2.7;
     out_stats5[2] = (double)max_spd;
@@ -1001,7 +1015,8 @@ static int tmv_pde_atmos_harvest(
 static void tmv_pde_atmos_queue_step(
     TmvGPU* g, int slot, int epoch,
     const uint32_t* dir, const uint32_t* hdr, const uint8_t* mat_pool, const uint8_t* sdf_pool, const float* src_f32,
-    const float* mat_lut, double cs, int vrim_mode,
+    const float* mat_lut, const float* fold_pal, double fold_eps,
+    const float* wall_kin, int n_wkin, const uint32_t* rpids512, double cs, int vrim_mode,
     double peak_pres_kpa, double peak_temp_k, double peak_spd, double peak_arc,
     double total_dt, int max_sub,
     const int* unf_slots, int n_unf, int pack_only
@@ -1009,6 +1024,11 @@ static void tmv_pde_atmos_queue_step(
     if (!g || !g->pde.ready || slot < 0 || slot >= TMV_PDE_MAX_ATMOS_SLOTS) return;
     TmvAtmosGpuSess* as = &g->pde.atmos[slot];
     as->core.epoch = epoch;
+
+    if (rpids512) {
+        memcpy(as->last_rpids, rpids512, 512u * sizeof(uint32_t));
+        wgpuQueueWriteBuffer(g->ctx->queue, as->b_rpids, 0ull, rpids512, 512ull * 4ull);
+    }
 
     int do_step = (!pack_only && total_dt > 1.0e-7) ? 1 : 0;
     int na = cpde_async_session_sync_inputs(
@@ -1021,8 +1041,8 @@ static void tmv_pde_atmos_queue_step(
         as->queued_arc_decay = 1;
     }
 
+    static const double aparams[8] = { 8.3144626, 35.7, 2050.0, 95.0, 25016.0, 0.06, 22.0, 0.55 };
     if (na > 0 && do_step) {
-        static const double aparams[8] = { 8.3144626, 35.7, 2050.0, 95.0, 25016.0, 0.06, 22.0, 0.55 };
         double eff_tk  = (peak_temp_k > 520.0) ? fmax(peak_temp_k, 2800.0) : fmax(300.0, peak_temp_k);
         double u_max   = fmax(22.0, 0.06 * fabs(peak_spd));
         double s_adv   = 3.0 * u_max + 6.0 * 0.55;
@@ -1035,8 +1055,8 @@ static void tmv_pde_atmos_queue_step(
         int n_sub      = (n_need <= m_sub) ? n_need : m_sub;
         double dt_sub  = (n_need <= m_sub) ? (total_dt / (double)n_sub) : fmin(total_dt / (double)n_sub, dt_safe);
 
-        uint32_t n_cfg = cpde_pack_cfg(as->core.cfg_scratch[0], (int)TMV_ATMOS_BDIM, 2, 1.0, dt_sub, 0.032, na,
-                                       (int)TMV_ATMOS_PCAP, 0.0f, aparams, 8, mat_lut, NULL, NULL, 0.0, 0);
+        uint32_t n_cfg = cpde_pack_cfg(as->core.cfg_scratch[0], 8u, (int)TMV_ATMOS_BDIM, 2, 1.0, dt_sub, 0.032, na,
+                                       (int)TMV_ATMOS_PCAP, 0.0f, aparams, 8, mat_lut, fold_pal, NULL, wall_kin, n_wkin, fold_eps, 0);
         wgpuQueueWriteBuffer(g->ctx->queue, as->core.b_cfg[0], 0ull, as->core.cfg_scratch[0], (uint64_t)n_cfg * 4ull);
 
         float scale_pa = (float)fmax(1000.0, peak_pres_kpa * 1000.0);
@@ -1053,6 +1073,10 @@ static void tmv_pde_atmos_queue_step(
         as->core.queued_steps = n_sub;
         as->queued_scale_pa   = scale_pa;
         as->queued_cs         = (float)((cs > 1.0e-30) ? cs : 1.0);
+    } else {
+        uint32_t n_cfg = cpde_pack_cfg(as->core.cfg_scratch[0], 8u, (int)TMV_ATMOS_BDIM, 2, 1.0, 0.0, 0.032, 0,
+                                       (int)TMV_ATMOS_PCAP, 0.0f, aparams, 8, mat_lut, fold_pal, NULL, wall_kin, n_wkin, fold_eps, 0);
+        wgpuQueueWriteBuffer(g->ctx->queue, as->core.b_cfg[0], 0ull, as->core.cfg_scratch[0], (uint64_t)n_cfg * 4ull);
     }
 
     uint32_t kcfg[4] = { (uint32_t)slot, (peak_arc > 0.012) ? 1u : 0u, 0u, 0u };
@@ -1097,7 +1121,7 @@ static void tmv_pde_solid_queue_step(
 
     cpde_async_session_queue_substeps(
         &g->pde.solid[slot], g->ctx->queue, dir, hdr, mat_pool, sdf_pool, src_f16,
-        mat_lut, fold_pal, solid_amb, wall_mode, cell_h, wake_eps, fold_eps, 0,
+        mat_lut, fold_pal, solid_amb, NULL, 0, wall_mode, cell_h, wake_eps, fold_eps, 0,
         params8, 8, dt_sub, n_sub, unf_slots, n_unf, cpu_dirty, epoch);
 }
 
@@ -1126,7 +1150,7 @@ static int tmv_headless_draw_verify(
     }
     tmv_upload_cwbvh8(g, bvh_words, nb, bvh_prims, num_bvh_prims);
 
-    float uni[92];
+    float uni[28];
     memset(uni, 0, sizeof(uni));
     uni[0]  = -0.25f; uni[1]  = -0.16f; uni[2]  = 0.95f; uni[3]  = 0.57735f;
     uni[4]  = 0.965f; uni[5]  = 0.0f;   uni[6]  = 0.26f; uni[7]  = 1.0f;
@@ -1135,7 +1159,6 @@ static int tmv_headless_draw_verify(
     uni[16] = 0.90f;  uni[17] = 0.0f;   uni[18] = 1.0f;  uni[19] = 0.0f;
     uni[20] = 0.48f;  uni[21] = 0.72f;  uni[22] = -0.50f; uni[23] = 1.0f;
     uni[24] = (float)nb; uni[25] = 0.018f; uni[26] = (float)dag_nodes; uni[27] = (float)tgrid_half_span;
-    memcpy(&uni[28], g_tmv_atmos_xforms, 64u * sizeof(float));
     wgpuQueueWriteBuffer(g->ctx->queue, g->uni_buf, 0, uni, TMV_UNI_BYTES);
 
     WGPUTextureDescriptor td;
@@ -1244,12 +1267,31 @@ static void tmv_pde_flush_and_wait_verify(TmvGPU* g) {
     }
 }
 
+/* Verify zero-copy GPU `cs_atmos_pack` writes valid `phase == 2u` `BlasVoxel`s & headers directly into `RingPool` VRAM! */
 static int tmv_verify_atmos_buf_slot_nonzero(TmvGPU* g, int slot) {
-    if (!g || !g->ctx || !g->atmos_buf || slot < 0 || (uint32_t)slot >= TMV_MAX_ATMOS_SLOTS_GPU) return 0;
-    WGPUBuffer stg = tmv_make_buf(g->ctx->device, TMV_ATMOS_SLOT_BYTES, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
+    if (!g || !g->ctx || !g->pool_hdr_buf || !g->pool_cell_buf || !g->pde.ready ||
+        slot < 0 || slot >= TMV_PDE_MAX_ATMOS_SLOTS) return 0;
+    const uint32_t* rpids = g->pde.atmos[slot].last_rpids;
+    int n_bound = 0;
+    for (int i = 0; i < 512; i++) {
+        if (rpids[i] > 0u && rpids[i] < TMV_POOL_CAP_GPU) n_bound++;
+    }
+    if (n_bound == 0) return 0;
+
+    uint64_t bytes = (uint64_t)n_bound * 288ull;
+    WGPUBuffer stg = tmv_make_buf(g->ctx->device, bytes, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
     if (!stg) return 0;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->ctx->device, NULL);
-    wgpuCommandEncoderCopyBufferToBuffer(enc, g->atmos_buf, (uint64_t)slot * TMV_ATMOS_SLOT_BYTES, stg, 0ull, TMV_ATMOS_SLOT_BYTES);
+    int k = 0;
+    for (int i = 0; i < 512; i++) {
+        uint32_t rpid = rpids[i];
+        if (rpid > 0u && rpid < TMV_POOL_CAP_GPU) {
+            uint64_t dst = (uint64_t)k * 288ull;
+            wgpuCommandEncoderCopyBufferToBuffer(enc, g->pool_hdr_buf,  (uint64_t)rpid * 32ull,  stg, dst,        32ull);
+            wgpuCommandEncoderCopyBufferToBuffer(enc, g->pool_cell_buf, (uint64_t)rpid * 256ull, stg, dst + 32ull, 256ull);
+            k++;
+        }
+    }
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
     wgpuQueueSubmit(g->ctx->queue, 1, &cb);
@@ -1257,13 +1299,18 @@ static int tmv_verify_atmos_buf_slot_nonzero(TmvGPU* g, int slot) {
     wgpuDevicePoll(g->ctx->device, 1, NULL);
     MapResult mr = {0};
     WGPUBufferMapCallbackInfo map_cb = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_map, .userdata1 = &mr };
-    wgpuBufferMapAsync(stg, WGPUMapMode_Read, 0, TMV_ATMOS_SLOT_BYTES, map_cb);
+    wgpuBufferMapAsync(stg, WGPUMapMode_Read, 0, bytes, map_cb);
     while (!mr.done) wgpuInstanceProcessEvents(g->ctx->instance);
-    const uint32_t* w = (const uint32_t*)wgpuBufferGetConstMappedRange(stg, 0, TMV_ATMOS_SLOT_BYTES);
+    const uint32_t* w = (const uint32_t*)wgpuBufferGetConstMappedRange(stg, 0, bytes);
     int nz = 0;
     if (w) {
-        for (uint32_t i = 0u; i < 32768u; i++) {
-            if ((w[i * 2u] | w[i * 2u + 1u]) != 0u) nz++;
+        for (int b = 0; b < n_bound; b++) {
+            const uint32_t* hdr = &w[(size_t)b * 72u];
+            const uint32_t* cls = hdr + 8u;
+            for (uint32_t bit = 0u; bit < 64u; bit++) {
+                uint32_t occ = (hdr[bit >> 5u] >> (bit & 31u)) & 1u;
+                if (occ != 0u && cls[bit] != 0u && ((cls[bit] >> 28u) & 3u) == 2u) nz++;
+            }
         }
     }
     wgpuBufferUnmap(stg);
@@ -1272,11 +1319,29 @@ static int tmv_verify_atmos_buf_slot_nonzero(TmvGPU* g, int slot) {
 }
 
 static int tmv_verify_atmos_buf_slot_bad_f16(TmvGPU* g, int slot) {
-    if (!g || !g->ctx || !g->atmos_buf || slot < 0 || (uint32_t)slot >= TMV_MAX_ATMOS_SLOTS_GPU) return -1;
-    WGPUBuffer stg = tmv_make_buf(g->ctx->device, TMV_ATMOS_SLOT_BYTES, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
+    if (!g || !g->ctx || !g->pool_hdr_buf || !g->pool_cell_buf || !g->pde.ready ||
+        slot < 0 || slot >= TMV_PDE_MAX_ATMOS_SLOTS) return -1;
+    const uint32_t* rpids = g->pde.atmos[slot].last_rpids;
+    int n_bound = 0;
+    for (int i = 0; i < 512; i++) {
+        if (rpids[i] > 0u && rpids[i] < TMV_POOL_CAP_GPU) n_bound++;
+    }
+    if (n_bound == 0) return 0;
+
+    uint64_t bytes = (uint64_t)n_bound * 288ull;
+    WGPUBuffer stg = tmv_make_buf(g->ctx->device, bytes, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
     if (!stg) return -1;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->ctx->device, NULL);
-    wgpuCommandEncoderCopyBufferToBuffer(enc, g->atmos_buf, (uint64_t)slot * TMV_ATMOS_SLOT_BYTES, stg, 0ull, TMV_ATMOS_SLOT_BYTES);
+    int k = 0;
+    for (int i = 0; i < 512; i++) {
+        uint32_t rpid = rpids[i];
+        if (rpid > 0u && rpid < TMV_POOL_CAP_GPU) {
+            uint64_t dst = (uint64_t)k * 288ull;
+            wgpuCommandEncoderCopyBufferToBuffer(enc, g->pool_hdr_buf,  (uint64_t)rpid * 32ull,  stg, dst,        32ull);
+            wgpuCommandEncoderCopyBufferToBuffer(enc, g->pool_cell_buf, (uint64_t)rpid * 256ull, stg, dst + 32ull, 256ull);
+            k++;
+        }
+    }
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
     wgpuQueueSubmit(g->ctx->queue, 1, &cb);
@@ -1284,18 +1349,27 @@ static int tmv_verify_atmos_buf_slot_bad_f16(TmvGPU* g, int slot) {
     wgpuDevicePoll(g->ctx->device, 1, NULL);
     MapResult mr = {0};
     WGPUBufferMapCallbackInfo map_cb = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_map, .userdata1 = &mr };
-    wgpuBufferMapAsync(stg, WGPUMapMode_Read, 0, TMV_ATMOS_SLOT_BYTES, map_cb);
+    wgpuBufferMapAsync(stg, WGPUMapMode_Read, 0, bytes, map_cb);
     while (!mr.done) wgpuInstanceProcessEvents(g->ctx->instance);
-    const uint32_t* w = (const uint32_t*)wgpuBufferGetConstMappedRange(stg, 0, TMV_ATMOS_SLOT_BYTES);
+    const uint32_t* w = (const uint32_t*)wgpuBufferGetConstMappedRange(stg, 0, bytes);
     int bad = 0;
     if (w) {
-        for (uint32_t i = 0u; i < 32768u; i++) {
-            uint32_t w0 = w[i * 2u];
-            uint32_t h0 = w0 & 0xFFFFu;
-            uint32_t h1 = w0 >> 16u;
-            if ((h0 & 0x7C00u) == 0x7C00u || (h1 & 0x7C00u) == 0x7C00u) bad++;
-            if (h0 != 0u && (h0 & 0x8000u) != 0u) bad++;
-            if (h1 != 0u && (h1 & 0x8000u) != 0u) bad++;
+        for (int b = 0; b < n_bound; b++) {
+            const uint32_t* hdr = &w[(size_t)b * 72u];
+            const uint32_t* cls = hdr + 8u;
+            if ((hdr[2] | hdr[3]) != 0u) bad++; /* Gas bricks must never set solid_lo/hi! */
+            for (uint32_t bit = 0u; bit < 64u; bit++) {
+                uint32_t occ = (hdr[bit >> 5u] >> (bit & 31u)) & 1u;
+                uint32_t raw = cls[bit];
+                if (occ == 0u && raw != 0u) bad++;
+                if (occ != 0u && raw == 0u) bad++;
+                if (raw != 0u) {
+                    uint32_t mat = raw & 0xFFu;
+                    uint32_t fq  = (raw >> 23u) & 0x1Fu;
+                    if ((raw & 0xF0000000u) != 0x20000000u) bad++; /* phase == 2u (bits 28..29), bit 30 == 0, bit 31 == 0 */
+                    if (mat < 11u || mat > 15u || fq == 0u) bad++;
+                }
+            }
         }
     } else {
         bad = -1;
@@ -1327,7 +1401,6 @@ static void tmv_gpu_destroy_verify(TmvGPU* g, WGPUContext* ctx) {
         if (g->pool_cell_buf)    wgpuBufferRelease(g->pool_cell_buf);
         if (g->cwbvh_buf)        wgpuBufferRelease(g->cwbvh_buf);
         if (g->dag_buf)          wgpuBufferRelease(g->dag_buf);
-        if (g->atmos_buf)        wgpuBufferRelease(g->atmos_buf);
         free(g);
     }
     if (ctx) {

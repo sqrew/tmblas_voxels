@@ -28,7 +28,7 @@
 (register tmv-pde-acou-queue-step
   (Fn [(Ptr TmvGPU)
        (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Uint32)
-       (Ptr Float) (Ptr Float) (Ptr Float)
+       (Ptr Float) (Ptr Float) (Ptr Float) (Ptr Float) Int
        Int Double Double Double
        (Ptr Double) Double Int
        (Ptr Int) Int Int] ())
@@ -48,7 +48,7 @@
 
 (register tmv-pde-atmos-harvest
   (Fn [(Ptr TmvGPU) Int Int
-       (Ptr Uint32) (Ptr Float)
+       (Ptr Uint32) (Ptr Float) (Ptr Float)
        (Ptr Float) (Ptr Float) (Ptr Double)
        (Ptr Int) (Ptr Int) (Ptr Double) Int] Int)
   "tmv_pde_atmos_harvest")
@@ -56,7 +56,8 @@
 (register tmv-pde-atmos-queue-step
   (Fn [(Ptr TmvGPU) Int Int
        (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Float)
-       (Ptr Float) Double Int
+       (Ptr Float) (Ptr Float) Double
+       (Ptr Float) Int (Ptr Uint32) Double Int
        Double Double Double Double
        Double Int
        (Ptr Int) Int Int] ())
@@ -165,6 +166,7 @@
                                       gpu slot ep
                                       (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
                                       (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                                      (cinterop-f32-arr-ptr (PdeGrid.fold-pal pg))
                                       (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-force atm))
                                       (cinterop-f32-arr-ptr (PdeAtmosGrid.dyn-torque atm))
                                       (cinterop-f64-arr-ptr &st5)
@@ -197,7 +199,9 @@
                                       (do
                                         (PdeAtmosGrid.set-calm-ticks! atm ct)
                                         (when (>= ct 16)
-                                          (PdeAtmosGrid.set-awake! atm false))))
+                                          (do
+                                            (PdeAtmosGrid.fold-calm-state! atm)
+                                            (PdeAtmosGrid.set-awake! atm false)))))
                                     (PdeAtmosGrid.set-calm-ticks! atm 0))))))))))))
 
               ;; 3. Harvest `6 x TmvSolidPde` (`32^3` `:f16 :rk3`) & run Copy-on-Crack + topological `BlasFracture`!
@@ -259,6 +263,8 @@
                   (cinterop-f32-arr-ptr (PdeGrid.mat-lut pg))
                   (cinterop-f32-arr-ptr (PdeGrid.fold-pal pg))
                   (cinterop-f32-arr-ptr (PdeGrid.solid-ambient pg))
+                  (cinterop-f32-arr-ptr (PdeGrid.wall-kin pg))
+                  @(PdeGrid.wall-kin-count pg)
                   @(PdeGrid.wall-mode pg)
                   @(PdeGrid.cell-h pg)
                   @(PdeGrid.wake-eps pg)
@@ -272,7 +278,8 @@
                 (GeodeScene.set-acou-pend-dt! sc 0.0)))
             (GeodeScene.set-acou-pend-dt! sc 0.0)))
 
-        ;; 2. Queue `8 x TmvAtmosPde` + zero-copy `cs_atmos_pack -> g->atmos_buf` (`0` `256 KB` CPU uploads!)
+        ;; 2. Bind `RingPool` brick IDs (`[16..47]^3` of `PyramidBlas64`) & queue `8 x TmvAtmosPde` + zero-copy `cs_atmos_pack -> pool_cell_buf`!
+        (bind-all-gpu-atmos-bricks! sc false)
         (let [avols (GeodeScene.atmos-vols sc)]
           (for [vi 0 (Array.length avols)]
             (let [av         (Array.unsafe-nth avols vi)
@@ -313,6 +320,11 @@
                       (cinterop-u8-arr-ptr (PdeGrid.sdf-pool pg))
                       (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
                       (cinterop-f32-arr-ptr (PdeGrid.mat-lut pg))
+                      (cinterop-f32-arr-ptr (PdeGrid.fold-pal pg))
+                      @(PdeGrid.fold-eps pg)
+                      (cinterop-f32-arr-ptr (PdeGrid.wall-kin pg))
+                      @(PdeGrid.wall-kin-count pg)
+                      (cinterop-u32-arr-ptr (PdeAtmosGrid.rpid-scratch atm))
                       @(PdeAtmosGrid.cs atm)
                       @(AtmosVolume.gpu-pend-vrim av)
                       @(PdeAtmosGrid.peak-pres atm)

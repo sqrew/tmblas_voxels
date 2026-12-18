@@ -968,8 +968,10 @@
 
               ;; Regression Check 15: 3D Electricity (`carp-pde` `solve-eikonal!` + `solve-poisson!`),
               ;; `I^2*R` Joule Heating (`Obsidian > 5x Gold`), Dielectric Lightning Thunderclap, & Vacuum `T^4` Radiation Shadows!
-              (let [eatm (PdeAtmosGrid.new 1.0)
-                    gwds (the (Array Uint32) [])]
+              (let [eatm  (PdeAtmosGrid.new 1.0)
+                    epool (RingPool.new 128 1)
+                    eblas (PyramidBlas64.new &epool 64 1)
+                    dpids (the (Array Int) [])]
                 (do
                   (PdeAtmosGrid.clear-solids! &eatm)
                   ;; Insulating Basalt (`mat 1, sigma=0`) sleeve `[9..21] x [14..18] x [14..18]`
@@ -1008,9 +1010,9 @@
                         sp-arc  (PdeAtmosGrid.max-speed-mps &eatm)
                         gl-arc  (PdeAtmosGrid.max-arc-glow &eatm)]
                     (do
-                      (PdeAtmosGrid.pack-gpu-vol! &eatm &gwds)
-                      (set! state (Test.assert-true &state (and (> nen-arc 10) (and (> tk-arc 2500.0) (and (> sp-arc 12.0) (> gl-arc 0.9))))
-                        "3D Eikonal lightning arc superheats gas > 2,500 K, launches thunderclap velocity wave, & packs volumetric @binding(8) arc glow!"))))))
+                      (ignore (PdeAtmosGrid.sync-to-blas64! &eatm &eblas &epool &dpids))
+                      (set! state (Test.assert-true &state (and (> nen-arc 10) (and (> tk-arc 2500.0) (and (> sp-arc 12.0) (and (> gl-arc 0.9) (> (Array.length &dpids) 0)))))
+                        "3D Eikonal lightning arc superheats gas > 2,500 K, launches thunderclap velocity wave, & packs phase==2 Tesla arc bricks into PyramidBlas64!"))))))
 
               ;; 15B. Scene-level `zap-electric-ray!` + Vacuum `T^4` Stefan-Boltzmann Thermal Radiation with Rock Shadow Occlusion!
               (let [el-sc (GeodeScene.build)
@@ -1057,7 +1059,7 @@
               (let [gpu (tmv-gpu-create ctx (String.cstr &sh-src) (cstr "bgra8unorm"))]
                 (do
                   (set! state (Test.assert-true &state (not (null? gpu))
-                    "TmblasShaders.render-wgsl compiles CWBVH8 + HashDag64 + MLAS + Atmos 9-binding pipeline on RX 580"))
+                    "TmblasShaders.render-wgsl compiles unified 3-phase CWBVH8 + HashDag64 + MLAS 8-binding pipeline on RX 580"))
                   (let [ok-comp (tmv-gpu-init-fluid-compute gpu (String.cstr &comp-src))]
                     (set! state (Test.assert-equal &state 1 ok-comp
                       "TmblasShaders.fluid-compute-wgsl compiles @workgroup_size(4,4,4) Active-Brick D3Q19+sdf_q8 compute pipeline on RX 580")))
@@ -1184,6 +1186,25 @@
                         (do
                           (while (GeodeScene.pack-next-dirty-atmos-slot! &sc &slot-g &atm-w)
                             (tmv-upload-atmos-vol gpu @(Array.unsafe-nth &slot-g 0) (cinterop-u32-arr-ptr &atm-w)))
+                          (GeodeScene.sync-merged-headers! &sc)
+                          (let [blst-g (GeodeScene.blas-list &sc)]
+                            (for [b 0 (Array.length blst-g)]
+                              (let [blas-g (Array.unsafe-nth blst-g b)]
+                                (tmv-upload-blas-topo
+                                  gpu b
+                                  (cinterop-u32-arr-ptr (PyramidBlas64.s1-occ blas-g))
+                                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-g))))))
+                          (let [pool-g (GeodeScene.ring-pool &sc)]
+                            (tmv-upload-pool
+                              gpu
+                              (cinterop-u32-arr-ptr (GeodeScene.gpu-headers &sc))
+                              (RingPool.raw-ptr pool-g)
+                              @(RingPool.cap-pow2 pool-g)))
+                          (set! n-inst (TmblasWorld.pack-camera-cwbvh8-gpu!
+                                         (GeodeScene.world &sc) &p1 &s1 -14.0 18.0 TLAS_LAYER_ALL
+                                         &tlas-fl &bvh8 &bvh-w &bvh-p))
+                          (set! n-bvh  @(Cwbvh8.node-count &bvh8))
+                          (set! n-prim (Array.length &bvh-p))
                           (GeodeScene.pack-atmos-xforms-gpu! &sc &p1 &s1 &atm-xf)
                           (tmv-set-atmos-xform
                             (cinterop-f32-arr-ptr &atm-xf)
@@ -1208,7 +1229,7 @@
                                      (cinterop-u32-arr-ptr &bvh-p) n-prim
                                      n-dag)]
                         (set! state (Test.assert-equal &state 1 (if (and (= ok-drw 1) (= ok-iso 1)) 1 0)
-                          "Radeon RX 580 executes 64x64 offscreen CWBVH8 + 256KB Atmos Venturi/Plasma + Mode 4 Isobar pass cleanly")))
+                          "Radeon RX 580 executes 64x64 offscreen CWBVH8 + unified phase==2 PyramidBlas64 Venturi/Plasma + Mode 4 Isobar pass cleanly")))
 
                       ;; 5B. Verify `carp-pde` `PdeGpuSession` (`:storage :f16` `pack2x16float`, `:integrator :rk2`) sharing
                       ;;     `tmblas_voxels`'s live Radeon RX 580 `WGPUContext` (`ctx`) with Geode cut-cell obstacles!
@@ -1455,7 +1476,7 @@
                                     "Single-encoder TmvPdeGpuBank runs Acoustic :f16 :rk2 on RX 580 & dilates frontier bricks via async MapRead!"))
                                   (set! state (Test.assert-true &state
                                     (and (> nz-vram 120) (and (> pk-kpa 15.0) (> pk-tk 850.0)))
-                                    "Zero-copy cs_atmos_pack populates @binding(8) atmos_buf directly in VRAM (>120 cells, 0 CPU uploads) & harvests cs_atmos_post!"))
+                                    "Zero-copy cs_atmos_pack populates phase==2 BlasVoxels directly into VRAM RingPool (>120 cells, 0 CPU uploads) & harvests cs_atmos_post!"))
                                   (set! state (Test.assert-true &state
                                     (and (> nsh-g1 nsh-g0) (>= nfr-g1 1))
                                     "GPU-resident :f16 :rk3 TmvSolidPde + cs_f16_gather async readback fatigues & cleaves Cyan Crystal neck into 2 6-DOF DynBodies!"))
@@ -1504,7 +1525,7 @@
                                                   (set! nz-st (+ nz-st (tmv-verify-atmos-buf-slot-nonzero gpu sslot)))))))
                                           (set! state (Test.assert-true &state
                                             (and (= bad0 0) (and (= bad-st 0) (and (> nav-st 1) (> nz-st 20))))
-                                            "Continuous Water+Magma boiling Steam & >138,000 kPa overpressure emit 0 f16 Inf/NaN words in atmos_buf under 1-frame deferred async MapRead!"))
+                                            "Continuous Water+Magma boiling Steam & >138,000 kPa overpressure emit 0 invalid phase==2 BlasVoxels in RingPool under 1-frame deferred async MapRead!"))
 
                                           ;; Verify `detonate-at-ray!` (`Key I`) on scorched Geode wall + moving boulders dilates frontier bricks
                                           ;; & decays shock pressure monotonically under 1-frame async `wgpuBufferGetConstMappedRange` readback (`0` Frame-0 snapback!)
@@ -2349,7 +2370,7 @@
                           (let [ok1 (match (PdeGpuPipelines.create v8-ctx &eik-src 2 false)
                                       (Result.Error _) false
                                       (Result.Success p1) (do (PdeGpuPipelines.destroy! &p1) true))
-                                ok2 (match (PdeGpuPipelines.create v8-ctx &fus-src 3 false)
+                                ok2 (match (PdeGpuPipelines.create v8-ctx &fus-src 4 false)
                                       (Result.Error _) false
                                       (Result.Success p2) (do (PdeGpuPipelines.destroy! &p2) true))
                                 ok3 (match (PdeGpuPipelines.create v8-ctx &vof-src 6 false)
@@ -2861,7 +2882,7 @@
                                         (and (> max-rim-t 1400.0)
                                              (and (> nfr1 nfr0)
                                                   (> nsh1 (+ nsh0 1))))))
-                              "Swept 3D planar laser cuts razor kerf with >1,400K incandescent slag rim, defers fracture during 60-FPS drag, & cleaves 6-DOF beam on trigger release!"))))))))))))
+                              "Swept 3D planar laser cuts razor kerf with >1,400K incandescent slag rim, defers fracture during 60-FPS drag, & cleaves 6-DOF beam on trigger release!")))))))))))
 
           ;; 23A. 3D Kelvin Vortex Ring <-> `AtmosVolume` Biot-Savart Toroidal Rollup, Central Bore Punch-Through & Emerging Hollow Plasma Ring!
           (let [vr-sc  (GeodeScene.build)
@@ -2941,7 +2962,240 @@
                          (and (> ac-part 50)
                               (and (> at-part 30)
                                    (> (PdeAtmosGrid.max-pres-kpa atm-g) 10.0))))
-                    "BlasVoxel sdf_q8 populates smooth sub-voxel cut-cells (0.16 < beta < 0.98) + FOLD_BIT interior rock across TmvAcousticPde & TmvAtmosPde!")))))))
+                    "BlasVoxel sdf_q8 populates smooth sub-voxel cut-cells (0.16 < beta < 0.98) + FOLD_BIT interior rock across TmvAcousticPde & TmvAtmosPde!"))))))
+
+          ;; 25A. Unified 3-Phase Voxel Gas (`phase == 2`, `mat 11..15` in `PyramidBlas64` + `RingPool` + `CWBVH8`) &
+          ;;      Conservative `FluidParcel` -> Buoyant `AtmosVolume` Boiled Steam Drainage!
+          (let [st-sc   (GeodeScene.build)
+                cpos-st (InfinitePos.from-scaled-vec3 &(Vector3.init 0.0 34.0 -14.0) &s-1m)
+                cfwd-st (Vector3.init 0.0 0.0 1.0)
+                cup-st  (Vector3.init 0.0 1.0 0.0)
+                ok-bnk  (GeodeScene.spawn-fluid-bonk! &st-sc &cpos-st &cfwd-st &cup-st &s-1m true)]
+            (do
+              (for [sf 0 26]
+                (GeodeScene.step-orbits! &st-sc 0.018))
+              (let [slot-s [0]
+                    tmp-w  (the (Array Uint32) [])]
+                (while (GeodeScene.pack-next-dirty-atmos-slot! &st-sc &slot-s &tmp-w)
+                  ()))
+              (let [nav-s    (Array.length (GeodeScene.atmos-vols &st-sc))
+                    steam-n  0
+                    gas-iid? false
+                    vy-up?   false]
+                (do
+                  (for [vi 0 nav-s]
+                    (let [av   (Array.unsafe-nth (GeodeScene.atmos-vols &st-sc) vi)
+                          bid  @(AtmosVolume.blas-id av)
+                          tiid @(AtmosVolume.tlas-iid av)
+                          atm  (AtmosVolume.grid av)
+                          pg   (PdeAtmosGrid.pgrid atm)
+                          blas (Array.unsafe-nth (GeodeScene.blas-list &st-sc) bid)
+                          pool (GeodeScene.ring-pool &st-sc)]
+                      (do
+                        (when (>= tiid 0) (set! gas-iid? true))
+                        (for [gz 8 24]
+                          (for [gy 8 24]
+                            (for [gx 8 24]
+                              (do
+                                (when (> (PdeGrid.get-val pg 6 gx gy gz) 0.35)
+                                  (set! vy-up? true))
+                                (let [rw (PyramidBlas64.get-u32 blas pool (+ gx 16) (+ gy 16) (+ gz 16))]
+                                  (when (and (= (BlasVoxel.phase rw) BLAS_PHASE_GAS)
+                                             (= (BlasVoxel.mat rw) 11))
+                                    (set! steam-n (+ steam-n 1)))))))))))
+                  (set! state (Test.assert-true &state
+                    (and ok-bnk (and (> nav-s 0) (and gas-iid? (and vy-up? (> steam-n 8)))))
+                    "Water+Magma bonk conservatively drains rising boiled steam out of FluidParcel into upward-buoyant TMV_LAYER_GAS PyramidBlas64 (phase==2, mat==11)!"))
+
+                  ;; 25B. Sealed 460 kPa Geode Chamber folds uniform `phase == 2`, `mat == 12` `FOLD_BIT` gas bricks,
+                  ;;      stays transparent to CPU `TLAS_LAYER_MATTER` / `TMV_LAYER_MATTER_AND_FLUID` ray-picks,
+                  ;;      and auto-removes its `CWBVH8` `tlas-iid` when evacuated to vacuum!
+                  (let [fg-sc   (GeodeScene.build)
+                        p-cam   (InfinitePos.from-scaled-vec3 &(Vector3.init 0.0 2.0 -48.0) &s-1m)
+                        ok-fg   (GeodeScene.seal-and-pressurize-pocket! &fg-sc &p-cam &s-1m false)]
+                    (do
+                      (for [ff 0 24]
+                        (GeodeScene.step-orbits! &fg-sc 0.016))
+                      (let [slot-f [0]
+                            fw-u32 (the (Array Uint32) [])
+                            _      (GeodeScene.pack-next-dirty-atmos-slot! &fg-sc &slot-f &fw-u32)
+                            av0    (Array.unsafe-nth (GeodeScene.atmos-vols &fg-sc) 0)
+                            bid0   @(AtmosVolume.blas-id av0)
+                            iid0   @(AtmosVolume.tlas-iid av0)
+                            gblas  (Array.unsafe-nth (GeodeScene.blas-list &fg-sc) bid0)
+                            nfold  (PyramidBlas64.folded-brick-count gblas)
+                            cw     (PyramidBlas64.get-u32 gblas (GeodeScene.ring-pool &fg-sc) 32 32 32)
+                            ro-pk  (InfinitePos.from-scaled-vec3 &(Vector3.init 0.0 2.0 -36.0) &s-1m)
+                            rd-pk  (Vector3.init 0.0 0.0 1.0)
+                            pk-sol (GeodeScene.pick-ray &fg-sc &ro-pk &rd-pk &s-1m TLAS_LAYER_MATTER)
+                            pk-fld (GeodeScene.pick-ray &fg-sc &ro-pk &rd-pk &s-1m TMV_LAYER_MATTER_AND_FLUID)]
+                        (do
+                          (PdeAtmosGrid.reset-in-place! (AtmosVolume.grid av0) 1.0)
+                          (ignore (GeodeScene.sync-atmos-vol-tlas-pose! &fg-sc av0))
+                          (let [iid-dry @(AtmosVolume.tlas-iid av0)]
+                            (set! state (Test.assert-true &state
+                              (and ok-fg
+                                   (and (>= iid0 0)
+                                        (and (> nfold 0)
+                                             (and (= (BlasVoxel.phase cw) BLAS_PHASE_GAS)
+                                                  (and (= (BlasVoxel.mat cw) 12)
+                                                       (and @(TmvRayPick.hit &pk-sol)
+                                                            (and (/= @(TmvRayPick.blas-id &pk-sol) bid0)
+                                                                 (and (/= @(TmvRayPick.blas-id &pk-fld) bid0)
+                                                                      (= iid-dry -1)))))))))
+                              "Sealed 460 kPa Geode folds uniform phase==2 mat==12 FOLD_BIT bricks, stays transparent to CPU matter/fluid ray-picks, & unregisters tlas-iid when evacuated!")))))))))))
+
+          ;; 26. `carp-pde` Alignment Suite:
+          ;;     A) Non-Zero `FOLD_BIT` Equilibrium State-Palette Folding (`CPDE_STATE_FOLD_TAG`) & Breach Auto-Unfold
+          ;;     B) Tag-Indexed 6-DOF Moving Cut-Cell Piston Walls (`TmvAtmosPde` `div-moving` + `TmvAcousticPde` `wall-vn` + `ETD1`)
+          ;;     C) Two-Way Nested `PdeAtmosGrid` `PdeNestedSeam` Berger-Colella Sub-Coarse Pinhole Coupling (`< 1%` mass error!)
+          (let [z3 (Vector3.zero)]
+            (do
+              ;; 26A. Equilibrium `CPDE_STATE_FOLD_TAG` folding in calm 460 kPa cavity + breach auto-wake/unfold!
+              (let [atm-f (PdeAtmosGrid.new 1.0)]
+                (do
+                  (PdeAtmosGrid.clear-solids! &atm-f)
+                  (for [vz 1 31]
+                    (for [vy 1 31]
+                      (for [vx 1 31]
+                        (when (or (< vx 8) (or (> vx 23) (or (< vy 8) (or (> vy 23) (or (< vz 8) (> vz 23))))))
+                          (PdeAtmosGrid.set-solid-cell-mat! &atm-f vx vy vz 1 0 1)))))
+                  (PdeAtmosGrid.finalize-solids! &atm-f)
+                  (ignore (PdeAtmosGrid.flood-pressurize! &atm-f 16 16 16 14.0 0 460.0 298.0))
+                  (let [act-0   (PdeGrid.active-brick-count (PdeAtmosGrid.pgrid &atm-f))
+                        sfold-0 (PdeAtmosGrid.state-folded-bricks &atm-f)]
+                    (do
+                      (for [ks 0 18]
+                        (ignore (PdeAtmosGrid.step! &atm-f 0.016 false)))
+                      (let [act-1   (PdeGrid.active-brick-count (PdeAtmosGrid.pgrid &atm-f))
+                            sfold-1 (PdeAtmosGrid.state-folded-bricks &atm-f)
+                            p-fold  (PdeAtmosGrid.cell-pres-kpa &atm-f 16 16 16)
+                            p-tril  (PdeAtmosGrid.sample-pres-at-local &atm-f 0.25 -0.35 0.15)
+                            p-wall  (PdeAtmosGrid.sample-pres-at-local &atm-f -9.5 0.0 0.0)]
+                        (do
+                          ;; Breach a `4x4` window through the `-X` wall (`vx = 1..7, vy = 14..17, vz = 14..17`) -> auto-unfolds & wakes!
+                          (PdeAtmosGrid.clear-solids! &atm-f)
+                          (for [vz 1 31]
+                            (for [vy 1 31]
+                              (for [vx 1 31]
+                                (let [wall? (or (< vx 8) (or (> vx 23) (or (< vy 8) (or (> vy 23) (or (< vz 8) (> vz 23))))))
+                                      win?  (and (< vx 8) (and (>= vy 14) (and (<= vy 17) (and (>= vz 14) (<= vz 17)))))]
+                                  (when (and wall? (not win?))
+                                    (PdeAtmosGrid.set-solid-cell-mat! &atm-f vx vy vz 1 0 1))))))
+                          (PdeAtmosGrid.finalize-solids! &atm-f)
+                          (let [woke-b? (PdeAtmosGrid.awake? &atm-f)
+                                p-post  (PdeAtmosGrid.cell-pres-kpa &atm-f 16 16 16)]
+                            (set! state (Test.assert-true &state
+                              (and (= sfold-0 0)
+                                   (and (>= sfold-1 48)
+                                        (and (< act-1 act-0)
+                                             (and (> p-fold 440.0)
+                                                  (and (> p-tril 440.0)
+                                                       (and (= p-wall 0.0)
+                                                            (and woke-b? (> p-post 440.0))))))))
+                              "Calm 460 kPa PdeAtmosGrid folds uniform open bricks into CPDE_STATE_FOLD_TAG (0 RingPool slots), preserves trilinear pressure, & auto-wakes on wall breach!")))))))))
+
+              ;; 26B. Tag-indexed 6-DOF moving cut-cell piston walls in `TmvAtmosPde` (`div-moving`) & `TmvAcousticPde` (`wall-vn`)!
+              (let [atm-p (PdeAtmosGrid.new 1.0)
+                    v-pis (Vector3.init 48.0 0.0 0.0)
+                    ag    (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                    v-ac  (Vector3.init 6.0 0.0 0.0)
+                    piv-a (Vector3.init 11.0 16.0 16.0)
+                    ac-p  [24.0 0.0 0.35]]
+                (do
+                  (PdeAtmosGrid.clear-solids! &atm-p)
+                  (for [vz 1 31]
+                    (for [vy 1 31]
+                      (for [vx 1 31]
+                        (when (or (< vx 6) (or (> vx 25) (or (< vy 10) (or (> vy 21) (or (< vz 10) (> vz 21))))))
+                          (PdeAtmosGrid.set-solid-cell-mat! &atm-p vx vy vz 1 0 1)))))
+                  (PdeAtmosGrid.finalize-solids! &atm-p)
+                  (ignore (PdeAtmosGrid.flood-pressurize! &atm-p 16 16 16 14.0 0 220.0 298.0))
+                  ;; Stamp advancing `+X` piston (`mat-id = 64`, `slot = 0`) at `vx = 8..10`!
+                  (for [vz 10 22]
+                    (for [vy 10 22]
+                      (for [vx 8 11]
+                        (PdeAtmosGrid.set-solid-cell-mat! &atm-p vx vy vz 2 1 64))))
+                  (PdeAtmosGrid.finalize-solids! &atm-p)
+                  (PdeAtmosGrid.register-moving-wall! &atm-p 0 7 &v-pis &z3 &z3 4.0)
+                  (PdeAtmosGrid.set-awake! &atm-p true)
+                  (for [ps 0 6]
+                    (ignore (PdeAtmosGrid.step-ex! &atm-p 0.016 0 8)))
+                  (let [p-ahead (PdeAtmosGrid.cell-pres-kpa &atm-p 11 15 15)
+                        t-ahead (PdeGrid.get-val (PdeAtmosGrid.pgrid &atm-p) 4 11 15 15)
+                        u-ahead (PdeGrid.get-val (PdeAtmosGrid.pgrid &atm-p) 5 11 15 15)]
+                    (do
+                      ;; Acoustic `:f16 :rk2` transducer wall (`mat 64`) launching pressure wave from pure `wall-vn`!
+                      (TmvAcousticPde.bind-grid! &ag)
+                      (PdeGrid.fill-solid-box! &ag 10 11 12 19 12 19 64)
+                      (PdeGrid.set-wall-motion! &ag 64 &v-ac &z3 &piv-a)
+                      (PdeGrid.wake-box! &ag 8 22 10 21 10 21)
+                      (TmvAcousticPde.step-cpu! &ag &ac-p 0.03 6)
+                      (let [ac-wave (Double.abs (PdeGrid.get-val &ag 0 12 15 15))]
+                        (set! state (Test.assert-true &state
+                          (and (> p-ahead 228.0)
+                               (and (> t-ahead 300.5)
+                                    (and (> u-ahead 3.0)
+                                         (> ac-wave 0.005))))
+                          "6-DOF moving cut-cell wall tags (PdeGrid.set-wall-motion!) compress & heat gas via div-moving in TmvAtmosPde and launch :f16 :rk2 acoustic waves in TmvAcousticPde!")))))))
+
+              ;; 26C. Two-Way Nested `PdeAtmosGrid` `PdeNestedSeam` Berger-Colella Sub-Coarse Pinhole Coupling!
+              (let [atm-unc (PdeAtmosGrid.new 1.60)
+                    atm-c   (PdeAtmosGrid.new 1.60)
+                    atm-f   (PdeAtmosGrid.new 0.40)]
+                (do
+                  (PdeAtmosGrid.clear-solids! &atm-unc)
+                  (PdeAtmosGrid.clear-solids! &atm-c)
+                  ;; Coarse chamber `[8..23]^3` split by a 100%-sealed bulkhead at `cx = 15..16` (`X in [-1.60 .. +1.60 m]`)!
+                  (for [vz 1 31]
+                    (for [vy 1 31]
+                      (for [vx 1 31]
+                        (when (or (< vx 8) (or (> vx 23)
+                              (or (< vy 8) (or (> vy 23)
+                              (or (< vz 8) (or (> vz 23)
+                                  (and (>= vx 15) (<= vx 16))))))))
+                          (do
+                            (PdeAtmosGrid.set-solid-cell-mat! &atm-unc vx vy vz 1 0 1)
+                            (PdeAtmosGrid.set-solid-cell-mat! &atm-c   vx vy vz 1 0 1))))))
+                  (PdeAtmosGrid.finalize-solids! &atm-unc)
+                  (PdeAtmosGrid.finalize-solids! &atm-c)
+                  ;; Pressurize ONLY the `-X` upstream half (`cx = 8..14`) to `420 kPa`!
+                  (ignore (PdeAtmosGrid.flood-pressurize! &atm-unc 11 16 16 8.0 0 420.0 310.0))
+                  (ignore (PdeAtmosGrid.flood-pressurize! &atm-c   11 16 16 8.0 0 420.0 310.0))
+
+                  ;; `4x`-finer nested `atm-f` (`cs = 0.40 m`, `[-6.40 .. +6.40 m]^3`): same bulkhead `fx = 12..19`,
+                  ;; EXCEPT a sub-coarse `4x4` fine pinhole (`fy = 14..17, fz = 14..17`) is carved open!
+                  (PdeAtmosGrid.clear-solids! &atm-f)
+                  (for [fz 0 32]
+                    (for [fy 0 32]
+                      (for [fx 12 20]
+                        (when (not (and (>= fy 14) (and (<= fy 17) (and (>= fz 14) (<= fz 17)))))
+                          (PdeAtmosGrid.set-solid-cell-mat! &atm-f fx fy fz 1 0 1)))))
+                  (PdeAtmosGrid.finalize-solids! &atm-f)
+                  (ignore (PdeAtmosGrid.seed-from-coarse! &atm-c &atm-f &z3))
+
+                  (let [m0 (PdeAtmosGrid.composite-nested-moles &atm-c &atm-f &z3 0)]
+                    (do
+                      (for [ns 0 40]
+                        (do
+                          (ignore (PdeAtmosGrid.step-ex! &atm-unc 0.020 0 8))
+                          (ignore (PdeAtmosGrid.step-nested-pair! &atm-c &atm-f &z3 0.020 0 8))))
+                      (let [m1       (PdeAtmosGrid.composite-nested-moles &atm-c &atm-f &z3 0)
+                            m-err    (/ (Double.abs (- m1 m0)) (max 0.001 m0))
+                            p-unc-ds (max (PdeAtmosGrid.cell-pres-kpa &atm-unc 17 16 16)
+                                          (PdeAtmosGrid.cell-pres-kpa &atm-unc 19 16 16))
+                            p-tw-ds  (max (PdeAtmosGrid.cell-pres-kpa &atm-c 17 15 15)
+                                          (PdeAtmosGrid.cell-pres-kpa &atm-c 17 16 16))
+                            p-reflux (max (PdeAtmosGrid.cell-pres-kpa &atm-c 19 15 15)
+                                          (PdeAtmosGrid.cell-pres-kpa &atm-c 19 16 16))
+                            u-pin    (PdeGrid.get-val (PdeAtmosGrid.pgrid &atm-f) 5 16 15 15)]
+                        (set! state (Test.assert-true &state
+                          (and (= p-unc-ds 0.0)
+                               (and (> u-pin 4.0)
+                                    (and (> p-tw-ds 1.0)
+                                         (and (> p-reflux 0.1)
+                                              (< m-err 0.015)))))
+                          "2-way nested PdeAtmosGrid PdeNestedSeam vents 420 kPa coarse upstream gas through sub-coarse 0.4m pinhole into coarse downstream with <1.5% composite molar error!")))))))))))
 
       (Test.print-test-results &state)
       (if (> @(Test.State.failed &state) 0) 1 0))))

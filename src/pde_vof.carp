@@ -32,8 +32,10 @@
 (defpipeline TmvVofLiquidPipe
   [:channels [alpha vx vy vz p divscratch]
    :solver   TmvVofLiquidPde]
-  (step-pde! 1)
+  (advect-maccormack! vx vy vz [vx vy vz])
   (project-incompressible-mg! vx vy vz p divscratch 2 3)
+  (step-pde! 1)
+  (project-incompressible-mg! vx vy vz p divscratch 1 2)
   (recenter-ale! alpha 1))
 
 (deftype PdeVofGrid [
@@ -62,6 +64,12 @@
 
   (defn origin [vf]
     @(PdeGrid.origin (PdeVofGrid.vgrid vf)))
+
+  (defn set-wall-motion! [vf mat-id lin-vel ang-vel pivot]
+    (PdeGrid.set-wall-motion! (PdeVofGrid.vgrid vf) mat-id lin-vel ang-vel pivot))
+
+  (defn clear-wall-motions! [vf]
+    (PdeGrid.clear-all-wall-motions! (PdeVofGrid.vgrid vf)))
 
   (defn stamp-droplet! [vf cx cy cz rad-vox vel]
     (let [vg  (PdeVofGrid.vgrid vf)
@@ -296,6 +304,11 @@
       out_u[2] = (double)u3[2];
   }")
 
+(deftemplate tmv-parcel-drain-steam-c
+  (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Double)] Double)
+  "double $NAME(uint8_t* m, uint32_t* dir, uint32_t* hdr, float* sb, float* db, double* out5)"
+  "$DECL { return tmv_parcel_drain_steam((TmvParcelMeta*)m, dir, hdr, sb, db, out5); }")
+
 (deftemplate tmv-parcel-stage-pre-c (Fn [(Ptr Byte) (Ptr Uint32) (Ptr Float) (Ptr Int)] Int)
   "int $NAME(uint8_t* m, uint32_t* dir, float* sb, int* out_w6)"
   "$DECL { return tmv_parcel_stage_pre_pde((TmvParcelMeta*)m, dir, sb, out_w6); }")
@@ -526,6 +539,21 @@
         (Vector3.init @(Array.unsafe-nth &u3 0)
                       @(Array.unsafe-nth &u3 1)
                       @(Array.unsafe-nth &u3 2)))))
+
+  ;; Conservatively drain excess boiled steam out of `PdeParcelGrid` into `out-info5 = [drained, cx, cy, cz, avg_temp_k]`!
+  (defn drain-steam! [g out-info5]
+    (let [vg   (PdeParcelGrid.vgrid g)
+          blas (PdeGrid.blas vg)]
+      (do
+        (while (< (Array.length out-info5) 5)
+          (Array.push-back! out-info5 0.0))
+        (tmv-parcel-drain-steam-c
+          (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf vg))
+          (cinterop-f32-arr-ptr (PdeGrid.dst-buf vg))
+          (cinterop-f64-arr-ptr out-info5)))))
 
   (defn occupied-bounds [g]
     (let [st (Array.replicate 10 &0.0)

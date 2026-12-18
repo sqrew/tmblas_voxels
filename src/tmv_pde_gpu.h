@@ -22,6 +22,16 @@
 #define TMV_PDE_MAX_ATMOS_SLOTS 8
 #define TMV_PDE_MAX_SOLID_SLOTS 6
 
+#ifndef CPDE_FOLD_TAG_MASK
+#define CPDE_FOLD_TAG_MASK  0x3FFF0000u
+#endif
+#ifndef CPDE_SOLID_FOLD_TAG
+#define CPDE_SOLID_FOLD_TAG 0x3FFF0000u
+#endif
+#ifndef CPDE_STATE_FOLD_TAG
+#define CPDE_STATE_FOLD_TAG 0x3FFE0000u
+#endif
+
 #define TMV_ACOU_BDIM           16u
 #define TMV_ACOU_PCAP           1024u
 
@@ -39,6 +49,7 @@ typedef struct TmvAtmosGpuSess {
     CpdeAsyncSession core;
     WGPUBuffer       b_dyn_own;      /* 8192 u32 = 32768 u8 dyn_owner */
     WGPUBuffer       b_arc;          /* 32768 f32 arc_glow */
+    WGPUBuffer       b_rpids;        /* 512 u32 RingPool brick IDs for unified phase=2 BlasVoxel packing */
     WGPUBuffer       b_post_uni;     /* 32 B uniform for cs_atmos_post */
     WGPUBuffer       b_post_out;     /* 384 atomic<i32> + 512*4 u32 brick stats */
     WGPUBuffer       b_compact;      /* Compact active-brick f32 gather buffer */
@@ -50,6 +61,7 @@ typedef struct TmvAtmosGpuSess {
     WGPUBindGroup    bg_pack_a;
     WGPUBindGroup    bg_pack_b;
     CpdeAsyncStage   stg;
+    uint32_t         last_rpids[512];
     int              queued_pack;
     int              queued_clear;
     int              queued_arc_decay;
@@ -325,6 +337,7 @@ CBLAS_WGSL_FOLD_CONSTS
 static const char* k_tmv_atmos_pack_wgsl =
 CBLAS_WGSL_FOLD_CONSTS
 "const CPDE_SOLID_FOLD_TAG: u32 = 0x3FFF0000u;\n"
+"const CPDE_STATE_FOLD_TAG: u32 = 0x3FFE0000u;\n"
 "const R_GAS: f32               = 8.3144626;\n"
 "struct PackCfg {\n"
 "    slot_idx: u32,\n"
@@ -333,40 +346,82 @@ CBLAS_WGSL_FOLD_CONSTS
 "    pad0: u32,\n"
 "};\n"
 "struct OpenEval {\n"
-"    valid: bool,\n"
 "    is_sol: bool,\n"
+"    w_gas: u32,\n"
 "    pkpa: f32,\n"
 "    tkel: f32,\n"
-"    w0: u32,\n"
-"    w1: u32,\n"
+"    soot: f32,\n"
+"    vap: f32,\n"
+"    arc: f32,\n"
+"    cpl: f32,\n"
+"    o2f: f32,\n"
 "};\n"
 "@group(0) @binding(0) var<uniform> kcfg: PackCfg;\n"
 "@group(0) @binding(1) var<storage, read> cpde_nav: array<u32>;\n"
 "@group(0) @binding(2) var<storage, read> pde_field: array<f32>;\n"
 "@group(0) @binding(3) var<storage, read> arc_buf: array<f32>;\n"
-"@group(0) @binding(4) var<storage, read_write> atmos_out: array<u32>;\n"
+"@group(0) @binding(4) var<storage, read> brick_rpids: array<u32>;\n"
+"@group(0) @binding(5) var<storage, read_write> pool_hdr_out: array<u32>;\n"
+"@group(0) @binding(6) var<storage, read_write> pool_cell_out: array<u32>;\n"
+"@group(0) @binding(7) var<storage, read> cpde_cfg: array<f32>;\n"
+"var<workgroup> wg_occ: array<atomic<u32>, 2>;\n"
 "fn san_f32(v: f32, lo: f32, hi: f32) -> f32 {\n"
 "    if (!(v >= lo) && !(v <= hi)) { return 0.0; }\n"
 "    return clamp(v, lo, hi);\n"
 "}\n"
-"fn pack_f16_safe(p_kpa: f32, t_kel: f32) -> u32 {\n"
-"    return pack2x16float(vec2<f32>(san_f32(p_kpa, 0.0, 65000.0), san_f32(t_kel, 0.0, 65000.0)));\n"
+"fn encode_pkpa_q8(p_kpa: f32) -> u32 {\n"
+"    let p = san_f32(p_kpa, 0.0, 1600.0);\n"
+"    return u32(clamp(round(sqrt(p * (1.0 / 1600.0)) * 255.0), 0.0, 255.0));\n"
 "}\n"
-"fn pack_word1(soot_v: f32, vap_v: f32, arc_v: f32, c_pl: f32, o2_f: f32, has_rho: bool) -> u32 {\n"
-"    let bs = u32(clamp(round(san_f32(soot_v, 0.0, 3.0) * 100.0), 0.0, 255.0));\n"
-"    let bv = u32(clamp(round(san_f32(vap_v,  0.0, 3.0) * 100.0), 0.0, 255.0));\n"
-"    let ba = u32(clamp(round(san_f32(arc_v,  0.0, 4.0) * 85.0),  0.0, 255.0));\n"
-"    var bp: u32 = 0u;\n"
-"    if (c_pl > 0.03) {\n"
-"        bp = 128u + u32(clamp(round(min(1.0, san_f32(c_pl, 0.0, 5000.0) * 0.25) * 127.0), 1.0, 127.0));\n"
-"    } else if (has_rho) {\n"
-"        bp = u32(clamp(round(san_f32(o2_f, 0.0, 1.0) * 100.0), 0.0, 100.0));\n"
+"fn encode_temp_q7(t_kel: f32) -> u32 {\n"
+"    let t = san_f32(t_kel, 0.0, 65000.0);\n"
+"    if (t <= 315.0) { return 0u; }\n"
+"    return u32(clamp(round((t - 300.0) * 0.05), 1.0, 127.0));\n"
+"}\n"
+"fn pack_gas_voxel(p_kpa: f32, t_kel: f32, soot_v: f32, vap_v: f32, arc_v: f32, c_pl: f32, o2_f: f32, has_rho: bool) -> u32 {\n"
+"    let pk = san_f32(p_kpa,  0.0, 65000.0);\n"
+"    let tk = san_f32(t_kel,  0.0, 65000.0);\n"
+"    let sv = san_f32(soot_v, 0.0, 3.0);\n"
+"    let vv = san_f32(vap_v,  0.0, 3.0);\n"
+"    let av = san_f32(arc_v,  0.0, 4.0);\n"
+"    let pl = san_f32(c_pl,   0.0, 5000.0);\n"
+"    let o2 = san_f32(o2_f,   0.0, 1.0);\n"
+"    if (!has_rho && av <= 0.012) { return 0u; }\n"
+"    let tq = encode_temp_q7(tk);\n"
+"    let ph = 2u << 28u;\n"
+"    if (av > 0.012) {\n"
+"        let fq = u32(clamp(round(min(1.0, av * (1.0 / 3.1)) * 31.0), 1.0, 31.0));\n"
+"        let s4 = u32(clamp(round(min(1.0, sv * (1.0 / 2.4)) * 15.0), 0.0, 15.0));\n"
+"        let p4 = u32(clamp(round(sqrt(min(1600.0, pk) * (1.0 / 1600.0)) * 15.0), 0.0, 15.0));\n"
+"        let q8 = s4 | (p4 << 4u);\n"
+"        return 15u | (q8 << 8u) | (tq << 16u) | (fq << 23u) | ph;\n"
 "    }\n"
-"    return bs | (bv << 8u) | (ba << 16u) | (bp << 24u);\n"
+"    if (pl > 0.03 && pl * 0.35 >= sv && pl * 0.35 >= vv) {\n"
+"        let fq = u32(clamp(round(min(1.0, pl * (1.0 / 4.5)) * 31.0), 1.0, 31.0));\n"
+"        let q8 = encode_pkpa_q8(pk);\n"
+"        return 13u | (q8 << 8u) | (tq << 16u) | (fq << 23u) | ph;\n"
+"    }\n"
+"    if (sv > 0.006 && sv >= vv) {\n"
+"        let fq = u32(clamp(round(min(1.0, sv * (1.0 / 2.55)) * 31.0), 1.0, 31.0));\n"
+"        let q8 = encode_pkpa_q8(pk);\n"
+"        return 14u | (q8 << 8u) | (tq << 16u) | (fq << 23u) | ph;\n"
+"    }\n"
+"    if (vv > 0.006) {\n"
+"        let fq = u32(clamp(round(min(1.0, vv * (1.0 / 2.55)) * 31.0), 1.0, 31.0));\n"
+"        let q8 = encode_pkpa_q8(pk);\n"
+"        return 11u | (q8 << 8u) | (tq << 16u) | (fq << 23u) | ph;\n"
+"    }\n"
+"    if (has_rho && pk >= 0.08) {\n"
+"        let fq = 1u + u32(clamp(round(min(1.0, o2 * (1.0 / 0.30)) * 30.0), 0.0, 30.0));\n"
+"        let q8 = max(1u, encode_pkpa_q8(pk));\n"
+"        return 12u | (q8 << 8u) | (tq << 16u) | (fq << 23u) | ph;\n"
+"    }\n"
+"    return 0u;\n"
 "}\n"
 "fn eval_cell(vx: i32, vy: i32, vz: i32) -> OpenEval {\n"
 "    var r: OpenEval;\n"
-"    r.valid = false; r.is_sol = false; r.pkpa = 0.0; r.tkel = 0.0; r.w0 = 0u; r.w1 = 0u;\n"
+"    r.is_sol = false; r.w_gas = 0u; r.pkpa = 0.0; r.tkel = 0.0;\n"
+"    r.soot = 0.0; r.vap = 0.0; r.arc = 0.0; r.cpl = 0.0; r.o2f = 0.0;\n"
 "    if (vx < 0 || vx > 31 || vy < 0 || vy > 31 || vz < 0 || vz > 31) { return r; }\n"
 "    let id = u32((vz * 32 + vy) * 32 + vx);\n"
 "    let arc_v = select(0.0, san_f32(arc_buf[id], 0.0, 4.0), kcfg.has_arc != 0u);\n"
@@ -375,19 +430,45 @@ CBLAS_WGSL_FOLD_CONSTS
 "    let sl = cpde_nav[bi];\n"
 "    if (sl == 0u) {\n"
 "        if (arc_v > 0.012) {\n"
-"            r.valid = true; r.pkpa = 0.0; r.tkel = 3200.0;\n"
-"            r.w0 = pack_f16_safe(0.0, 3200.0);\n"
-"            r.w1 = pack_word1(0.0, 0.0, arc_v, 0.0, 0.0, false);\n"
+"            r.tkel = 3200.0; r.arc = arc_v;\n"
+"            r.w_gas = pack_gas_voxel(0.0, 3200.0, 0.0, 0.0, arc_v, 0.0, 0.0, false);\n"
 "        }\n"
 "        return r;\n"
 "    }\n"
 "    if ((sl & CBLAS_FOLD_BIT) != 0u) {\n"
 "        let pay = sl & CBLAS_PAYLOAD30;\n"
-"        if ((pay & 0x3FFF0000u) == CPDE_SOLID_FOLD_TAG) { r.is_sol = true; }\n"
+"        if ((pay & 0x3FFF0000u) == CPDE_SOLID_FOLD_TAG) {\n"
+"            r.is_sol = true;\n"
+"            if (arc_v > 0.012) {\n"
+"                r.tkel = 3200.0; r.arc = arc_v;\n"
+"                r.w_gas = pack_gas_voxel(0.0, 3200.0, 0.0, 0.0, arc_v, 0.0, 0.0, false);\n"
+"            }\n"
+"            return r;\n"
+"        }\n"
+"        if ((pay & 0x3FFF0000u) == CPDE_STATE_FOLD_TAG) {\n"
+"            let fb    = 1136u + (pay & 0x3Fu) * 8u;\n"
+"            let rho   = san_f32(cpde_cfg[fb + 0u], 0.0, 5000.0);\n"
+"            let t_kel = san_f32(cpde_cfg[fb + 4u], 0.0, 65000.0);\n"
+"            let p_pa  = rho * R_GAS * t_kel;\n"
+"            let has_r = (rho > 1.0e-5 && p_pa > 5.0);\n"
+"            if (has_r) {\n"
+"                let p_kpa  = san_f32(0.001 * p_pa, 0.0, 65000.0);\n"
+"                let c_o2   = san_f32(cpde_cfg[fb + 1u], 0.0, 5000.0);\n"
+"                let c_st   = san_f32(cpde_cfg[fb + 2u], -5000.0, 5000.0);\n"
+"                let c_pl   = san_f32(cpde_cfg[fb + 3u], 0.0, 5000.0);\n"
+"                let o2_f   = clamp(c_o2 / (rho + 1.0e-9), 0.0, 1.0);\n"
+"                let soot_c = select(0.0, -c_st, c_st < -0.004);\n"
+"                let vap_c  = select(0.0,  c_st, c_st >  0.004);\n"
+"                let soot_v = select(0.0, 0.042 * soot_c + 0.34 * sqrt(max(0.0, soot_c)), soot_c > 0.0);\n"
+"                let vap_v  = select(0.0, 0.032 * vap_c  + 0.28 * sqrt(max(0.0, vap_c)),  vap_c  > 0.0);\n"
+"                r.pkpa = p_kpa; r.tkel = t_kel; r.soot = soot_v; r.vap = vap_v; r.arc = arc_v; r.cpl = c_pl; r.o2f = o2_f;\n"
+"                r.w_gas = pack_gas_voxel(p_kpa, t_kel, soot_v, vap_v, arc_v, c_pl, o2_f, true);\n"
+"                return r;\n"
+"            }\n"
+"        }\n"
 "        if (arc_v > 0.012) {\n"
-"            r.valid = true; r.pkpa = 0.0; r.tkel = 3200.0;\n"
-"            r.w0 = pack_f16_safe(0.0, 3200.0);\n"
-"            r.w1 = pack_word1(0.0, 0.0, arc_v, 0.0, 0.0, false);\n"
+"            r.tkel = 3200.0; r.arc = arc_v;\n"
+"            r.w_gas = pack_gas_voxel(0.0, 3200.0, 0.0, 0.0, arc_v, 0.0, 0.0, false);\n"
 "        }\n"
 "        return r;\n"
 "    }\n"
@@ -396,9 +477,8 @@ CBLAS_WGSL_FOLD_CONSTS
 "    if (((sw >> (bit & 31u)) & 1u) != 0u) {\n"
 "        r.is_sol = true;\n"
 "        if (arc_v > 0.012) {\n"
-"            r.valid = true; r.pkpa = 0.0; r.tkel = 3200.0;\n"
-"            r.w0 = pack_f16_safe(0.0, 3200.0);\n"
-"            r.w1 = pack_word1(0.0, 0.0, arc_v, 0.0, 0.0, false);\n"
+"            r.tkel = 3200.0; r.arc = arc_v;\n"
+"            r.w_gas = pack_gas_voxel(0.0, 3200.0, 0.0, 0.0, arc_v, 0.0, 0.0, false);\n"
 "        }\n"
 "        return r;\n"
 "    }\n"
@@ -409,9 +489,8 @@ CBLAS_WGSL_FOLD_CONSTS
 "    let has_rho = (rho > 1.0e-5 && p_pa > 5.0);\n"
 "    if (!has_rho && arc_v <= 0.012) { return r; }\n"
 "    if (!has_rho) {\n"
-"        r.valid = true; r.pkpa = 0.0; r.tkel = 3200.0;\n"
-"        r.w0 = pack_f16_safe(0.0, 3200.0);\n"
-"        r.w1 = pack_word1(0.0, 0.0, arc_v, 0.0, 0.0, false);\n"
+"        r.tkel = 3200.0; r.arc = arc_v;\n"
+"        r.w_gas = pack_gas_voxel(0.0, 3200.0, 0.0, 0.0, arc_v, 0.0, 0.0, false);\n"
 "        return r;\n"
 "    }\n"
 "    let p_kpa = san_f32(0.001 * p_pa, 0.0, 65000.0);\n"
@@ -436,60 +515,77 @@ CBLAS_WGSL_FOLD_CONSTS
 "            vap_v = vap_v + 1.35 * v_fac * p_nucl;\n"
 "        }\n"
 "    }\n"
-"    r.valid = true; r.pkpa = p_kpa; r.tkel = t_kel;\n"
-"    r.w0 = pack_f16_safe(p_kpa, t_kel);\n"
-"    r.w1 = pack_word1(soot_v, vap_v, arc_v, c_pl, o2_f, true);\n"
+"    r.pkpa = p_kpa; r.tkel = t_kel; r.soot = soot_v; r.vap = vap_v; r.arc = arc_v; r.cpl = c_pl; r.o2f = o2_f;\n"
+"    r.w_gas = pack_gas_voxel(p_kpa, t_kel, soot_v, vap_v, arc_v, c_pl, o2_f, true);\n"
 "    return r;\n"
 "}\n"
 "@compute @workgroup_size(4, 4, 4)\n"
-"fn cs_atmos_pack(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
-"    let bi = wid.x;\n"
-"    if (bi >= 512u) { return; }\n"
-"    let bz = bi >> 6u; let by = (bi >> 3u) & 7u; let bx = bi & 7u;\n"
-"    let vx = i32(bx * 4u + lid.x);\n"
-"    let vy = i32(by * 4u + lid.y);\n"
-"    let vz = i32(bz * 4u + lid.z);\n"
-"    let id = u32((vz * 32 + vy) * 32 + vx);\n"
-"    let dst = kcfg.slot_idx * 65536u + id * 2u;\n"
-"    if (kcfg.clear_only != 0u) {\n"
-"        atmos_out[dst + 0u] = 0u;\n"
-"        atmos_out[dst + 1u] = 0u;\n"
-"        return;\n"
+"fn cs_atmos_pack(\n"
+"    @builtin(local_invocation_id)    lid: vec3<u32>,\n"
+"    @builtin(workgroup_id)           wid: vec3<u32>,\n"
+"    @builtin(local_invocation_index) tid: u32\n"
+") {\n"
+"    if (tid < 2u) {\n"
+"        atomicStore(&wg_occ[tid], 0u);\n"
 "    }\n"
-"    let me = eval_cell(vx, vy, vz);\n"
-"    if (!me.is_sol || me.valid) {\n"
-"        atmos_out[dst + 0u] = me.w0;\n"
-"        atmos_out[dst + 1u] = me.w1;\n"
-"        return;\n"
-"    }\n"
-"    var dx6 = array<i32, 6>(-1, 1, 0, 0, 0, 0);\n"
-"    var dy6 = array<i32, 6>(0, 0, -1, 1, 0, 0);\n"
-"    var dz6 = array<i32, 6>(0, 0, 0, 0, -1, 1);\n"
-"    var sum_p: f32 = 0.0; var sum_t: f32 = 0.0;\n"
-"    var sum_bs: u32 = 0u; var sum_bv: u32 = 0u; var sum_ba: u32 = 0u; var max_bp: u32 = 0u;\n"
-"    var cnt: u32 = 0u;\n"
-"    for (var d: u32 = 0u; d < 6u; d = d + 1u) {\n"
-"        let nb = eval_cell(vx + dx6[d], vy + dy6[d], vz + dz6[d]);\n"
-"        if (!nb.is_sol && nb.valid) {\n"
-"            sum_p  = sum_p + nb.pkpa;\n"
-"            sum_t  = sum_t + select(295.0, nb.tkel, nb.tkel > 10.0);\n"
-"            sum_bs = sum_bs + (nb.w1 & 0xFFu);\n"
-"            sum_bv = sum_bv + ((nb.w1 >> 8u) & 0xFFu);\n"
-"            sum_ba = sum_ba + ((nb.w1 >> 16u) & 0xFFu);\n"
-"            max_bp = max(max_bp, (nb.w1 >> 24u) & 0xFFu);\n"
-"            cnt    = cnt + 1u;\n"
+"    workgroupBarrier();\n"
+"    let bi    = wid.x;\n"
+"    let r_pid = select(0u, brick_rpids[bi], bi < 512u);\n"
+"    var packed: u32 = 0u;\n"
+"    if (r_pid > 0u && kcfg.clear_only == 0u) {\n"
+"        let bz = bi >> 6u; let by = (bi >> 3u) & 7u; let bx = bi & 7u;\n"
+"        let vx = i32(bx * 4u + lid.x);\n"
+"        let vy = i32(by * 4u + lid.y);\n"
+"        let vz = i32(bz * 4u + lid.z);\n"
+"        let me = eval_cell(vx, vy, vz);\n"
+"        if (!me.is_sol || me.w_gas != 0u) {\n"
+"            packed = me.w_gas;\n"
+"        } else {\n"
+"            var dx6 = array<i32, 6>(-1, 1, 0, 0, 0, 0);\n"
+"            var dy6 = array<i32, 6>(0, 0, -1, 1, 0, 0);\n"
+"            var dz6 = array<i32, 6>(0, 0, 0, 0, -1, 1);\n"
+"            var sum_p: f32 = 0.0; var sum_t: f32 = 0.0;\n"
+"            var sum_s: f32 = 0.0; var sum_v: f32 = 0.0; var sum_a: f32 = 0.0;\n"
+"            var max_pl: f32 = 0.0; var sum_o2: f32 = 0.0; var cnt: u32 = 0u;\n"
+"            for (var d: u32 = 0u; d < 6u; d = d + 1u) {\n"
+"                let nb = eval_cell(vx + dx6[d], vy + dy6[d], vz + dz6[d]);\n"
+"                if (!nb.is_sol && nb.w_gas != 0u) {\n"
+"                    sum_p  = sum_p + nb.pkpa;\n"
+"                    sum_t  = sum_t + select(295.0, nb.tkel, nb.tkel > 10.0);\n"
+"                    sum_s  = sum_s + nb.soot;\n"
+"                    sum_v  = sum_v + nb.vap;\n"
+"                    sum_a  = sum_a + nb.arc;\n"
+"                    max_pl = max(max_pl, nb.cpl);\n"
+"                    sum_o2 = sum_o2 + nb.o2f;\n"
+"                    cnt    = cnt + 1u;\n"
+"                }\n"
+"            }\n"
+"            if (cnt > 0u) {\n"
+"                let inv = 1.0 / f32(cnt);\n"
+"                let mp  = sum_p * inv;\n"
+"                packed  = pack_gas_voxel(mp, sum_t * inv, sum_s * inv * 0.94, sum_v * inv * 0.94, sum_a * inv * 0.94, max_pl, sum_o2 * inv, mp > 0.005);\n"
+"            }\n"
 "        }\n"
 "    }\n"
-"    if (cnt > 0u) {\n"
-"        let inv = 1.0 / f32(cnt);\n"
-"        let bs  = min(255u, (sum_bs + (cnt >> 1u)) / cnt);\n"
-"        let bv  = min(255u, (sum_bv + (cnt >> 1u)) / cnt);\n"
-"        let ba  = min(255u, (sum_ba + (cnt >> 1u)) / cnt);\n"
-"        atmos_out[dst + 0u] = pack_f16_safe(sum_p * inv, sum_t * inv);\n"
-"        atmos_out[dst + 1u] = bs | (bv << 8u) | (ba << 16u) | (max_bp << 24u);\n"
-"    } else {\n"
-"        atmos_out[dst + 0u] = 0u;\n"
-"        atmos_out[dst + 1u] = 0u;\n"
+"    let bit = lid.x | (lid.y << 2u) | (lid.z << 4u);\n"
+"    if (r_pid > 0u) {\n"
+"        pool_cell_out[r_pid * 64u + bit] = packed;\n"
+"        if (packed != 0u) {\n"
+"            let widx = select(0u, 1u, bit >= 32u);\n"
+"            atomicOr(&wg_occ[widx], 1u << (bit & 31u));\n"
+"        }\n"
+"    }\n"
+"    workgroupBarrier();\n"
+"    if (r_pid > 0u && tid == 0u) {\n"
+"        let hb = r_pid * 8u;\n"
+"        pool_hdr_out[hb + 0u] = atomicLoad(&wg_occ[0]);\n"
+"        pool_hdr_out[hb + 1u] = atomicLoad(&wg_occ[1]);\n"
+"        pool_hdr_out[hb + 2u] = 0u;\n"
+"        pool_hdr_out[hb + 3u] = 0u;\n"
+"        pool_hdr_out[hb + 4u] = 0u;\n"
+"        pool_hdr_out[hb + 5u] = 0u;\n"
+"        pool_hdr_out[hb + 6u] = 0u;\n"
+"        pool_hdr_out[hb + 7u] = 0u;\n"
 "    }\n"
 "}\n";
 
@@ -510,6 +606,7 @@ static void tmv_pde_destroy_bank_impl(WGPUContext* ctx, TmvPdeGpuBank* bk) {
         if (as->bg_pack_b)  wgpuBindGroupRelease(as->bg_pack_b);
         if (as->b_dyn_own)  wgpuBufferRelease(as->b_dyn_own);
         if (as->b_arc)      wgpuBufferRelease(as->b_arc);
+        if (as->b_rpids)    wgpuBufferRelease(as->b_rpids);
         if (as->b_post_uni) wgpuBufferRelease(as->b_post_uni);
         if (as->b_post_out) wgpuBufferRelease(as->b_post_out);
         if (as->b_compact)  wgpuBufferRelease(as->b_compact);
@@ -541,10 +638,10 @@ static void tmv_pde_destroy_bank_impl(WGPUContext* ctx, TmvPdeGpuBank* bk) {
 }
 
 static int tmv_pde_init_bank_impl(
-    WGPUContext* ctx, WGPUBuffer atmos_render_buf, TmvPdeGpuBank* bk,
+    WGPUContext* ctx, WGPUBuffer pool_hdr_buf, WGPUBuffer pool_cell_buf, TmvPdeGpuBank* bk,
     const char* acou_wgsl, const char* atmos_wgsl, const char* solid_wgsl, const char* solid_copy_wgsl
 ) {
-    if (!ctx || !ctx->device || !atmos_render_buf || !bk) return 0;
+    if (!ctx || !ctx->device || !pool_hdr_buf || !pool_cell_buf || !bk) return 0;
     memset(bk, 0, sizeof(*bk));
     WGPUDevice dev = ctx->device;
 
@@ -594,16 +691,19 @@ static int tmv_pde_init_bank_impl(
         if (!bk->p_atmos_arc) { tmv_pde_destroy_bank_impl(ctx, bk); return 0; }
     }
 
-    /* 3. Explicit layout for `cs_atmos_pack` (1 Uniform + 3 ReadOnlyStorage + 1 Storage `atmos_buf`!) */
+    /* 3. Explicit layout for `cs_atmos_pack` (1 Uniform + 5 ReadOnlyStorage + 2 Storage `pool_hdr_buf`/`pool_cell_buf` = 8!) */
     {
-        WGPUBindGroupLayoutEntry e[5];
+        WGPUBindGroupLayoutEntry e[8];
         memset(e, 0, sizeof(e));
         e[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Uniform, .minBindingSize = 16 } };
         e[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
         e[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
         e[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
-        e[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Storage } };
-        WGPUBindGroupLayoutDescriptor bgld = { .entryCount = 5, .entries = e };
+        e[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+        e[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Storage } };
+        e[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Storage } };
+        e[7] = (WGPUBindGroupLayoutEntry){ .binding = 7, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+        WGPUBindGroupLayoutDescriptor bgld = { .entryCount = 8, .entries = e };
         bk->bgl_pack = wgpuDeviceCreateBindGroupLayout(dev, &bgld);
         WGPUPipelineLayoutDescriptor pld = { .bindGroupLayoutCount = 1, .bindGroupLayouts = &bk->bgl_pack };
         bk->pl_pack = wgpuDeviceCreatePipelineLayout(dev, &pld);
@@ -631,6 +731,7 @@ static int tmv_pde_init_bank_impl(
         }
         as->b_dyn_own  = cpde_make_buf(dev, 32768ull,                             su);
         as->b_arc      = cpde_make_buf(dev, 32768ull * 4ull,                      su);
+        as->b_rpids    = cpde_make_buf(dev, 512ull * 4ull,                        su);
         as->b_post_uni = cpde_make_buf(dev, 32ull,                                uu);
         as->b_post_out = cpde_make_buf(dev, (uint64_t)TMV_ATMOS_POST_U32 * 4ull,  su);
         as->b_compact  = cpde_make_buf(dev, (uint64_t)TMV_ATMOS_FIELD_F32 * 4ull, su);
@@ -667,14 +768,17 @@ static int tmv_pde_init_bank_impl(
         WGPUBindGroupDescriptor abgd = { .layout = bk->bgl_arc, .entryCount = 2, .entries = ae };
         as->bg_arc = wgpuDeviceCreateBindGroup(dev, &abgd);
 
-        WGPUBindGroupEntry ke[5];
+        WGPUBindGroupEntry ke[8];
         memset(ke, 0, sizeof(ke));
-        ke[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = as->b_pack_uni,   .offset = 0, .size = 16ull };
-        ke[1] = (WGPUBindGroupEntry){ .binding = 1, .buffer = as->core.b_nav,   .offset = 0, .size = WGPU_WHOLE_SIZE };
-        ke[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = as->core.b_pa,    .offset = 0, .size = WGPU_WHOLE_SIZE };
-        ke[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = as->b_arc,        .offset = 0, .size = WGPU_WHOLE_SIZE };
-        ke[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = atmos_render_buf, .offset = 0, .size = WGPU_WHOLE_SIZE };
-        WGPUBindGroupDescriptor kbgd = { .layout = bk->bgl_pack, .entryCount = 5, .entries = ke };
+        ke[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = as->b_pack_uni,    .offset = 0, .size = 16ull };
+        ke[1] = (WGPUBindGroupEntry){ .binding = 1, .buffer = as->core.b_nav,    .offset = 0, .size = WGPU_WHOLE_SIZE };
+        ke[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = as->core.b_pa,     .offset = 0, .size = WGPU_WHOLE_SIZE };
+        ke[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = as->b_arc,         .offset = 0, .size = WGPU_WHOLE_SIZE };
+        ke[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = as->b_rpids,       .offset = 0, .size = WGPU_WHOLE_SIZE };
+        ke[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = pool_hdr_buf,      .offset = 0, .size = WGPU_WHOLE_SIZE };
+        ke[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = pool_cell_buf,     .offset = 0, .size = WGPU_WHOLE_SIZE };
+        ke[7] = (WGPUBindGroupEntry){ .binding = 7, .buffer = as->core.b_cfg[0], .offset = 0, .size = WGPU_WHOLE_SIZE };
+        WGPUBindGroupDescriptor kbgd = { .layout = bk->bgl_pack, .entryCount = 8, .entries = ke };
         as->bg_pack_a = wgpuDeviceCreateBindGroup(dev, &kbgd);
         ke[2].buffer  = as->core.b_pb;
         as->bg_pack_b = wgpuDeviceCreateBindGroup(dev, &kbgd);
