@@ -1001,7 +1001,9 @@ static int tmv_pde_atmos_harvest(
         if (bi >= 0 && (uint32_t)bi < TMV_ATMOS_NDIR && pid > 0 && (uint32_t)pid < TMV_ATMOS_PCAP) {
             uint32_t cur_sl = dir[bi];
             if (cur_sl != 0u && (cur_sl & CBLAS_FOLD_BIT) == 0u && (int)(cur_sl & CBLAS_PAYLOAD30) == pid) {
-                memcpy(src_f32 + (size_t)pid * 512u, flds_f + (size_t)k * 512u, 512u * sizeof(float));
+                memcpy(src_f32 + (size_t)pid * TMV_ATMOS_STRIDE_F32,
+                       flds_f  + (size_t)k   * TMV_ATMOS_STRIDE_F32,
+                       (size_t)TMV_ATMOS_STRIDE_F32 * sizeof(float));
                 if ((flg & 4u) == 0u) {
                     cpde_mark_slot(as->core.cpu_dirty_bmap, TMV_ATMOS_PCAP, pid);
                 }
@@ -1015,9 +1017,9 @@ static int tmv_pde_atmos_harvest(
             if ((sl & CBLAS_FOLD_BIT) == 0u) continue;
             uint32_t pay = sl & CBLAS_PAYLOAD30;
             if ((pay & CPDE_FOLD_TAG_MASK) != CPDE_STATE_FOLD_TAG) continue;
-            const float* fp = &fold_pal[(size_t)(pay & 0x3Fu) * 8u];
+            const float* fp = &fold_pal[(size_t)(pay & 0x3Fu) * TMV_ATMOS_NCH];
             float rho = fp[0], co2 = fp[1], cpl = fp[3], tk = fp[4];
-            float ux  = fp[5], uy  = fp[6], uz  = fp[7];
+            float ux  = fp[5], uy  = fp[6], uz  = fp[7], ctr = fp[10];
             if (!isfinite(rho) || rho <= 8.0e-3f || !isfinite(tk)) continue;
             float p_pa  = rho * 8.3144626f * tk;
             float p_kpa = 0.001f * p_pa;
@@ -1026,7 +1028,8 @@ static int tmv_pde_atmos_harvest(
             if (p_kpa > max_pkpa) max_pkpa = p_kpa;
             if (tk > max_tk)      max_tk   = tk;
             if (spd > max_spd)    max_spd  = spd;
-            if (tk > 535.0f && cpl > 0.02f && co2 > 0.02f) active_fire = 1;
+            if ((tk > 535.0f && cpl > 0.02f && co2 > 0.02f) ||
+                (tk > 1080.0f && ctr > 0.01f && co2 > 0.01f)) active_fire = 1;
         }
     }
 
@@ -1083,7 +1086,7 @@ static void tmv_pde_atmos_queue_step(
         int n_sub      = (n_need <= m_sub) ? n_need : m_sub;
         double dt_sub  = (n_need <= m_sub) ? (total_dt / (double)n_sub) : fmin(total_dt / (double)n_sub, dt_safe);
 
-        uint32_t n_cfg = cpde_pack_cfg(as->core.cfg_scratch[0], 8u, (int)TMV_ATMOS_BDIM, 2, 1.0, dt_sub, 0.032, na,
+        uint32_t n_cfg = cpde_pack_cfg(as->core.cfg_scratch[0], TMV_ATMOS_NCH, (int)TMV_ATMOS_BDIM, 2, 1.0, dt_sub, 0.032, na,
                                        (int)TMV_ATMOS_PCAP, 0.0f, aparams, 8, mat_lut, fold_pal, NULL, wall_kin, n_wkin, fold_eps, 0);
         wgpuQueueWriteBuffer(g->ctx->queue, as->core.b_cfg[0], 0ull, as->core.cfg_scratch[0], (uint64_t)n_cfg * 4ull);
 
@@ -1102,7 +1105,7 @@ static void tmv_pde_atmos_queue_step(
         as->queued_scale_pa   = scale_pa;
         as->queued_cs         = (float)((cs > 1.0e-30) ? cs : 1.0);
     } else {
-        uint32_t n_cfg = cpde_pack_cfg(as->core.cfg_scratch[0], 8u, (int)TMV_ATMOS_BDIM, 2, 1.0, 0.0, 0.032, 0,
+        uint32_t n_cfg = cpde_pack_cfg(as->core.cfg_scratch[0], TMV_ATMOS_NCH, (int)TMV_ATMOS_BDIM, 2, 1.0, 0.0, 0.032, 0,
                                        (int)TMV_ATMOS_PCAP, 0.0f, aparams, 8, mat_lut, fold_pal, NULL, wall_kin, n_wkin, fold_eps, 0);
         wgpuQueueWriteBuffer(g->ctx->queue, as->core.b_cfg[0], 0ull, as->core.cfg_scratch[0], (uint64_t)n_cfg * 4ull);
     }
@@ -1396,7 +1399,7 @@ static int tmv_verify_atmos_buf_slot_bad_f16(TmvGPU* g, int slot) {
                     uint32_t mat = raw & 0xFFu;
                     uint32_t fq  = (raw >> 23u) & 0x1Fu;
                     if ((raw & 0xF0000000u) != 0x20000000u) bad++; /* phase == 2u (bits 28..29), bit 30 == 0, bit 31 == 0 */
-                    if (mat < 11u || mat > 15u || fq == 0u) bad++;
+                    if (mat < 11u || mat > 18u || fq == 0u) bad++;
                 }
             }
         }
@@ -1406,6 +1409,58 @@ static int tmv_verify_atmos_buf_slot_bad_f16(TmvGPU* g, int slot) {
     wgpuBufferUnmap(stg);
     wgpuBufferRelease(stg);
     return bad;
+}
+
+static int tmv_verify_atmos_buf_slot_mat_mask(TmvGPU* g, int slot) {
+    if (!g || !g->ctx || !g->pool_hdr_buf || !g->pool_cell_buf || !g->pde.ready ||
+        slot < 0 || slot >= TMV_PDE_MAX_ATMOS_SLOTS) return 0;
+    const uint32_t* rpids = g->pde.atmos[slot].last_rpids;
+    int n_bound = 0;
+    for (int i = 0; i < 512; i++) {
+        if (rpids[i] > 0u && rpids[i] < TMV_POOL_CAP_GPU) n_bound++;
+    }
+    if (n_bound == 0) return 0;
+
+    uint64_t bytes = (uint64_t)n_bound * 288ull;
+    WGPUBuffer stg = tmv_make_buf(g->ctx->device, bytes, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
+    if (!stg) return 0;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->ctx->device, NULL);
+    int k = 0;
+    for (int i = 0; i < 512; i++) {
+        uint32_t rpid = rpids[i];
+        if (rpid > 0u && rpid < TMV_POOL_CAP_GPU) {
+            uint64_t dst = (uint64_t)k * 288ull;
+            wgpuCommandEncoderCopyBufferToBuffer(enc, g->pool_hdr_buf,  (uint64_t)rpid * 32ull,  stg, dst,        32ull);
+            wgpuCommandEncoderCopyBufferToBuffer(enc, g->pool_cell_buf, (uint64_t)rpid * 256ull, stg, dst + 32ull, 256ull);
+            k++;
+        }
+    }
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(g->ctx->queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    wgpuDevicePoll(g->ctx->device, 1, NULL);
+    MapResult mr = {0};
+    WGPUBufferMapCallbackInfo map_cb = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_map, .userdata1 = &mr };
+    wgpuBufferMapAsync(stg, WGPUMapMode_Read, 0, bytes, map_cb);
+    while (!mr.done) wgpuInstanceProcessEvents(g->ctx->instance);
+    const uint32_t* w = (const uint32_t*)wgpuBufferGetConstMappedRange(stg, 0, bytes);
+    uint32_t mask = 0u;
+    if (w) {
+        for (int b = 0; b < n_bound; b++) {
+            const uint32_t* cls = &w[(size_t)b * 72u + 8u];
+            for (uint32_t bit = 0u; bit < 64u; bit++) {
+                uint32_t raw = cls[bit];
+                if (raw != 0u) {
+                    uint32_t mat = raw & 0xFFu;
+                    if (mat < 31u) mask |= (1u << mat);
+                }
+            }
+        }
+    }
+    wgpuBufferUnmap(stg);
+    wgpuBufferRelease(stg);
+    return (int)mask;
 }
 
 static void tmv_gpu_destroy_verify(TmvGPU* g, WGPUContext* ctx) {

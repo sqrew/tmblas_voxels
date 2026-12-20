@@ -1096,7 +1096,7 @@
               gz   (Double.clamp 2.5 29.5 (+ (/ @(Vector3.z &rel) cs) 16.0))]
           (if (< gas-kind 0)
             (> (PdeAtmosGrid.spark-sphere! atm gx gy gz 3.4 1720.0) 0)
-            (> (PdeAtmosGrid.inject-sphere! atm gx gy gz 3.8 gas-kind 280.0 298.0) 0))))))
+            (> (PdeAtmosGrid.inject-sphere! atm gx gy gz 3.8 gas-kind 280.0 (if (= gas-kind TMV_ATMOS_STEAM) 520.0 298.0)) 0))))))
 
   ;; Target-Aware Gas Canister Pump / SS13 Plasma Leak / Igniter Wand (`Z` = Air, `Y` = Purple Plasma, `-1` = Spark)!
   ;; Casts directly onto WHATEVER BLAS (`StaticBody`, 6-DOF `DynBody` shard/boulder, `HashDag64` Menger Sponge,
@@ -1234,6 +1234,189 @@
                 (do
                   (PdeAtmosGrid.set-awake! atm true)
                   (PdeAtmosGrid.set-calm-ticks! atm 0)))))))))
+
+  ;; Latent heat of steam condensation into cold solid `PyramidBlas64` ceiling/wall rock (`< 368 K`):
+  ;; warms the exact adjacent solid surface (or rays along `wall-dir` when symmetric dome walls average inside the cavity)
+  ;; and marks `blas-therm[sbid] = true` so Mode 3 Thermal Inspector & `step-solid-thermal!` conduct the heat!
+  (defn- warm-condensation-blas-patch! [sc sblas sbid pool sgpos srot svs w-pt wall-dir dT t-cap]
+    (let [dm        @(PyramidBlas64.dim sblas)
+          dm-f      (* 0.5 (Double.from-int dm))
+          tiny      (Double.pow 10.0 -300.0)
+          inv-sv    (/ 1.0 (max tiny svs))
+          isrot     (Quaternion.conjugate srot)
+          sloc      (Quaternion.rotate &isrot &(Vector3.sub w-pt sgpos))
+          fx0       (+ (* @(Vector3.x &sloc) inv-sv) dm-f)
+          fy0       (+ (* @(Vector3.y &sloc) inv-sv) dm-f)
+          fz0       (+ (* @(Vector3.z &sloc) inv-sv) dm-f)
+          vcx       (Double.to-int (Double.floor fx0))
+          vcy       (Double.to-int (Double.floor fy0))
+          vcz       (Double.to-int (Double.floor fz0))
+          hit-solid false
+          warmed    false]
+      (do
+        (for [dz -2 3]
+          (for [dy -2 3]
+            (for [dx -2 3]
+              (let [vx (+ vcx dx)
+                    vy (+ vcy dy)
+                    vz (+ vcz dz)]
+                (when (and (>= vx 0) (and (< vx dm)
+                           (and (>= vy 0) (and (< vy dm)
+                                (and (>= vz 0) (< vz dm))))))
+                  (let [rw (PyramidBlas64.get-u32 sblas pool vx vy vz)]
+                    (when (cblas-voxel-inside-sdf? rw)
+                      (let [t0 (cblas-get-voxel-temp-k rw)]
+                        (do
+                          (set! hit-solid true)
+                          (when (< t0 (- t-cap 1.0))
+                            (let [tnew (min t-cap (+ t0 dT))]
+                              (do
+                                (set-thermal-voxel-word!
+                                  sc sblas sbid pool vx vy vz
+                                  (cblas-set-solid-temp-word rw tnew))
+                                (set! warmed true)))))))))))))
+        (when (not hit-solid)
+          (let [ldir (Quaternion.rotate &isrot wall-dir)]
+            (for [st 1 18]
+              (when (not hit-solid)
+                (let [stp (* (Double.from-int st) 1.0)
+                      rx  (Double.to-int (Double.floor (+ fx0 (* @(Vector3.x &ldir) stp))))
+                      ry  (Double.to-int (Double.floor (+ fy0 (* @(Vector3.y &ldir) stp))))
+                      rz  (Double.to-int (Double.floor (+ fz0 (* @(Vector3.z &ldir) stp))))]
+                  (when (and (>= rx 0) (and (< rx dm)
+                             (and (>= ry 0) (and (< ry dm)
+                                  (and (>= rz 0) (< rz dm))))))
+                    (let [rw0 (PyramidBlas64.get-u32 sblas pool rx ry rz)]
+                      (when (cblas-voxel-inside-sdf? rw0)
+                        (do
+                          (set! hit-solid true)
+                          (for [oz -1 2]
+                            (for [oy -1 2]
+                              (for [ox -1 2]
+                                (let [vx (+ rx ox)
+                                      vy (+ ry oy)
+                                      vz (+ rz oz)]
+                                  (when (and (>= vx 0) (and (< vx dm)
+                                             (and (>= vy 0) (and (< vy dm)
+                                                  (and (>= vz 0) (< vz dm))))))
+                                    (let [rw (PyramidBlas64.get-u32 sblas pool vx vy vz)]
+                                      (when (cblas-voxel-inside-sdf? rw)
+                                        (let [t0 (cblas-get-voxel-temp-k rw)]
+                                          (when (< t0 (- t-cap 1.0))
+                                            (let [tnew (min t-cap (+ t0 dT))]
+                                              (do
+                                                (set-thermal-voxel-word!
+                                                  sc sblas sbid pool vx vy vz
+                                                  (cblas-set-solid-temp-word rw tnew))
+                                                (set! warmed true)))))))))))))))))))))
+        (when warmed
+          (Array.aset! (GeodeScene.blas-therm sc) sbid true)))))
+
+  ;; Closed 3-Phase Hydrological Cycle (`Boiled Gas Steam -> Cold-Wall Condensation + Latent Rock Heating -> Dripping Liquid Rain FluidParcel`):
+  ;;   1. Chills supersaturated `H2O` `steam` (`ch 2`) against cold solid rock walls/ceilings via Clausius-Clapeyron saturation.
+  ;;   2. Releases latent heat of condensation into the cold solid `PyramidBlas64` rock (`< 368 K`).
+  ;;   3. Nucleates & feeds hanging/falling refractive `PDE_PARCEL_WATER` `FluidParcel` raindrops (`>= 3.2` condensed moles)!
+  (defn- condense-atmos-vol-steam-and-rain! [sc vi dt-th]
+    (let [cond11 [0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0]
+          pid    @(AtmosVolume.pocket-id (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+          vpos   @(AtmosVolume.local-pos (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+          vrot   @(AtmosVolume.local-rot (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+          cs     (PdeAtmosGrid.cell-size (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi)))
+          n-cnd  (PdeAtmosGrid.condense-steam!
+                   (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+                   dt-th 298.0 &cond11)]
+      (when (> n-cnd 0)
+        (let [cx     @(Array.unsafe-nth &cond11 1)
+              cy     @(Array.unsafe-nth &cond11 2)
+              cz     @(Array.unsafe-nth &cond11 3)
+              wmol   @(Array.unsafe-nth &cond11 4)
+              wx     @(Array.unsafe-nth &cond11 5)
+              wy     @(Array.unsafe-nth &cond11 6)
+              wz     @(Array.unsafe-nth &cond11 7)
+              onx    @(Array.unsafe-nth &cond11 8)
+              ony    @(Array.unsafe-nth &cond11 9)
+              onz    @(Array.unsafe-nth &cond11 10)
+              on-raw (Vector3.init onx ony onz)
+              on-mag (Vector3.mag &on-raw)
+              n-open (if (> on-mag 0.05)
+                       (Vector3.mul &on-raw (/ 1.0 on-mag))
+                       (Vector3.init 0.0 -1.0 0.0))
+              w-dir  (Quaternion.rotate &vrot &(Vector3.mul &n-open -1.0))]
+          (do
+            ;; 1. Warm cold solid ceiling/wall rock via latent heat of condensation!
+            (when (> wmol 0.015)
+              (let [w-rel (Vector3.init (* (- wx 16.0) cs) (* (- wy 16.0) cs) (* (- wz 16.0) cs))
+                    w-pt  (Vector3.add &vpos &(Quaternion.rotate &vrot &w-rel))
+                    dT    (Double.clamp 6.0 48.0 (* wmol 28.0))
+                    t-cap 368.0
+                    slist (GeodeScene.static-bodies sc)
+                    dlist (GeodeScene.shards sc)
+                    blst  (GeodeScene.blas-list sc)
+                    pool  (GeodeScene.ring-pool sc)]
+                (do
+                  (for [si 0 (Array.length slist)]
+                    (let [sb (Array.unsafe-nth slist si)]
+                      (when (= @(StaticBody.pocket-id sb) pid)
+                        (let [sbody (StaticBody.body sb)
+                              sbid  @(BlasRigidBody.blas-id sbody)
+                              sgpos (BlasDynamics.geometric-center sbody)]
+                          (when (< (Vector3.mag &(Vector3.sub &w-pt &sgpos)) (+ @(StaticBody.half-diag sb) (* 2.5 cs)))
+                            (warm-condensation-blas-patch!
+                              sc (Array.unsafe-nth blst sbid) sbid pool &sgpos (BlasRigidBody.rot sbody)
+                              @(BlasRigidBody.voxel-size sbody) &w-pt &w-dir dT t-cap))))))
+                  (for [di 0 (min 24 (Array.length dlist))]
+                    (let [db (Array.unsafe-nth dlist di)]
+                      (when (= @(DynBody.pocket-id db) pid)
+                        (let [dbody (DynBody.body db)
+                              dbid  @(BlasRigidBody.blas-id dbody)
+                              dgpos (BlasDynamics.geometric-center dbody)]
+                          (when (< (Vector3.mag &(Vector3.sub &w-pt &dgpos)) (+ @(DynBody.half-diag db) (* 2.5 cs)))
+                            (warm-condensation-blas-patch!
+                              sc (Array.unsafe-nth blst dbid) dbid pool &dgpos (BlasRigidBody.rot dbody)
+                              @(BlasRigidBody.voxel-size dbody) &w-pt &w-dir dT t-cap)))))))))
+
+            ;; 2. Nucleate / feed hanging & falling `PDE_PARCEL_WATER` `FluidParcel` raindrops!
+            (when (>= @(PdeAtmosGrid.cond-accum (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))) 3.2)
+              (do
+                (PdeAtmosGrid.set-cond-accum!
+                  (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+                  (max 0.0 (- @(PdeAtmosGrid.cond-accum (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))) 3.2)))
+                (let [c-rel    (Vector3.init (* (- cx 16.0) cs) (* (- cy 16.0) cs) (* (- cz 16.0) cs))
+                      d-rel    (Vector3.add &c-rel &(Vector3.mul &n-open (* 0.85 cs)))
+                      drip-pos (Vector3.add &vpos &(Quaternion.rotate &vrot &d-rel))
+                      z3       (Vector3.init 0.0 0.0 0.0)
+                      fed-w?   false]
+                  (do
+                    (for [fi2 0 (Array.length (GeodeScene.fluids sc))]
+                      (when (not fed-w?)
+                        (let [fp2  (Array.unsafe-nth (GeodeScene.fluids sc) fi2)
+                              fvs2 @(FluidParcel.voxel-size fp2)]
+                          (when (and (= @(FluidParcel.pocket-id fp2) pid)
+                                     (< (Vector3.mag &(Vector3.sub &drip-pos (FluidParcel.pos fp2))) (* 9.5 fvs2)))
+                            (let [gx  (Double.clamp 5.0 26.0 (+ (/ (- @(Vector3.x &drip-pos) @(Vector3.x (FluidParcel.pos fp2))) fvs2) 16.0))
+                                  gy  (Double.clamp 5.0 26.0 (+ (/ (- @(Vector3.y &drip-pos) @(Vector3.y (FluidParcel.pos fp2))) fvs2) 16.0))
+                                  gz  (Double.clamp 5.0 26.0 (+ (/ (- @(Vector3.z &drip-pos) @(Vector3.z (FluidParcel.pos fp2))) fvs2) 16.0))
+                                  fb2 @(FluidParcel.blas-id fp2)]
+                              (do
+                                (PdeParcelGrid.stamp-sphere! (FluidParcel.grid fp2) gx gy gz 1.35 PDE_PARCEL_WATER 325.0 &z3)
+                                (FluidParcel.set-awake! fp2 true)
+                                (FluidParcel.set-calm-ticks! fp2 0)
+                                (FluidParcel.set-slab-dirty! fp2 true)
+                                (when (PdeParcelGrid.bind-active-bricks-gpu!
+                                        (FluidParcel.grid fp2)
+                                        (Array.unsafe-nth (GeodeScene.blas-list sc) fb2)
+                                        (GeodeScene.ring-pool sc)
+                                        @(FluidParcel.gpu-slot fp2)
+                                        (GeodeScene.gpu-active-bricks sc))
+                                  (Array.aset! (GeodeScene.blas-dirty sc) fb2 true))
+                                (sync-fluid-parcel-layer-mask! sc fp2)
+                                (set! fed-w? true)))))))
+                    (when (not fed-w?)
+                      (let [r-fvs (* 0.32 cs)
+                            ng    (PdeParcelGrid.new)]
+                        (do
+                          (PdeParcelGrid.stamp-sphere! &ng 16.0 16.0 16.0 1.65 PDE_PARCEL_WATER 325.0 &z3)
+                          (ignore (spawn-fluid-parcel-from-grid! sc pid &drip-pos &z3 r-fvs ng))))))))))))))
 
   ;; Total active (`unfolded`) `PdeAtmosGrid` leaf bricks across all live `AtmosVolume`s (for HUD counter!)
   (defn total-active-atmos-bricks [sc]
@@ -1801,7 +1984,9 @@
                                                             atm-h cs &vpos &ivrot
                                                             (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= @(BlasRigidBody.inst-id dbody) viid))
                                                             (Array.unsafe-nth blst dbid) pool &dgpos (BlasRigidBody.rot dbody)
-                                                            @(BlasRigidBody.voxel-size dbody) lut dt-th)))))))))))
+                                                            @(BlasRigidBody.voxel-size dbody) lut dt-th))))))))
+                                              (when (/= akind TMV_ATMOS_ANCHOR_FREE)
+                                                (condense-atmos-vol-steam-and-rain! sc vi dt-th)))))
 
                                       (for [ast 0 1]
                                         (do

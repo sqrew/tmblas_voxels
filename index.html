@@ -138,8 +138,8 @@
     <div class="sec-lbl">SS13 × Noita Pressure, Hull Breach, Asplosions &amp; 3D Electricity</div>
     <div class="btn-grid">
       <button onclick="sendCmd(15)" style="grid-column: span 2; border-color: rgba(103, 245, 166, 0.6);">J · Seal Airlock Domes &amp; Pressurize (460 kPa)</button>
-      <button onclick="sendCmd(16)">Z · Pump Air Canister</button>
-      <button onclick="sendCmd(17)" style="border-color: rgba(214, 118, 255, 0.65);">Y · Leak SS13 Plasma!</button>
+      <button onclick="sendCmd(16)" title="Pump selected Gas Canister (Key Z = Air, Shift+Z = CO₂ Suppressant)">Z · Pump Gas Can (⇧Z=CO₂)</button>
+      <button onclick="sendCmd(17)" style="border-color: rgba(214, 118, 255, 0.65);" title="Key Y = SS13 Purple Plasma, Shift+Y = SS13 Tritium Hyper-Fuel">Y · Plasma! (⇧Y=Tritium)</button>
       <button onclick="sendCmd(19)" style="border-color: rgba(255, 123, 84, 0.85);">I · Asplode at Point!</button>
       <button onclick="sendCmd(20)" style="border-color: rgba(255, 86, 178, 0.85);">Shift+I · Thermobaric!</button>
       <button onclick="sendCmd(18)" style="grid-column: span 2; border-color: rgba(112, 224, 255, 0.78);">L · Zap 3D Tesla Lightning &amp; Voxel Circuit (I²R)!</button>
@@ -192,6 +192,10 @@
       <select id="sel-gas" onchange="setParam(11, parseFloat(this.value))">
         <option value="0" selected>Station Air 79/21 O₂ (Key Z)</option>
         <option value="3">SS13 Purple Plasma (Key Y)</option>
+        <option value="4">CO₂ Fire Suppressant (Shift+Z)</option>
+        <option value="5">SS13 Tritium Hyper-Fuel (Shift+Y)</option>
+        <option value="2">Superheated Steam H₂O (520 K · Rain!)</option>
+        <option value="1">Pure Oxygen O₂ (Oxidizer)</option>
       </select>
     </div>
 

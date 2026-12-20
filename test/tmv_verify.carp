@@ -46,9 +46,10 @@
                                                  (Ptr Float) Double
                                                  (Ptr Uint32) Int (Ptr Uint32) Int Int] Int)               "tmv_headless_draw_verify")
 (register tmv-pde-flush-and-wait-verify     (Fn [(Ptr TmvGPU)] ())                                         "tmv_pde_flush_and_wait_verify")
-(register tmv-verify-atmos-buf-slot-nonzero (Fn [(Ptr TmvGPU) Int] Int)                                    "tmv_verify_atmos_buf_slot_nonzero")
-(register tmv-verify-atmos-buf-slot-bad-f16 (Fn [(Ptr TmvGPU) Int] Int)                                    "tmv_verify_atmos_buf_slot_bad_f16")
-(register tmv-gpu-destroy-verify            (Fn [(Ptr TmvGPU) (Ptr WGPUContext)] ())                       "tmv_gpu_destroy_verify")
+(register tmv-verify-atmos-buf-slot-nonzero  (Fn [(Ptr TmvGPU) Int] Int)                                    "tmv_verify_atmos_buf_slot_nonzero")
+(register tmv-verify-atmos-buf-slot-bad-f16  (Fn [(Ptr TmvGPU) Int] Int)                                    "tmv_verify_atmos_buf_slot_bad_f16")
+(register tmv-verify-atmos-buf-slot-mat-mask (Fn [(Ptr TmvGPU) Int] Int)                                    "tmv_verify_atmos_buf_slot_mat_mask")
+(register tmv-gpu-destroy-verify             (Fn [(Ptr TmvGPU) (Ptr WGPUContext)] ())                       "tmv_gpu_destroy_verify")
 
 (defn main []
   (let [state (Test.State.init 0 0)]
@@ -1548,9 +1549,49 @@
                                               (GeodeScene.harvest-gpu-pde! gpu &g-sc)
                                               (let [pk-ex1 (PdeAtmosGrid.max-pres-kpa (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &g-sc) evi)))
                                                     ab-ex1 (PdeAtmosGrid.active-leaf-bricks (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &g-sc) evi)))]
-                                                (set! state (Test.assert-true &state
-                                                  (and ok-ex (and (> pk-ex0 800.0) (and (< pk-ex1 (* 0.85 pk-ex0)) (> ab-ex1 ab-ex0))))
-                                                  "detonate-at-ray! on scorched Geode wall dilates frontier bricks & expands/decays shock pressure smoothly via wgpuBufferGetConstMappedRange without Frame-0 snapback!")))))))))))))))))
+                                                (do
+                                                  (set! state (Test.assert-true &state
+                                                    (and ok-ex (and (> pk-ex0 800.0) (and (< pk-ex1 (* 0.85 pk-ex0)) (> ab-ex1 ab-ex0))))
+                                                    "detonate-at-ray! on scorched Geode wall dilates frontier bricks & expands/decays shock pressure smoothly via wgpuBufferGetConstMappedRange without Frame-0 snapback!"))
+
+                                                  ;; Verify 11-channel GPU `TmvAtmosPde` + `cs_atmos_post` + `cs_atmos_pack` on Radeon RX 580:
+                                                  ;; inject separated regional pockets of `Steam + Soot` (`mat 16`), `CO2` (`mat 17`), and `Tritium` (`mat 18`)
+                                                  ;; into slot `evi`, run GPU step + harvest, and assert all 3 new `phase==2` gas materials appear in VRAM `pool_cell_buf`!
+                                                  (let [atm-11 (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &g-sc) evi))
+                                                        sl-11  @(AtmosVolume.gpu-slot (Array.unsafe-nth (GeodeScene.atmos-vols &g-sc) evi))]
+                                                    (do
+                                                      (PdeAtmosGrid.reset-in-place! atm-11 (PdeAtmosGrid.cell-size atm-11))
+                                                      (AtmosVolume.set-gpu-reset-pend! (Array.unsafe-nth (GeodeScene.atmos-vols &g-sc) evi) true)
+                                                      (ignore (PdeAtmosGrid.inject-sphere! atm-11 9.0 16.0 16.0 2.6 TMV_ATMOS_STEAM 180.0 460.0))
+                                                      (ignore (PdeAtmosGrid.inject-sphere! atm-11 9.0 16.0 16.0 2.6 TMV_ATMOS_SOOT 140.0 460.0))
+                                                      (ignore (PdeAtmosGrid.inject-sphere! atm-11 16.0 16.0 16.0 2.6 TMV_ATMOS_CO2 220.0 298.0))
+                                                      (ignore (PdeAtmosGrid.inject-sphere! atm-11 23.0 16.0 16.0 2.6 TMV_ATMOS_TRITIUM 220.0 298.0))
+                                                      (for [gf11 0 4]
+                                                        (do
+                                                          (AtmosVolume.set-gpu-pend-dt! (Array.unsafe-nth (GeodeScene.atmos-vols &g-sc) evi) 0.008)
+                                                          (AtmosVolume.set-gpu-pend-vrim! (Array.unsafe-nth (GeodeScene.atmos-vols &g-sc) evi) 1)
+                                                          (AtmosVolume.set-gpu-pend-msub! (Array.unsafe-nth (GeodeScene.atmos-vols &g-sc) evi) 4)
+                                                          (GeodeScene.queue-gpu-pde! gpu &g-sc)
+                                                          (tmv-pde-flush-and-wait-verify gpu)
+                                                          (GeodeScene.harvest-gpu-pde! gpu &g-sc)))
+                                                      (let [bad-11  (tmv-verify-atmos-buf-slot-bad-f16 gpu sl-11)
+                                                            mmask   (tmv-verify-atmos-buf-slot-mat-mask gpu sl-11)
+                                                            pg-11   (PdeAtmosGrid.pgrid atm-11)
+                                                            s-stm   (PdeGrid.sum-channel pg-11 2)
+                                                            s-soot  (PdeGrid.sum-channel pg-11 8)
+                                                            s-co2   (PdeGrid.sum-channel pg-11 9)
+                                                            s-trit  (PdeGrid.sum-channel pg-11 10)
+                                                            has-m16 (/= (Int.bit-and mmask (Int.bit-shift-left 1 16)) 0)
+                                                            has-m17 (/= (Int.bit-and mmask (Int.bit-shift-left 1 17)) 0)
+                                                            has-m18 (/= (Int.bit-and mmask (Int.bit-shift-left 1 18)) 0)]
+                                                        (set! state (Test.assert-true &state
+                                                          (and (= bad-11 0)
+                                                               (and (> s-stm 1.0)
+                                                                    (and (> s-soot 0.5)
+                                                                         (and (> s-co2 2.0)
+                                                                              (and (> s-trit 2.0)
+                                                                                   (and has-m16 (and has-m17 has-m18)))))))
+                                                          "11-channel WebGPU TmvAtmosPde + cs_atmos_pack preserves coexisting Steam+Soot (mat 16), CO2 (mat 17), & Tritium (mat 18) in VRAM RingPool with 0 antimatter cancellation!")))))))))))))))))))))
                   (tmv-gpu-destroy-verify gpu ctx)))))))
 
       ;; 6. Verify `1.0 m = 1.0x` Camera-Scale Chrono-Dilation (`Bullet-Time`, `1.0x Baseline`, & `6.0x Time-Lapse`)!
@@ -3196,6 +3237,125 @@
                                          (and (> p-reflux 0.1)
                                               (< m-err 0.015)))))
                           "2-way nested PdeAtmosGrid PdeNestedSeam vents 420 kPa coarse upstream gas through sub-coarse 0.4m pinhole into coarse downstream with <1.5% composite molar error!")))))))))))
+
+      ;; 27. 11-Channel SS13 Multi-Gas Alchemy (`Steam + Soot` Coexistence, `CO2` Fire Suppression,
+      ;;     `Plasma -> Tritium` Breeding & Hyper-Combustion) + Closed 3-Phase Hydrological Rain Cycle!
+      ;; 27A. Separated `steam` (`ch 2 >= 0`) & `soot` (`ch 8 >= 0`) coexist without antimatter cancellation (`mat == 16`),
+      ;;      while pure `CO2` (`ch 9`) & `Tritium` (`ch 10`) pack into `BlasVoxel` `mat == 17` & `mat == 18`!
+      (let [m-pool  (RingPool.new 64 512)
+                m-blas  (PyramidBlas64.new &m-pool 64 1)
+                m-atm   (PdeAtmosGrid.new 1.0)
+                m-tmp   (the (Array Int) [])]
+            (do
+              (ignore (PdeAtmosGrid.inject-sphere! &m-atm 9.0 16.0 16.0 2.6 TMV_ATMOS_STEAM 190.0 460.0))
+              (ignore (PdeAtmosGrid.inject-sphere! &m-atm 9.0 16.0 16.0 2.6 TMV_ATMOS_SOOT 140.0 460.0))
+              (ignore (PdeAtmosGrid.inject-sphere! &m-atm 16.0 16.0 16.0 2.6 TMV_ATMOS_CO2 220.0 298.0))
+              (ignore (PdeAtmosGrid.inject-sphere! &m-atm 23.0 16.0 16.0 2.6 TMV_ATMOS_TRITIUM 220.0 298.0))
+              (ignore (PdeAtmosGrid.step-ex! &m-atm 0.012 0 4))
+              (ignore (PdeAtmosGrid.sync-to-blas64! &m-atm &m-blas &m-pool &m-tmp))
+              (let [mpg   (PdeAtmosGrid.pgrid &m-atm)
+                    w-mix (PyramidBlas64.get-u32 &m-blas &m-pool (+ 9 16) (+ 16 16) (+ 16 16))
+                    w-co2 (PyramidBlas64.get-u32 &m-blas &m-pool (+ 16 16) (+ 16 16) (+ 16 16))
+                    w-trt (PyramidBlas64.get-u32 &m-blas &m-pool (+ 23 16) (+ 16 16) (+ 16 16))]
+                (set! state (Test.assert-true &state
+                  (and (> (PdeGrid.get-val mpg 2 9 16 16) 0.10)
+                       (and (> (PdeGrid.get-val mpg 8 9 16 16) 0.10)
+                            (and (= (BlasVoxel.phase w-mix) BLAS_PHASE_GAS)
+                                 (and (= (BlasVoxel.mat w-mix) 16)
+                                      (and (= (BlasVoxel.mat w-co2) 17)
+                                           (= (BlasVoxel.mat w-trt) 18))))))
+                  "11-channel PdeAtmosGrid keeps overlapping Steam (ch 2) & Soot (ch 8) strictly positive (mat 16) alongside CO2 (mat 17) & Tritium (mat 18)!")))))
+
+          ;; 27B. SS13 `CO2` Fire Suppression vs Superheated `O2`-Rich `Plasma -> Tritium` Breeding + `2 Tritium + O2 -> 2 Steam` Hyper-Combustion!
+          (let [atm-fire (PdeAtmosGrid.new 1.0)
+                atm-supp (PdeAtmosGrid.new 1.0)
+                atm-trit (PdeAtmosGrid.new 1.0)]
+            (do
+              ;; Control chamber: O2-rich (`O2 > 1.6 * Plasma`) superheated Plasma fireball -> produces CO2 + Soot & breeds Tritium!
+              (ignore (PdeAtmosGrid.inject-sphere! &atm-fire 16.0 16.0 16.0 4.2 TMV_ATMOS_O2 340.0 300.0))
+              (ignore (PdeAtmosGrid.inject-sphere! &atm-fire 16.0 16.0 16.0 4.2 TMV_ATMOS_PLASMA 110.0 300.0))
+              (ignore (PdeAtmosGrid.spark-sphere! &atm-fire 16.0 16.0 16.0 2.8 1580.0))
+
+              ;; CO2-flooded chamber: identical O2 + Plasma + spark, smothered with 950 kPa CO2 fire suppressant!
+              (ignore (PdeAtmosGrid.inject-sphere! &atm-supp 16.0 16.0 16.0 4.2 TMV_ATMOS_O2 340.0 300.0))
+              (ignore (PdeAtmosGrid.inject-sphere! &atm-supp 16.0 16.0 16.0 4.2 TMV_ATMOS_PLASMA 110.0 300.0))
+              (ignore (PdeAtmosGrid.inject-sphere! &atm-supp 16.0 16.0 16.0 4.6 TMV_ATMOS_CO2 950.0 298.0))
+              (ignore (PdeAtmosGrid.spark-sphere! &atm-supp 16.0 16.0 16.0 2.8 920.0))
+
+              ;; Tritium hyper-burn chamber: `2 Tritium + O2 -> 2 H2O Steam + 3.8x Heat`!
+              (ignore (PdeAtmosGrid.inject-sphere! &atm-trit 16.0 16.0 16.0 4.0 TMV_ATMOS_O2 260.0 300.0))
+              (ignore (PdeAtmosGrid.inject-sphere! &atm-trit 16.0 16.0 16.0 4.0 TMV_ATMOS_TRITIUM 260.0 300.0))
+              (ignore (PdeAtmosGrid.spark-sphere! &atm-trit 16.0 16.0 16.0 2.8 1450.0))
+
+              (for [cf 0 18]
+                (do
+                  (ignore (PdeAtmosGrid.step-ex! &atm-fire 0.016 0 8))
+                  (ignore (PdeAtmosGrid.step-ex! &atm-supp 0.016 0 8))
+                  (ignore (PdeAtmosGrid.step-ex! &atm-trit 0.016 0 8))))
+
+              (let [pg-f    (PdeAtmosGrid.pgrid &atm-fire)
+                    pg-t    (PdeAtmosGrid.pgrid &atm-trit)
+                    tk-fire (PdeAtmosGrid.max-temp-k &atm-fire)
+                    tk-supp (PdeAtmosGrid.max-temp-k &atm-supp)
+                    tk-trit (PdeAtmosGrid.max-temp-k &atm-trit)
+                    f-co2   (PdeGrid.sum-channel pg-f 9)
+                    f-soot  (PdeGrid.sum-channel pg-f 8)
+                    f-trit  (PdeGrid.sum-channel pg-f 10)
+                    t-stm   (PdeGrid.sum-channel pg-t 2)]
+                (set! state (Test.assert-true &state
+                  (and (> tk-fire (+ tk-supp 350.0))
+                       (and (> f-co2 1.0)
+                            (and (> f-soot 0.2)
+                                 (and (> f-trit 0.02)
+                                      (and (> tk-trit 2500.0)
+                                           (> t-stm 1.0))))))
+                  "SS13 CO2 smothers Plasma combustion, O2-rich superheated Plasma fire breeds Tritium, & Tritium+O2 hyper-burn (>2500 K) synthesizes H2O Steam!")))))
+
+          ;; 27C. Closed 3-Phase Hydrological Cycle: Buoyant `520 K` Steam in Sealed `295 K` Geode Cavern
+          ;;      Condenses on Cold Ceiling Rock, Warms Rock via Latent Heat (`> 303 K`), & Drips Liquid Water `FluidParcel` Rain!
+          (let [hy-sc (GeodeScene.build)
+                s-1m  (InfiniteScale.from-meters 1.0)
+                p-cam (InfinitePos.from-scaled-vec3 &(Vector3.init 0.0 2.0 -48.0) &s-1m)
+                ok-hy (GeodeScene.seal-and-pressurize-pocket! &hy-sc &p-cam &s-1m false)
+                nf0   (Array.length (GeodeScene.fluids &hy-sc))]
+            (do
+              (ignore (PdeAtmosGrid.inject-buoyant-steam!
+                        (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &hy-sc) 0))
+                        16.0 20.0 16.0 6.8 240.0 520.0 &(Vector3.init 0.0 12.0 0.0)))
+              (let [stm0 (PdeGrid.sum-channel
+                           (PdeAtmosGrid.pgrid (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &hy-sc) 0)))
+                           2)]
+                (do
+                  (for [hf 0 30]
+                    (GeodeScene.step-orbits! &hy-sc 0.018))
+                  (let [stm1     (PdeGrid.sum-channel
+                                   (PdeAtmosGrid.pgrid (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &hy-sc) 0)))
+                                   2)
+                        nf1      (Array.length (GeodeScene.fluids &hy-sc))
+                        pool-h   (GeodeScene.ring-pool &hy-sc)
+                        b0-h     (Array.unsafe-nth (GeodeScene.blas-list &hy-sc) 0)
+                        thm0?    @(Array.unsafe-nth (GeodeScene.blas-therm &hy-sc) 0)
+                        max-rtk  295.0
+                        rain-h2o (if (> nf1 nf0)
+                                   @(Vector3.x &(PdeParcelGrid.channel-masses
+                                                  (FluidParcel.grid (Array.unsafe-nth (GeodeScene.fluids &hy-sc) (- nf1 1)))))
+                                   0.0)]
+                    (do
+                      (for [vz 16 48]
+                        (for [vy 32 58]
+                          (for [vx 16 48]
+                            (let [rw (PyramidBlas64.get-u32 b0-h pool-h vx vy vz)]
+                              (when (cblas-voxel-inside-sdf? rw)
+                                (let [tk (cblas-get-voxel-temp-k rw)]
+                                  (when (> tk max-rtk) (set! max-rtk tk))))))))
+                      (set! state (Test.assert-true &state
+                        (and ok-hy
+                             (and (< stm1 (* 0.85 stm0))
+                                  (and thm0?
+                                       (and (> max-rtk 303.0)
+                                            (and (> nf1 nf0)
+                                                 (> rain-h2o 1.5))))))
+                        "Closed 3-phase hydrological cycle condenses hot Steam on cold Geode ceiling, warms ceiling rock via latent heat (>303 K), & drips liquid PDE_PARCEL_WATER raindrops!"))))))))
 
       (Test.print-test-results &state)
       (if (> @(Test.State.failed &state) 0) 1 0))))

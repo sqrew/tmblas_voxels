@@ -733,12 +733,14 @@
                 (let [adir (aim-ray-dir app)]
                   (ignore (GeodeScene.pump-gas-ray!
                             (TmvApp.scene app) (TmvApp.cam-pos app)
-                            &adir (TmvApp.cam-scale app) TMV_ATMOS_N2))))
+                            &adir (TmvApp.cam-scale app)
+                            (if sh TMV_ATMOS_CO2 TMV_ATMOS_N2)))))
               (when (/= (Int.bit-and edge 1048576) 0)
                 (let [adir (aim-ray-dir app)]
                   (ignore (GeodeScene.pump-gas-ray!
                             (TmvApp.scene app) (TmvApp.cam-pos app)
-                            &adir (TmvApp.cam-scale app) TMV_ATMOS_PLASMA))))
+                            &adir (TmvApp.cam-scale app)
+                            (if sh TMV_ATMOS_TRITIUM TMV_ATMOS_PLASMA)))))
               (when (/= (Int.bit-and edge 2097152) 0)
                 (let [adir (aim-ray-dir app)]
                   (ignore (GeodeScene.detonate-at-ray!

@@ -18,96 +18,119 @@
 (use Double)
 (use Vector3)
 
-;; Canonical Gas Species IDs (`0 = N2`, `1 = O2`, `2 = Steam`, `3 = SS13 Purple Plasma`)
-(def TMV_ATMOS_N2     0)
-(def TMV_ATMOS_O2     1)
-(def TMV_ATMOS_STEAM  2)
-(def TMV_ATMOS_PLASMA 3)
+;; Canonical Gas Species IDs (`0 = N2/Air`, `1 = O2`, `2 = Steam H2O`, `3 = SS13 Purple Plasma`, `4 = CO2`, `5 = SS13 Tritium`, `6 = Carbon Soot`)
+(def TMV_ATMOS_N2      0)
+(def TMV_ATMOS_O2      1)
+(def TMV_ATMOS_STEAM   2)
+(def TMV_ATMOS_PLASMA  3)
+(def TMV_ATMOS_CO2     4)
+(def TMV_ATMOS_TRITIUM 5)
+(def TMV_ATMOS_SOOT    6)
 
-;; 8-Channel Compressible Multi-Species Gas & SS13 Plasma Fire PDE (`0` stored pressure bytes!)
+;; 11-Channel Compressible Multi-Species Gas, Closed 3-Phase H2O Vapor, CO2 Suppression & SS13 Plasma/Tritium Fire PDE (`0` stored pressure bytes!)
 ;;   - `P = rho * r_gas * temp` derived inline in registers
-;;   - `(div-moving ux uy uz)` + `(wall-vx/vy/vz/vn)` 6-DOF moving cut-cell wall compression & piston work
-;;   - `(etd1! vx/vy/vz ... 0.0 drag-k)` unconditionally stable integrating-factor drag
+;;   - Dedicated positive `steam` (`H2O >= 0`) & `soot` (`>= 0`) channels (zero steam/smoke antimatter cancellation!)
+;;   - `CO2` combustion product + dilution fire suppression & high-temp `O2`-rich `Plasma -> Tritium` breeding + `2 Tritium + O2 -> 2 Steam` hyper-burn
+;;   - `(div-moving ux uy uz)` + `(wall-vx/vy/vz/vn)` 6-DOF moving cut-cell wall compression & `(etd1! ...)` integrating-factor drag
 (defpde TmvAtmosPde
-  [:channels [rho o2 steam plasma temp vx vy vz]
+  [:channels [rho o2 steam plasma temp vx vy vz soot co2 tritium]
    :params   [r-gas inv-mm t-act burn-rate heat-cv v-scale c-wave k-therm]]
-  (let [p      (* rho (* r-gas temp))
-        ux     (* v-scale vx)
-        uy     (* v-scale vy)
-        uz     (* v-scale vz)
-        v-loc  (max (abs vx)
-               (max (abs vy)
-               (max (abs vz)
-               (max (abs (nbr vx  1  0  0))
-               (max (abs (nbr vx -1  0  0))
-               (max (abs (nbr vy  0  1  0))
-               (max (abs (nbr vy  0 -1  0))
-               (max (abs (nbr vz  0  0  1))
-                    (abs (nbr vz  0  0 -1))))))))))
-        c-loc  (min c-wave (+ 2.0 (* (* 1.35 v-scale) v-loc)))
-        div-c  (div-cut ux uy uz)
-        div-m  (div-moving ux uy uz)
-        w-comp (clamp (- div-c div-m) -18.0 18.0)
-        drho   (+ (neg (div-upwind (* rho ux) (* rho uy) (* rho uz) rho c-loc)) (* rho w-comp))
-        do2    (+ (neg (div-upwind (* o2 ux) (* o2 uy) (* o2 uz) o2 c-loc)) (* o2 w-comp))
-        dstm   (+ (neg (div-upwind (* steam ux) (* steam uy) (* steam uz) steam c-loc)) (* steam w-comp))
-        dpls   (+ (neg (div-upwind (* plasma ux) (* plasma uy) (* plasma uz) plasma c-loc)) (* plasma w-comp))
-        raw-b  (if (and (> rho 0.02) (and (> temp 535.0) (and (> o2 0.005) (> plasma 0.005))))
-                 (* burn-rate (* (arrhenius temp t-act) (* o2 plasma)))
-                 0.0)
-        max-b  (* (min 140.0 (/ 0.45 (max 0.0001 dt))) (min plasma (* 0.5 o2)))
-        burn   (min raw-b max-b)
-        invm   (if (> rho 0.006) (* inv-mm (/ 1.0 (max 0.25 rho))) 0.0)
-        drag-k (if (> rho 1.20) 3.2 (if (> rho 0.006) 1.05 6.0))
-        inv-vs (/ 1.0 (max 0.001 v-scale))
-        w-spd  (len3 wall-vx wall-vy wall-vz)
-        w-push (if (and (> rho 0.006) (> w-spd 0.01))
-                 (if (> wall-vn 0.0) 14.0 4.5)
-                 0.0)
-        fx-p   (+ (* (neg (grad-x p)) invm) (* w-push (- (* wall-vx inv-vs) vx)))
-        fy-p   (+ (* (neg (grad-y p)) invm) (* w-push (- (* wall-vy inv-vs) vy)))
-        fz-p   (+ (* (neg (grad-z p)) invm) (* w-push (- (* wall-vz inv-vs) vz)))
-        lap-t  (+ (if (> (nbr rho  1  0  0) 0.05) (- (nbr temp  1  0  0) temp) 0.0)
-               (+ (if (> (nbr rho -1  0  0) 0.05) (- (nbr temp -1  0  0) temp) 0.0)
-               (+ (if (> (nbr rho  0  1  0) 0.05) (- (nbr temp  0  1  0) temp) 0.0)
-               (+ (if (> (nbr rho  0 -1  0) 0.05) (- (nbr temp  0 -1  0) temp) 0.0)
-               (+ (if (> (nbr rho  0  0  1) 0.05) (- (nbr temp  0  0  1) temp) 0.0)
-                  (if (> (nbr rho  0  0 -1) 0.05) (- (nbr temp  0  0 -1) temp) 0.0))))))
-        t-seed (max (nbr temp  1  0  0)
-               (max (nbr temp -1  0  0)
-               (max (nbr temp  0  1  0)
-               (max (nbr temp  0 -1  0)
-               (max (nbr temp  0  0  1)
-                    (nbr temp  0  0 -1))))))
-        t-adv  (if (and (> rho 0.25)
-                        (and (> (nbr rho 1 0 0) 0.05)
-                        (and (> (nbr rho -1 0 0) 0.05)
-                        (and (> (nbr rho 0 1 0) 0.05)
-                        (and (> (nbr rho 0 -1 0) 0.05)
-                        (and (> (nbr rho 0 0 1) 0.05) (> (nbr rho 0 0 -1) 0.05)))))))
-                 (neg (advect temp ux uy uz))
-                 0.0)
-        t-exc  (max 0.0 (- temp 620.0))
-        r-cool (* 0.00000048 (* (* t-exc t-exc) (/ t-exc (max 0.35 (min 3.5 rho)))))
-        t-pdv  (+ (clamp (* -0.14 (* temp div-m)) -420.0 180.0)
-                  (* 0.36 (* temp (max 0.0 w-comp))))
-        dtemp  (- (+ t-adv
-                     (+ (* k-therm lap-t)
-                        (+ t-pdv
-                           (* heat-cv (/ burn (max 0.15 rho))))))
-                  r-cool)
-        u-max  (max c-wave (max w-spd (max (abs ux) (max (abs uy) (abs uz)))))
-        cs2    (* v-scale (* rho (* invm (* r-gas temp))))
-        s-adv  (+ (* 3.0 u-max) (* 6.0 k-therm))
-        s-ac   (* 3.0 (sqrt (max 0.0 cs2)))]
+  (let [p       (* rho (* r-gas temp))
+        ux      (* v-scale vx)
+        uy      (* v-scale vy)
+        uz      (* v-scale vz)
+        v-loc   (max (abs vx)
+                (max (abs vy)
+                (max (abs vz)
+                (max (abs (nbr vx  1  0  0))
+                (max (abs (nbr vx -1  0  0))
+                (max (abs (nbr vy  0  1  0))
+                (max (abs (nbr vy  0 -1  0))
+                (max (abs (nbr vz  0  0  1))
+                     (abs (nbr vz  0  0 -1))))))))))
+        c-loc   (min c-wave (+ 2.0 (* (* 1.35 v-scale) v-loc)))
+        div-c   (div-cut ux uy uz)
+        div-m   (div-moving ux uy uz)
+        w-comp  (clamp (- div-c div-m) -18.0 18.0)
+        drho    (+ (neg (div-upwind (* rho ux) (* rho uy) (* rho uz) rho c-loc)) (* rho w-comp))
+        do2     (+ (neg (div-upwind (* o2 ux) (* o2 uy) (* o2 uz) o2 c-loc)) (* o2 w-comp))
+        dstm    (+ (neg (div-upwind (* steam ux) (* steam uy) (* steam uz) steam c-loc)) (* steam w-comp))
+        dpls    (+ (neg (div-upwind (* plasma ux) (* plasma uy) (* plasma uz) plasma c-loc)) (* plasma w-comp))
+        dsoo    (+ (neg (div-upwind (* soot ux) (* soot uy) (* soot uz) soot c-loc)) (* soot w-comp))
+        dco2    (+ (neg (div-upwind (* co2 ux) (* co2 uy) (* co2 uz) co2 c-loc)) (* co2 w-comp))
+        dtri    (+ (neg (div-upwind (* tritium ux) (* tritium uy) (* tritium uz) tritium c-loc)) (* tritium w-comp))
+        inv-r   (/ 1.0 (max 0.25 rho))
+        co2-f   (* co2 inv-r)
+        supp-pl (clamp (* (- 0.58 co2-f) 5.0) 0.0 1.0)
+        supp-tr (clamp (* (- 0.65 co2-f) 3.2) 0.0 1.0)
+        raw-b   (if (and (> rho 0.02) (and (> temp 535.0) (and (> o2 0.005) (> plasma 0.005))))
+                  (* supp-pl (* burn-rate (* (arrhenius temp t-act) (* o2 plasma))))
+                  0.0)
+        dt-s    (max 0.0001 dt)
+        max-b   (* (min 140.0 (/ 0.45 dt-s)) (min plasma (* 0.85 o2)))
+        burn    (min raw-b max-b)
+        rem-pl  (max 0.0 (- plasma (* dt-s burn)))
+        o2-rem  (max 0.0 (- o2 (* (* 1.15 dt-s) burn)))
+        raw-br  (if (and (> temp 1450.0) (and (> o2 (* 2.20 plasma)) (> rem-pl 0.005)))
+                  (* 2.40 (* (arrhenius temp 3400.0) rem-pl))
+                  0.0)
+        breed   (min raw-br (* (/ 0.15 dt-s) rem-pl))
+        raw-tr  (if (and (> rho 0.02) (and (> temp 1080.0) (and (> o2-rem 0.005) (> tritium 0.005))))
+                  (* supp-tr (* (* 185.0 burn-rate) (* (arrhenius temp 3100.0) (* o2-rem tritium))))
+                  0.0)
+        max-tr  (* (min 220.0 (/ 0.48 dt-s)) (min (* 0.5 tritium) o2-rem))
+        burn-tr (min raw-tr max-tr)
+        invm    (if (> rho 0.006) (* inv-mm (/ 1.0 (max 0.25 rho))) 0.0)
+        drag-k  (if (> rho 1.20) 3.2 (if (> rho 0.006) 1.05 6.0))
+        inv-vs  (/ 1.0 (max 0.001 v-scale))
+        w-spd   (len3 wall-vx wall-vy wall-vz)
+        w-push  (if (and (> rho 0.006) (> w-spd 0.01))
+                  (if (> wall-vn 0.0) 14.0 4.5)
+                  0.0)
+        fx-p    (+ (* (neg (grad-x p)) invm) (* w-push (- (* wall-vx inv-vs) vx)))
+        fy-p    (+ (* (neg (grad-y p)) invm) (* w-push (- (* wall-vy inv-vs) vy)))
+        fz-p    (+ (* (neg (grad-z p)) invm) (* w-push (- (* wall-vz inv-vs) vz)))
+        lap-t   (+ (if (> (nbr rho  1  0  0) 0.05) (- (nbr temp  1  0  0) temp) 0.0)
+                (+ (if (> (nbr rho -1  0  0) 0.05) (- (nbr temp -1  0  0) temp) 0.0)
+                (+ (if (> (nbr rho  0  1  0) 0.05) (- (nbr temp  0  1  0) temp) 0.0)
+                (+ (if (> (nbr rho  0 -1  0) 0.05) (- (nbr temp  0 -1  0) temp) 0.0)
+                (+ (if (> (nbr rho  0  0  1) 0.05) (- (nbr temp  0  0  1) temp) 0.0)
+                   (if (> (nbr rho  0  0 -1) 0.05) (- (nbr temp  0  0 -1) temp) 0.0))))))
+        t-seed  (max (nbr temp  1  0  0)
+                (max (nbr temp -1  0  0)
+                (max (nbr temp  0  1  0)
+                (max (nbr temp  0 -1  0)
+                (max (nbr temp  0  0  1)
+                     (nbr temp  0  0 -1))))))
+        t-adv   (if (and (> rho 0.25)
+                         (and (> (nbr rho 1 0 0) 0.05)
+                         (and (> (nbr rho -1 0 0) 0.05)
+                         (and (> (nbr rho 0 1 0) 0.05)
+                         (and (> (nbr rho 0 -1 0) 0.05)
+                         (and (> (nbr rho 0 0 1) 0.05) (> (nbr rho 0 0 -1) 0.05)))))))
+                  (neg (advect temp ux uy uz))
+                  0.0)
+        t-exc   (max 0.0 (- temp 620.0))
+        r-cool  (* 0.00000048 (* (* t-exc t-exc) (/ t-exc (max 0.35 (min 3.5 rho)))))
+        t-pdv   (+ (clamp (* -0.14 (* temp div-m)) -420.0 180.0)
+                   (* 0.36 (* temp (max 0.0 w-comp))))
+        q-heat  (* heat-cv (/ (+ burn (* 3.80 burn-tr)) (max 0.15 rho)))
+        dtemp   (- (+ t-adv
+                      (+ (* k-therm lap-t)
+                         (+ t-pdv q-heat)))
+                   r-cool)
+        u-max   (max c-wave (max w-spd (max (abs ux) (max (abs uy) (abs uz)))))
+        cs2     (* v-scale (* rho (* invm (* r-gas temp))))
+        s-adv   (+ (* 3.0 u-max) (* 6.0 k-therm))
+        s-ac    (* 3.0 (sqrt (max 0.0 cs2)))]
     (cfl-speed! (max s-adv s-ac))
-    (dt! rho    drho)
+    (dt! rho     (- drho burn-tr))
     (clamp-range! rho 0.0 5000.0)
-    (dt! o2     (- do2 (* 2.0 burn)))
+    (dt! o2      (- do2 (+ (* 1.15 burn) burn-tr)))
     (clamp-range! o2 0.0 5000.0)
-    (dt! steam  (- dstm (* 1.10 burn)))
-    (clamp-range! steam -5000.0 5000.0)
-    (dt! plasma (- dpls burn))
+    (dt! steam   (+ dstm (* 2.0 burn-tr)))
+    (clamp-range! steam 0.0 5000.0)
+    (dt! plasma  (- dpls (+ burn breed)))
     (clamp-range! plasma 0.0 5000.0)
     (next! temp
       (if (> rho 0.015)
@@ -121,7 +144,13 @@
     (etd1! vy (- fy-p (advect vy ux uy uz)) 0.0 drag-k)
     (clamp-range! vy -355.0 355.0)
     (etd1! vz (- fz-p (advect vz ux uy uz)) 0.0 drag-k)
-    (clamp-range! vz -355.0 355.0)))
+    (clamp-range! vz -355.0 355.0)
+    (dt! soot    (+ dsoo (* 1.15 burn)))
+    (clamp-range! soot 0.0 5000.0)
+    (dt! co2     (+ dco2 (* 1.15 burn)))
+    (clamp-range! co2 0.0 5000.0)
+    (dt! tritium (+ dtri (- breed (* 2.0 burn-tr))))
+    (clamp-range! tritium 0.0 5000.0)))
 
 ;; Declarative `carp-pde` v8 Inhomogeneous 3D Cut-Cell Dielectric Breakdown Eikonal PDE (`|grad T| = 1 / spd`)!
 ;; Compiles simultaneously to `-O3` C99 (`TmvDielectricEikonal.step-cpu!`) and `@workgroup_size(4,4,4)` WGSL!
@@ -324,6 +353,11 @@
               int* cnt3)"
   "$DECL { tmv_step_solid_thermal_blas_c(dir, hdr, pool, dm, bdm, cap, lut, ssc, ghdr, dmsk, dpids, maxd, fed4, maxf, cnt3); }")
 
+(deftemplate tmv-patm-condense-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) Double Double (Ptr Uint32) (Ptr Double)] Int)
+  "int $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* psol, double dt, double wall_tk_def, uint32_t* dbmap16, double* out11)"
+  "$DECL { return tmv_patm_condense_steam_c(dir, hdr, bf, psol, dt, wall_tk_def, dbmap16, out11); }")
+
 (deftype PdeAtmosGrid [
   pgrid            PdeGrid
   egrid            PdeGrid       ;; `carp-pde` `4`-channel `32^3` Electro-Eikonal + Variable-Sigma Ohm/Joule Grid!
@@ -340,6 +374,7 @@
   peak-temp    Double
   peak-speed   Double
   peak-arc     Double        ;; Peak volumetric 3D Tesla arc / corona glow (`> 0.01` renders even in `P = 0` vacuum!)
+  cond-accum   Double        ;; Accumulated condensed `H2O` cell-moles toward spawning/feeding dripping `FluidParcel` rain!
   zap-seq      Int
   ground-cell  (Array Int)   ;; Optional explicit `[gx, gy, gz]` Ground Terminal (`[-1, -1, -1]` = auto-circuit / ray ground)
   prev-solid   (Array Byte)
@@ -376,9 +411,9 @@
       (PdeGrid.set-material! g 22 0.65 1.20 1.00 false))) ;; Ionized Dielectric Plasma Streamer
 
   (defn new [cell-size]
-    (let [pg (PdeGrid.new 8 32 512 1.0 2 0.032 0.018)
+    (let [pg (PdeGrid.new (TmvAtmosPde.channel-count) 32 512 1.0 2 0.032 0.018)
           eg (PdeGrid.new 3 32 512 1.0 1 0.001 0.0002)
-          sm (PdeNestedSeam.new 2 15 15)
+          sm (PdeNestedSeam.new 2 1807 1807)
           zb (Byte.from-int 0)
           zu (Uint32.from-long 0l)
           c0 (if (> cell-size (Double.pow 10.0 -295.0)) cell-size 1.0)]
@@ -388,7 +423,7 @@
         (PdeGrid.set-fold-eps! &pg 0.0)
         (PdeGrid.set-medium-ionization! &eg 900.0 1400.0 0.65)
         (PdeAtmosGrid.init
-          pg eg sm c0 false 0 false true true true false 0.0 2.7 0.0 0.0 1 [-1 -1 -1]
+          pg eg sm c0 false 0 false true true true false 0.0 2.7 0.0 0.0 0.0 1 [-1 -1 -1]
           (Array.replicate 32768 &zb)
           (Array.replicate 32768 &zb)
           (Array.replicate 32768 &zb)
@@ -441,6 +476,7 @@
         (PdeAtmosGrid.set-peak-temp! atm 2.7)
         (PdeAtmosGrid.set-peak-speed! atm 0.0)
         (PdeAtmosGrid.set-peak-arc! atm 0.0)
+        (PdeAtmosGrid.set-cond-accum! atm 0.0)
         (set-ground-cell! atm -1 -1 -1)
         (tmv-patm-zero-u8!  (cinterop-u8-arr-ptr  (PdeAtmosGrid.prev-solid atm))  32768)
         (tmv-patm-zero-u8!  (cinterop-u8-arr-ptr  (PdeAtmosGrid.next-solid atm))  32768)
@@ -663,7 +699,13 @@
                         (do
                           (PdeGrid.set-val! pg 1 vx vy vz (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.44 dn)))
                           (PdeGrid.set-val! pg 3 vx vy vz (+ (PdeGrid.get-val pg 3 vx vy vz) (* 0.34 dn))))
-                        (PdeGrid.set-val! pg 1 vx vy vz (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.21 dn))))
+                        (if (= mode-kind 4) ;; 4 = Pure CO2 Fire Suppressant
+                          (PdeGrid.set-val! pg 9 vx vy vz (+ (PdeGrid.get-val pg 9 vx vy vz) dn))
+                          (if (= mode-kind 5) ;; 5 = SS13 Tritium + O2 Hyper-Mix
+                            (do
+                              (PdeGrid.set-val! pg 1 vx vy vz (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.38 dn)))
+                              (PdeGrid.set-val! pg 10 vx vy vz (+ (PdeGrid.get-val pg 10 vx vy vz) (* 0.48 dn))))
+                            (PdeGrid.set-val! pg 1 vx vy vz (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.21 dn))))))
                       (PdeGrid.set-val! pg 4 vx vy vz t-mix))))))
             (refresh-telemetry! atm)
             (PdeAtmosGrid.set-awake! atm true)
@@ -707,11 +749,19 @@
                             (when (> dn-eff 0.0)
                               (do
                                 (PdeGrid.set-val! pg 0 vx vy vz rnew)
-                                (if (= mode-kind 2) ;; 2 = Steam
-                                  (PdeGrid.set-val! pg 2 vx vy vz (min rnew (+ (PdeGrid.get-val pg 2 vx vy vz) dn-eff)))
-                                  (if (= mode-kind 3) ;; 3 = Pure SS13 Purple Plasma (requires O2 from Air/J + >650 K spark to burn!)
-                                    (PdeGrid.set-val! pg 3 vx vy vz (min rnew (+ (PdeGrid.get-val pg 3 vx vy vz) dn-eff)))
-                                    (PdeGrid.set-val! pg 1 vx vy vz (min rnew (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.21 dn-eff))))))
+                                (if (= mode-kind 1) ;; 1 = Pure O2
+                                  (PdeGrid.set-val! pg 1 vx vy vz (min rnew (+ (PdeGrid.get-val pg 1 vx vy vz) dn-eff)))
+                                  (if (= mode-kind 2) ;; 2 = Pure H2O Steam
+                                    (PdeGrid.set-val! pg 2 vx vy vz (min rnew (+ (PdeGrid.get-val pg 2 vx vy vz) dn-eff)))
+                                    (if (= mode-kind 3) ;; 3 = Pure SS13 Purple Plasma
+                                      (PdeGrid.set-val! pg 3 vx vy vz (min rnew (+ (PdeGrid.get-val pg 3 vx vy vz) dn-eff)))
+                                      (if (= mode-kind 4) ;; 4 = Pure CO2 Fire Suppressant
+                                        (PdeGrid.set-val! pg 9 vx vy vz (min rnew (+ (PdeGrid.get-val pg 9 vx vy vz) dn-eff)))
+                                        (if (= mode-kind 5) ;; 5 = Pure SS13 Tritium Hyper-Fuel
+                                          (PdeGrid.set-val! pg 10 vx vy vz (min rnew (+ (PdeGrid.get-val pg 10 vx vy vz) dn-eff)))
+                                          (if (= mode-kind 6) ;; 6 = Pyrogenic Carbon Soot + N2 exhaust
+                                            (PdeGrid.set-val! pg 8 vx vy vz (min rnew (+ (PdeGrid.get-val pg 8 vx vy vz) dn-eff)))
+                                            (PdeGrid.set-val! pg 1 vx vy vz (min rnew (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.21 dn-eff))))))))))
                                 (PdeGrid.set-val! pg 4 vx vy vz tmix)
                                 (set! touched (+ touched 1))))))))))))))
         (when (> touched 0)
@@ -819,11 +869,13 @@
                               (if thermobaric?
                                 (do
                                   (PdeGrid.set-val! pg 1 vx vy vz (min rnew (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.42 dn-eff))))
-                                  (PdeGrid.set-val! pg 2 vx vy vz (max (- 0.0 rnew) (- (PdeGrid.get-val pg 2 vx vy vz) (* 0.95 dn-eff))))
-                                  (PdeGrid.set-val! pg 3 vx vy vz (min rnew (+ (PdeGrid.get-val pg 3 vx vy vz) (* 0.24 dn-eff)))))
+                                  (PdeGrid.set-val! pg 3 vx vy vz (min rnew (+ (PdeGrid.get-val pg 3 vx vy vz) (* 0.24 dn-eff))))
+                                  (PdeGrid.set-val! pg 8 vx vy vz (min rnew (+ (PdeGrid.get-val pg 8 vx vy vz) (* 0.95 dn-eff))))
+                                  (PdeGrid.set-val! pg 9 vx vy vz (min rnew (+ (PdeGrid.get-val pg 9 vx vy vz) (* 0.08 dn-eff)))))
                                 (do
                                   (PdeGrid.set-val! pg 1 vx vy vz (min rnew (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.18 dn-eff))))
-                                  (PdeGrid.set-val! pg 2 vx vy vz (max (- 0.0 rnew) (- (PdeGrid.get-val pg 2 vx vy vz) (* 1.15 dn-eff))))))
+                                  (PdeGrid.set-val! pg 8 vx vy vz (min rnew (+ (PdeGrid.get-val pg 8 vx vy vz) (* 1.15 dn-eff))))
+                                  (PdeGrid.set-val! pg 9 vx vy vz (min rnew (+ (PdeGrid.get-val pg 9 vx vy vz) (* 0.16 dn-eff))))))
                               (PdeGrid.set-val! pg 4 vx vy vz tfin)
                               (when (> dist 0.12)
                                 (let [inv-d (/ 1.0 dist)
@@ -1534,6 +1586,42 @@
             @(PdeAtmosGrid.cs atm)
             gx gy gz vx vy vz rad-world
             (cinterop-f64-arr-ptr out-aero6))))))
+
+  ;; Condense supersaturated `H2O` `steam` (`ch 2`) on cold solid walls (`wall-tk-def`) and cool bulk regions
+  ;; below Clausius-Clapeyron `rho_sat(T)`, draining `steam` + `rho` in-place, marking modified `PdeGrid` slots dirty
+  ;; for WebGPU sync, and writing `[cond_moles, cx, cy, cz, wall_moles, wx, wy, wz, onx, ony, onz]` into `out-cond11`!
+  (defn condense-steam! [atm dt wall-tk-def out-cond11]
+    (do
+      (while (< (Array.length out-cond11) 11)
+        (Array.push-back! out-cond11 0.0))
+      (for [k 0 11] (Array.aset! out-cond11 k 0.0))
+      (if (or (not @(PdeAtmosGrid.has-gas atm)) (<= dt 0.00001))
+        0
+        (let [pg    (PdeAtmosGrid.pgrid atm)
+              blas  (PdeGrid.blas pg)
+              z     (Uint32.from-long 0l)
+              bmap  (Array.replicate 16 &z)
+              n-cnd (tmv-patm-condense-c
+                      (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                      (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                      (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                      (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+                      dt wall-tk-def
+                      (cinterop-u32-arr-ptr &bmap)
+                      (cinterop-f64-arr-ptr out-cond11))]
+          (do
+            (when (> n-cnd 0)
+              (do
+                (for [w 0 16]
+                  (let [mw @(Array.unsafe-nth &bmap w)]
+                    (when (not (Uint32.= mw z))
+                      (for [b 0 32]
+                        (when (cblas-bit? mw z b)
+                          (PdeGrid.mark-slot-dirty! pg (+ (* w 32) b)))))))
+                (PdeAtmosGrid.set-cond-accum! atm (+ @(PdeAtmosGrid.cond-accum atm) @(Array.unsafe-nth out-cond11 0)))
+                (PdeAtmosGrid.set-gpu-dirty! atm true)
+                (PdeAtmosGrid.set-cpu-dirty! atm true)))
+            n-cnd)))))
 
   ;; Inject boiled `TMV_ATMOS_STEAM` + buoyant upward thermal plume velocity `up-vel` (`m/s` in `AtmosVolume` local frame)!
   (defn inject-buoyant-steam! [atm cx cy cz rad add-kpa temp-k up-vel]
