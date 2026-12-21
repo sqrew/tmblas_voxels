@@ -48,6 +48,8 @@ typedef struct TmvParcelMeta {
     float   total_steam;
     float   frozen_crust_mass;
     float   frozen_crust_cell[3];
+    float   frozen_ice_mass;
+    float   frozen_ice_cell[3];
     float   wall_imp[3];
 
     float   prev_com[3];
@@ -163,7 +165,7 @@ static inline void tmv_parcel_read_cell(
     *out_w  = (w > 0.0f) ? w : 0.0f;
     *out_m  = (m > 0.0f) ? m : 0.0f;
     *out_s  = (s > 0.0f) ? s : 0.0f;
-    *out_tk = (w + m + s > 1.0e-5f) ? tmv_parcel_clampf(295.0f + dt, 250.0f, 3200.0f) : 295.0f;
+    *out_tk = (w + m + s > 1.0e-5f) ? tmv_parcel_clampf(295.0f + dt, 65.0f, 3200.0f) : 295.0f;
     *out_vx = sbuf[base + 4u * 64u];
     *out_vy = sbuf[base + 5u * 64u];
     *out_vz = sbuf[base + 6u * 64u];
@@ -393,7 +395,7 @@ static inline void tmv_parcel_heat_sphere(
                 tmv_parcel_read_cell(dir, sbuf, x, y, z, &mw, &mm, &ms, &tk, &vx, &vy, &vz, &ac);
                 if (mw + mm + ms <= 0.015f) continue;
                 float falloff = 1.0f - sqrtf(d2) / rad;
-                tk = tmv_parcel_clampf(tk + delta_temp_k * falloff, 250.0f, 3200.0f);
+                tk = tmv_parcel_clampf(tk + delta_temp_k * falloff, 65.0f, 3200.0f);
                 if (tk > meta->max_temp_k) meta->max_temp_k = tk;
                 tmv_parcel_write_unfolded_cell(dir, hdr, sbuf, dbuf, meta->solid[tmv_parcel_idx(x, y, z)] != 0u,
                                                x, y, z, mw, mm, ms, tk, vx, vy, vz, ac);
@@ -738,6 +740,7 @@ static inline int tmv_parcel_stage_pre_pde(
     int             out_wake6[6]
 ) {
     meta->frozen_crust_mass = 0.0f;
+    meta->frozen_ice_mass   = 0.0f;
     meta->wall_imp[0] = meta->wall_imp[1] = meta->wall_imp[2] = 0.0f;
     if ((meta->total_water + meta->total_magma + meta->total_steam) <= 1.0e-5f) {
         return 0;
@@ -1145,8 +1148,9 @@ static inline void tmv_parcel_post_pde_solve(
         }
     }
 
-    /* 1. Interfacial Water-Quenched Magma -> Basalt Crust Tally & Boil Expansion Source */
+    /* 1. Interfacial Water-Quenched Magma -> Basalt Crust, Sub-268K Cryo Water -> Glacial Ice & Boil Expansion */
     float crust_wx = 0.0f, crust_wy = 0.0f, crust_wz = 0.0f;
+    float ice_wx   = 0.0f, ice_wy   = 0.0f, ice_wz   = 0.0f;
     double pre_w_tot = 0.0, pre_m_tot = 0.0, pre_s_tot = 0.0;
     for (int z = z0; z <= z1; z++) {
         for (int y = y0; y <= y1; y++) {
@@ -1184,6 +1188,17 @@ static inline void tmv_parcel_post_pde_solve(
                             crust_wz += dm * ((float)z + 0.5f);
                         }
                     }
+                    if (mw > 0.025f && mm <= 0.01f && g_tmv_parcel_pad.tk[i] < 268.0f) {
+                        float supercool = 268.0f - g_tmv_parcel_pad.tk[i];
+                        float dm_ice    = fminf(mw, fminf(0.28f, 0.035f + 0.0045f * supercool));
+                        mw -= dm_ice;
+                        g_tmv_parcel_pad.w[i]  = mw;
+                        g_tmv_parcel_pad.tk[i] = fminf(271.5f, g_tmv_parcel_pad.tk[i] + 55.0f * dm_ice);
+                        meta->frozen_ice_mass += dm_ice;
+                        ice_wx += dm_ice * ((float)x + 0.5f);
+                        ice_wy += dm_ice * ((float)y + 0.5f);
+                        ice_wz += dm_ice * ((float)z + 0.5f);
+                    }
 
                     float d_steam = fmaxf(0.0f, ms - g_tmv_parcel_pad.pre_s[i]);
                     float boil_exp = d_steam * (20.0f / 4.5f);
@@ -1201,6 +1216,12 @@ static inline void tmv_parcel_post_pde_solve(
         meta->frozen_crust_cell[0] = crust_wx * inv_c;
         meta->frozen_crust_cell[1] = crust_wy * inv_c;
         meta->frozen_crust_cell[2] = crust_wz * inv_c;
+    }
+    if (meta->frozen_ice_mass > 1.0e-4f) {
+        float inv_i = 1.0f / meta->frozen_ice_mass;
+        meta->frozen_ice_cell[0] = ice_wx * inv_i;
+        meta->frozen_ice_cell[1] = ice_wy * inv_i;
+        meta->frozen_ice_cell[2] = ice_wz * inv_i;
     }
 
     /* 2. Separable 2-Scale 27-Tap `[1/6, 4/6, 1/6]^3` Liquid Cohesion + Zero-G / Outlier Rounding */
@@ -1545,7 +1566,7 @@ static inline void tmv_parcel_post_pde_solve(
                 float tot = mw + mm + ms;
                 if (tot > 1.0e-6f) {
                     float rho = mw * 1.0f + mm * 2.4f + ms * 0.15f;
-                    float tk  = tmv_parcel_clampf(g_tmv_parcel_pad.nt[i]  / tot, 250.0f, 3200.0f);
+                    float tk  = tmv_parcel_clampf(g_tmv_parcel_pad.nt[i]  / tot, 65.0f, 3200.0f);
                     float ux  = tmv_parcel_clampf(g_tmv_parcel_pad.nu[i]  / fmaxf(1.0e-5f, rho), -42.0f, 42.0f);
                     float uy  = tmv_parcel_clampf(g_tmv_parcel_pad.nv[i]  / fmaxf(1.0e-5f, rho), -42.0f, 42.0f);
                     float uz  = tmv_parcel_clampf(g_tmv_parcel_pad.nwv[i] / fmaxf(1.0e-5f, rho), -42.0f, 42.0f);
@@ -1952,7 +1973,7 @@ static inline double tmv_parcel_stage_adapt_scale(
             g_tmv_parcel_pad.w[i]  = mw;
             g_tmv_parcel_pad.m[i]  = mm;
             g_tmv_parcel_pad.s[i]  = ms;
-            g_tmv_parcel_pad.tk[i] = tmv_parcel_clampf(g_tmv_parcel_pad.nt[i]  / tot, 250.0f, 3200.0f);
+            g_tmv_parcel_pad.tk[i] = tmv_parcel_clampf(g_tmv_parcel_pad.nt[i]  / tot, 65.0f, 3200.0f);
             g_tmv_parcel_pad.vx[i] = tmv_parcel_clampf(g_tmv_parcel_pad.nu[i]  / fmaxf(1.0e-5f, rho), -42.0f, 42.0f);
             g_tmv_parcel_pad.vy[i] = tmv_parcel_clampf(g_tmv_parcel_pad.nv[i]  / fmaxf(1.0e-5f, rho), -42.0f, 42.0f);
             g_tmv_parcel_pad.vz[i] = tmv_parcel_clampf(g_tmv_parcel_pad.nwv[i] / fmaxf(1.0e-5f, rho), -42.0f, 42.0f);
@@ -2201,7 +2222,7 @@ static inline void tmv_parcel_stage_coalesce(
         float tot = mw + mm + ms_v;
         if (tot > 1.0e-6f) {
             float rho = mw * 1.0f + mm * 2.4f + ms_v * 0.15f;
-            float tk  = tmv_parcel_clampf(g_tmv_parcel_pad.nt[i] / tot, 250.0f, 3200.0f);
+            float tk  = tmv_parcel_clampf(g_tmv_parcel_pad.nt[i] / tot, 65.0f, 3200.0f);
             g_tmv_parcel_pad.w[i]  = mw;
             g_tmv_parcel_pad.m[i]  = mm;
             g_tmv_parcel_pad.s[i]  = ms_v;
@@ -2596,6 +2617,7 @@ static inline int tmv_parcel_calm_ready_for_sleep(
     if (!meta) return 0;
     if (meta->total_steam > 0.06f) return 0;
     if (meta->frozen_crust_mass > 1.0e-4f) return 0;
+    if (meta->frozen_ice_mass > 1.0e-4f) return 0;
     if (meta->total_water > 0.05f && meta->total_magma > 0.05f) return 0;
     if (meta->max_temp_k > 365.0f) return 0;
     if (meta->com_drift_cells > 0.014f) return 0;
@@ -2708,7 +2730,7 @@ static inline int tmv_parcel_pack_gpu_zslab(
                             wp[3] = meta->solid[i] ? sol_w3 : vac_w3;
                         } else {
                             float tk  = (mw + mm + ms > 1.0e-5f)
-                                      ? tmv_parcel_clampf(295.0f + sbuf[b + 3u * 64u], 250.0f, 3200.0f)
+                                      ? tmv_parcel_clampf(295.0f + sbuf[b + 3u * 64u], 65.0f, 3200.0f)
                                       : 295.0f;
                             float uxl = tmv_parcel_clampf(vx * vel_to_lat, -0.34f, 0.34f);
                             float uyl = tmv_parcel_clampf(vy * vel_to_lat, -0.34f, 0.34f);

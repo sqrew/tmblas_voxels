@@ -41,6 +41,7 @@
 ;;     6 = Trans-Planck Relic     (emissive violet-magenta hyper-crystal)
 ;;     7 = Sculpted Gold          (warm metallic gold)
 ;;     8 = Gilded Amethyst Stone  (low-emission architectural Menger fractal stone)
+;;    19 = Glacial Ice            (917 kg/m^3 buoyant refractive ice, T_melt = 273.15 K!)
 ;;   Phase 1 (Liquid):
 ;;     9 = Liquid Water           (refractive Beer-Lambert cyan liquid)
 ;;    10 = Molten Magma           (incandescent crusted lava)
@@ -50,6 +51,12 @@
 ;;    13 = SS13 Purple Plasma     (volatile violet plasma mist & purple-laced fire)
 ;;    14 = Pyrogenic Soot / Fire  (dark charcoal/ash domes & molten fire creases)
 ;;    15 = 3D Tesla Lightning Arc (dielectric plasma streamer + coexisting soot)
+;;    16 = Coexisting Smoke+Steam (dark ash + white steam quench plume)
+;;    17 = CO2 Fire Suppressant   (dense dry-ice blanket)
+;;    18 = SS13 Tritium           (emerald-cyan hyper-fuel)
+;;    23 = SS13 Frezon Cryo Mist  (sub-zero endothermic cryo gas & glittering 3D snowfall!)
+
+(def TMV_MAT_ICE           19)
 
 (def TMV_POOL_CAP          32768)
 (def TMV_BASE_NUM_BLAS     7)
@@ -99,6 +106,7 @@
   sleep-grav   (Vector3 Double) ;; Pocket gravity snapshot at sleep entry (wakes if host shard tumbles!)
   voxel-size   Double
   crust-accum  Double
+  ice-accum    Double           ;; Accumulated frozen `H2O` ice mass toward spawning buoyant `917 kg/m^3` 6-DOF Glacial Icebergs!
   dt-accum     Double           ;; Fractional continuum/FVM time accumulator for smooth `< 1x` bullet-time!
   step-counter Int
   grid         PdeParcelGrid

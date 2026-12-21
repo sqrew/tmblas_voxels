@@ -386,9 +386,13 @@
       out_f[4] = (double)s->frozen_crust_cell[0];
       out_f[5] = (double)s->frozen_crust_cell[1];
       out_f[6] = (double)s->frozen_crust_cell[2];
-      out_f[7] = (double)s->wall_imp[0];
-      out_f[8] = (double)s->wall_imp[1];
-      out_f[9] = (double)s->wall_imp[2];
+      out_f[7]  = (double)s->wall_imp[0];
+      out_f[8]  = (double)s->wall_imp[1];
+      out_f[9]  = (double)s->wall_imp[2];
+      out_f[10] = (double)s->frozen_ice_mass;
+      out_f[11] = (double)s->frozen_ice_cell[0];
+      out_f[12] = (double)s->frozen_ice_cell[1];
+      out_f[13] = (double)s->frozen_ice_cell[2];
       for (int k = 0; k < 3; k++) {
           out_b[k]     = s->occ_min[k];
           out_b[k + 3] = s->occ_max[k];
@@ -556,7 +560,7 @@
           (cinterop-f64-arr-ptr out-info5)))))
 
   (defn occupied-bounds [g]
-    (let [st (Array.replicate 10 &0.0)
+    (let [st (Array.replicate 14 &0.0)
           bd (Array.replicate 6 &0)]
       (do
         (tmv-parcel-stats-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
@@ -627,7 +631,7 @@
         new-vs)))
 
   (defn total-mass [g]
-    (let [st (Array.replicate 10 &0.0)
+    (let [st (Array.replicate 14 &0.0)
           bd (Array.replicate 6 &0)]
       (do
         (tmv-parcel-stats-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
@@ -635,7 +639,7 @@
         (+ @(Array.unsafe-nth &st 0) (+ @(Array.unsafe-nth &st 1) @(Array.unsafe-nth &st 2))))))
 
   (defn channel-masses [g]
-    (let [st (Array.replicate 10 &0.0)
+    (let [st (Array.replicate 14 &0.0)
           bd (Array.replicate 6 &0)]
       (do
         (tmv-parcel-stats-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
@@ -645,17 +649,18 @@
                       @(Array.unsafe-nth &st 2)))))
 
   (defn step-feedback [g]
-    (let [st (Array.replicate 10 &0.0)
+    (let [st (Array.replicate 14 &0.0)
           bd (Array.replicate 6 &0)]
       (do
         (tmv-parcel-stats-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
                             (cinterop-f64-arr-ptr &st) (cinterop-i32-arr-ptr &bd))
         [@(Array.unsafe-nth &st 3)
          @(Array.unsafe-nth &st 4) @(Array.unsafe-nth &st 5) @(Array.unsafe-nth &st 6)
-         @(Array.unsafe-nth &st 7) @(Array.unsafe-nth &st 8) @(Array.unsafe-nth &st 9)])))
+         @(Array.unsafe-nth &st 7) @(Array.unsafe-nth &st 8) @(Array.unsafe-nth &st 9)
+         @(Array.unsafe-nth &st 10) @(Array.unsafe-nth &st 11) @(Array.unsafe-nth &st 12) @(Array.unsafe-nth &st 13)])))
 
   (defn occupied-half-diag [g vs]
-    (let [st (Array.replicate 10 &0.0)
+    (let [st (Array.replicate 14 &0.0)
           bd (Array.replicate 6 &0)]
       (do
         (tmv-parcel-stats-c (cinterop-u8-arr-ptr (PdeParcelGrid.meta g))
@@ -753,7 +758,7 @@
           true))))
 
   (defn sync-to-pyramid64! [g blas ring-pool]
-    (let [st   (Array.replicate 10 &0.0)
+    (let [st   (Array.replicate 14 &0.0)
           bd   (Array.replicate 6 &0)
           vg   (PdeParcelGrid.vgrid g)
           dirp (cinterop-u32-arr-ptr (PyramidBlas64.dir (PdeGrid.blas vg)))

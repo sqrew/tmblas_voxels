@@ -514,14 +514,20 @@
                                       mny 64 mxy 0
                                       mnz 64 mxz 0
                                       smx 0.0 smy 0.0 smz 0.0
+                                      n-ice 0
                                       owners (the (Array Int) [])]
                                   (do
                                     (for [mk 0 nmelt]
                                       (let [mb (* mk 3)
                                             mx @(Array.unsafe-nth &melt3 (+ mb 0))
                                             my @(Array.unsafe-nth &melt3 (+ mb 1))
-                                            mz @(Array.unsafe-nth &melt3 (+ mb 2))]
+                                            mz @(Array.unsafe-nth &melt3 (+ mb 2))
+                                            rw (PyramidBlas64.get-u32
+                                                 (Array.unsafe-nth (GeodeScene.blas-list sc) b)
+                                                 (GeodeScene.ring-pool sc) mx my mz)]
                                         (do
+                                          (when (= (Int.bit-and (cinterop-u2i rw) 255) TMV_MAT_ICE)
+                                            (set! n-ice (+ n-ice 1)))
                                           (when (< mx mnx) (set! mnx mx))
                                           (when (> mx mxx) (set! mxx mx))
                                           (when (< my mny) (set! mny my))
@@ -549,8 +555,12 @@
                                                 (do
                                                   (Array.push-back! &owners p)
                                                   (Array.push-back! &owners ii))))))))
-                                    (let [inv-nm (/ 1.0 (Double.from-int nmelt))
-                                          mv-loc (Vector3.init (* smx inv-nm) (* smy inv-nm) (* smz inv-nm))]
+                                    (let [inv-nm    (/ 1.0 (Double.from-int nmelt))
+                                          mv-loc    (Vector3.init (* smx inv-nm) (* smy inv-nm) (* smz inv-nm))
+                                          ice-melt? (>= (* n-ice 2) nmelt)
+                                          melt-kind (if ice-melt? PDE_PARCEL_WATER PDE_PARCEL_MAGMA)
+                                          melt-tk   (if ice-melt? 282.0 1780.0)
+                                          min-nmelt (if ice-melt? 3 6)]
                                       (for [oi 0 (/ (Array.length &owners) 2)]
                                         (let [p     @(Array.unsafe-nth &owners (* oi 2))
                                               ii    @(Array.unsafe-nth &owners (+ (* oi 2) 1))
@@ -562,8 +572,8 @@
                                               m-pos (TlasIndex.local-voxel->world tlas ii &mv-loc)
                                               di    (find-dyn-body-idx sc p ii)]
                                           (do
-                                            ;; Feed or spawn glowing `1,780 K` molten Magma droplets when `>= 6` voxels passively melt!
-                                            (when (>= nmelt 6)
+                                            ;; Feed or spawn `282 K` Liquid Water (for Glacial Ice) or `1,780 K` molten Magma droplets!
+                                            (when (>= nmelt min-nmelt)
                                               (let [fed-m? false
                                                     z3     (Vector3.init 0.0 0.0 0.0)]
                                                 (do
@@ -581,7 +591,7 @@
                                                                 rad2 (Double.clamp 0.75 3.4 (* 0.58 (Double.pow ncel 0.3333)))
                                                                 fb2  @(FluidParcel.blas-id fp2)]
                                                             (do
-                                                              (PdeParcelGrid.stamp-sphere! (FluidParcel.grid fp2) gx gy gz rad2 PDE_PARCEL_MAGMA 1780.0 &z3)
+                                                              (PdeParcelGrid.stamp-sphere! (FluidParcel.grid fp2) gx gy gz rad2 melt-kind melt-tk &z3)
                                                               (FluidParcel.set-awake! fp2 true)
                                                               (FluidParcel.set-calm-ticks! fp2 0)
                                                               (FluidParcel.set-slab-dirty! fp2 true)
@@ -612,7 +622,7 @@
                                                               ng    (PdeParcelGrid.new)
                                                               fblas (PyramidBlas64.new (GeodeScene.ring-pool sc) 64 1)]
                                                           (do
-                                                            (PdeParcelGrid.stamp-sphere! &ng 16.0 16.0 16.0 rad2 PDE_PARCEL_MAGMA 1780.0 &z3)
+                                                            (PdeParcelGrid.stamp-sphere! &ng 16.0 16.0 16.0 rad2 melt-kind melt-tk &z3)
                                                             (ignore (PdeParcelGrid.bind-active-bricks-gpu!
                                                                       &ng &fblas (GeodeScene.ring-pool sc) gslot (GeodeScene.gpu-active-bricks sc)))
                                                             (let [fbid (alloc-dynamic-blas-slot! sc fblas)]
@@ -622,14 +632,15 @@
                                                                       m-vel (if (>= di 0)
                                                                               @(BlasRigidBody.vel (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) di)))
                                                                               (Vector3.init 0.0 0.0 0.0))
+                                                                      virr  (if ice-melt? 0.0 0.02)
                                                                       fiid  (TmblasWorld.add-pyramid-instance!
                                                                               (GeodeScene.world sc) p &m-pos &q0 f-vs fbid
                                                                               (Array.unsafe-nth (GeodeScene.blas-list sc) fbid)
-                                                                              0.0 0.0 0.02 false TMV_LAYER_FLUID (+ 1200 seq))]
+                                                                              0.0 0.0 virr false TMV_LAYER_FLUID (+ 1200 seq))]
                                                                   (do
                                                                     (GeodeScene.set-launch-seq! sc (+ seq 1))
                                                                     (Array.push-back! (GeodeScene.fluids sc)
-                                                                      (FluidParcel.init p fiid fbid gslot true true 0 m-pos m-vel z3 f-vs 0.0 0.0 0 ng))
+                                                                      (FluidParcel.init p fiid fbid gslot true true 0 m-pos m-vel z3 f-vs 0.0 0.0 0.0 0 ng))
                                                                     (Array.aset! (GeodeScene.blas-dirty sc) fbid true)))))))))))))
                                             (when (>= di 0)
                                               (refresh-material-body-inertia!

@@ -162,8 +162,59 @@
                   (do
                     (GeodeScene.set-launch-seq! sc (+ seq 1))
                     (Array.push-back! (GeodeScene.fluids sc)
-                      (FluidParcel.init pid iid bid gslot true true 0 @loc-pos @loc-vel z3 f-vs 0.0 0.0 0 grid))
+                      (FluidParcel.init pid iid bid gslot true true 0 @loc-pos @loc-vel z3 f-vs 0.0 0.0 0.0 0 grid))
                     (Array.aset! (GeodeScene.blas-dirty sc) bid true)
+                    true)))))))))
+
+  ;; Bake & spawn a faceted crystalline `TMV_MAT_ICE (19)` (`917 kg/m^3`) 6-DOF Glacial Iceberg / Snowball shard!
+  ;; Allocates a dynamic `PyramidBlas64` slot (`>= TMV_BASE_NUM_BLAS`), stamps a smooth `sdf_q8` rounded hex-faceted
+  ;; crystal around `(32, 32, 32)`, queues dirty `RingPool` slots (`0` 9.44 MB upload!), and creates a buoyant `DynBody`!
+  (defn spawn-glacial-iceberg-shard! [sc pid c-pos c-vel r-vs]
+    (do
+      (evict-oldest-projectile-if-full! sc)
+      (if (>= (Array.length (GeodeScene.shards sc)) TMV_MAX_DYN_BODIES)
+        false
+        (let [pool  (GeodeScene.ring-pool sc)
+              iblas (PyramidBlas64.new pool 64 1)]
+          (do
+            (for [vz 22 43]
+              (for [vy 22 43]
+                (for [vx 22 43]
+                  (let [dx   (- (+ (Double.from-int vx) 0.5) 32.0)
+                        dy   (- (+ (Double.from-int vy) 0.5) 32.0)
+                        dz   (- (+ (Double.from-int vz) 0.5) 32.0)
+                        r-eu (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz))))
+                        fac  (* 0.65 (max (Double.abs dx) (max (Double.abs (* 1.15 dy)) (Double.abs dz))))
+                        d-vx (- (+ (* 0.68 r-eu) (* 0.32 fac)) 7.6)]
+                    (when (<= d-vx 1.18)
+                      (PyramidBlas64.set-u32!
+                        &iblas pool vx vy vz
+                        (cblas-pack-solid-sdf-word TMV_MAT_ICE d-vx 265.0)
+                        (<= d-vx 0.0) false))))))
+            (ignore (PyramidBlas64.fold-or-free-box! &iblas pool 5 11 5 11 5 11))
+            (let [ibid (alloc-dynamic-blas-slot! sc iblas)]
+              (if (< ibid 0)
+                false
+                (let [pock  (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world sc)) pid)
+                      s-1m  (InfiniteScale.from-meters 1.0)
+                      p-rat (min 1.0 (max 0.0 (InfiniteScale.ratio-f64 (TmblasPocket.scale pock) &s-1m)))
+                      p3    (* p-rat (* p-rat p-rat))
+                      rmass (* 0.015 (* p3 (* r-vs (* r-vs r-vs))))
+                      seq   @(GeodeScene.launch-seq sc)
+                      q-id  (Quaternion.identity)
+                      ciid  (TmblasWorld.add-pyramid-instance!
+                              (GeodeScene.world sc) pid c-pos &q-id r-vs ibid
+                              (Array.unsafe-nth (GeodeScene.blas-list sc) ibid)
+                              rmass 0.0 0.0 true TLAS_LAYER_MATTER (+ 1700 seq))
+                      omg-i (Vector3.init 0.85 -0.60 0.75)
+                      irb   (make-material-body
+                              sc ciid ibid c-pos &q-id c-vel &omg-i
+                              r-vs 0.42 0.14 false)]
+                  (do
+                    (queue-all-blas-dirty-slots! sc (Array.unsafe-nth (GeodeScene.blas-list sc) ibid))
+                    (GeodeScene.set-launch-seq! sc (+ seq 1))
+                    (Array.push-back! (GeodeScene.shards sc)
+                      (DynBody.init pid true true 0 (* 16.5 r-vs) 0.0 265.0 irb))
                     true)))))))))
 
   ;; O(1) Trilinear `sdf_q8` sampler on a solid `PyramidBlas64` in local `[0 .. dim)^3` voxel space!
@@ -618,7 +669,8 @@
                             pid   @(FluidParcel.pocket-id (Array.unsafe-nth (GeodeScene.fluids sc) hit-i))
                             j-iid @(FluidParcel.inst-id   (Array.unsafe-nth (GeodeScene.fluids sc) hit-j))
                             j-bid @(FluidParcel.blas-id   (Array.unsafe-nth (GeodeScene.fluids sc) hit-j))
-                            j-crs @(FluidParcel.crust-accum (Array.unsafe-nth (GeodeScene.fluids sc) hit-j))]
+                            j-crs @(FluidParcel.crust-accum (Array.unsafe-nth (GeodeScene.fluids sc) hit-j))
+                            j-ice @(FluidParcel.ice-accum   (Array.unsafe-nth (GeodeScene.fluids sc) hit-j))]
                         (do
                           (let [fi (Array.unsafe-nth (GeodeScene.fluids sc) hit-i)
                                 fj (Array.unsafe-nth (GeodeScene.fluids sc) hit-j)]
@@ -644,6 +696,7 @@
                               (FluidParcel.set-step-counter! fi-m 0)
                               (FluidParcel.set-dt-accum! fi-m 0.0)
                               (FluidParcel.set-crust-accum! fi-m (+ @(FluidParcel.crust-accum fi-m) j-crs))
+                              (FluidParcel.set-ice-accum!   fi-m (+ @(FluidParcel.ice-accum fi-m) j-ice))
                               (FluidParcel.set-grid! fi-m mgrid)))
                           (deactivate-fluid-tlas-and-blas! sc pid j-iid j-bid)
                           (let [kept (the (Array FluidParcel) [])
@@ -911,24 +964,36 @@
                                         wx-imp  @(Array.unsafe-nth &fb 4)
                                         wy-imp  @(Array.unsafe-nth &fb 5)
                                         wz-imp  @(Array.unsafe-nth &fb 6)
+                                        dm-ice  @(Array.unsafe-nth &fb 7)
                                         n-step  (+ @(FluidParcel.step-counter fp) 1)]
                                     (do
                                       (FluidParcel.set-pos! fp p2)
                                       (FluidParcel.set-step-counter! fp n-step)
                                       (when (> dm-cr 0.001)
                                         (FluidParcel.set-crust-accum! fp (+ @(FluidParcel.crust-accum fp) dm-cr)))
+                                      (when (> dm-ice 0.001)
+                                        (FluidParcel.set-ice-accum! fp (+ @(FluidParcel.ice-accum fp) dm-ice)))
 
                                       ;; Newton's 3rd Law splash impulse onto touched 6-DOF rigid shard
-                                      ;; weighted by `dyn-hc / total_solid_contacts` so static crater-floor load never railguns pebbles!
+                                      ;; weighted by `dyn-hc / total_solid_contacts` (and projecting out downward `+g-pock`
+                                      ;; static crater-floor hydrostatic weight when `st-wc > 0` so ocean floors never sink boats/icebergs!)
                                       (when (>= dyn-hit 0)
                                         (let [ddb    (Array.unsafe-nth (GeodeScene.shards sc) dyn-hit)
                                               dbody  (DynBody.body ddb)
                                               tot-wc (max 1 @(Array.unsafe-nth &obs-info 0))
+                                              st-wc  @(Array.unsafe-nth &obs-info 1)
                                               dyn-wc (max 1 @(Array.unsafe-nth &obs-info 3))
                                               w-shr  (Double.clamp 0.01 1.0 (/ (Double.from-int dyn-wc) (Double.from-int tot-wc)))
                                               vcell  (* (* cur-fvs cur-fvs) cur-fvs)
                                               j-sc   (* w-shr (* 850.0 (* vcell eff-fvs)))
-                                              j-vec  (Vector3.init (* wx-imp j-sc) (* wy-imp j-sc) (* wz-imp j-sc))]
+                                              j-raw  (Vector3.init (* wx-imp j-sc) (* wy-imp j-sc) (* wz-imp j-sc))
+                                              g2-imp (Vector3.dot &g-pock &g-pock)
+                                              jdg    (if (and (> st-wc 0) (> g2-imp (Double.pow 10.0 -12.0)))
+                                                       (Vector3.dot &j-raw &g-pock)
+                                                       0.0)
+                                              j-vec  (if (> jdg 0.0)
+                                                       (Vector3.sub &j-raw &(Vector3.mul &g-pock (/ jdg g2-imp)))
+                                                       j-raw)]
                                           (do
                                             (DynBody.set-awake! ddb true)
                                             (DynBody.set-calm-ticks! ddb 0)
@@ -968,6 +1033,18 @@
                                                   (Array.push-back! (GeodeScene.shards sc)
                                                     (DynBody.init pid true true 0 (* 26.0 r-vs) 0.0 300.0 crb))))))))
 
+                                      ;; Cryo-Chilled Water (`< 268 K`) -> spawn volume-conserved (`r-vs = 0.12 * cur-fvs`) buoyant `917 kg/m^3` Glacial Iceberg!
+                                      (when (and (> dm-ice 0.001) (>= @(FluidParcel.ice-accum fp) 3.6))
+                                        (let [icx   (- @(Array.unsafe-nth &fb 8)  @(Vector3.x &sh-cell))
+                                              icy   (- @(Array.unsafe-nth &fb 9)  @(Vector3.y &sh-cell))
+                                              icz   (- @(Array.unsafe-nth &fb 10) @(Vector3.z &sh-cell))
+                                              i-off (Vector3.init (* (- icx 16.0) cur-fvs) (* (- icy 16.0) cur-fvs) (* (- icz 16.0) cur-fvs))
+                                              i-pos (Vector3.add (FluidParcel.pos fp) &i-off)
+                                              i-vel @(FluidParcel.vel fp)]
+                                          (do
+                                            (FluidParcel.set-ice-accum! fp (- @(FluidParcel.ice-accum fp) 3.6))
+                                            (ignore (spawn-glacial-iceberg-shard! sc pid &i-pos &i-vel (* 0.12 cur-fvs))))))
+
                                       ;; Splash Droplet Pinch-Off (`after 20-step coalesce cooldown, every 10 steps` when headroom remains)!
                                       (when (and (>= n-step 20)
                                                  (and (= (Int.mod n-step 10) 0)
@@ -983,7 +1060,7 @@
                                                                      (+ @(Vector3.z (FluidParcel.vel fp)) (* @(Array.unsafe-nth &out6 5) eff-fvs)))
                                                   cpos (Vector3.add (FluidParcel.pos fp) &coff)]
                                               (Array.push-back! &pinched
-                                                (FluidParcel.init pid -1 -1 0 true true 0 cpos cvel (Vector3.copy &zero3) cur-fvs 0.0 0.0 0 cgrid))))))
+                                                (FluidParcel.init pid -1 -1 0 true true 0 cpos cvel (Vector3.copy &zero3) cur-fvs 0.0 0.0 0.0 0 cgrid))))))
 
                                       ;; Adaptive Parcel Scale Expansion + Wakefulness Sleep Transition!
                                       (let [fvs-ad (PdeParcelGrid.adapt-scale! (FluidParcel.grid fp) cur-fvs)

@@ -167,11 +167,12 @@
                 y1        (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cy ext-r))))
                 z0        (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (- cz ext-r))))
                 z1        (Int.clamp 0 (- dm 1) (Double.to-int (Double.ceil  (+ cz ext-r))))
-                z-u32     (Uint32.from-long 0l)
-                melted    0
-                sum-vx    0.0
-                sum-vy    0.0
-                sum-vz    0.0]
+                z-u32      (Uint32.from-long 0l)
+                melted     0
+                ice-melted 0
+                sum-vx     0.0
+                sum-vy     0.0
+                sum-vz     0.0]
             (do
               (when is-plug?
                 (TmblasPlugs.mark-edited! (GeodeScene.plugs sc) pid iid))
@@ -195,6 +196,8 @@
                                   d-new (+ (max d-old -0.35) (+ 0.72 (* 1.15 fall)))]
                               (do
                                 (set! melted (+ melted 1))
+                                (when (= mat8 TMV_MAT_ICE)
+                                  (set! ice-melted (+ ice-melted 1)))
                                 (set! sum-vx (+ sum-vx (+ (Double.from-int vx) 0.5)))
                                 (set! sum-vy (+ sum-vy (+ (Double.from-int vy) 0.5)))
                                 (set! sum-vz (+ sum-vz (+ (Double.from-int vz) 0.5)))
@@ -213,21 +216,24 @@
                           blas pool (/ x0 4) (+ (/ x1 4) 1) (/ y0 4) (+ (/ y1 4) 1) (/ z0 4) (+ (/ z1 4) 1))))
 
               (when (> melted 0)
-                (let [inv-m  (/ 1.0 (Double.from-int melted))
-                      mv-loc (Vector3.init (* sum-vx inv-m) (* sum-vy inv-m) (* sum-vz inv-m))
-                      tlas   (TmblasPocket.tlas pock)
-                      ent-s  @(Array.unsafe-nth (TlasIndex.entries tlas) iid)
-                      s-vs   @(TlasEntry.voxel-size &ent-s)
-                      p-nrm  (TmvRayPick.pocket-nrm &pk)
-                      m-base (TlasIndex.local-voxel->world tlas iid &mv-loc)
-                      m-wpos (Vector3.add &m-base &(Vector3.mul p-nrm (* 0.70 s-vs)))
-                      d-idx  (find-dyn-body-idx sc pid root-iid)
-                      m-vel  (if (>= d-idx 0)
-                               (let [rbody (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) d-idx))
-                                     rarm  (Vector3.sub &m-wpos (BlasRigidBody.com-pos rbody))]
-                                 (Vector3.add (BlasRigidBody.vel rbody) &(Vector3.cross (BlasRigidBody.omega rbody) &rarm)))
-                               (Vector3.init 0.0 0.0 0.0))
-                      fed?   false]
+                (let [inv-m     (/ 1.0 (Double.from-int melted))
+                      mv-loc    (Vector3.init (* sum-vx inv-m) (* sum-vy inv-m) (* sum-vz inv-m))
+                      ice-melt? (>= (* ice-melted 2) melted)
+                      melt-kind (if ice-melt? PDE_PARCEL_WATER PDE_PARCEL_MAGMA)
+                      melt-tk   (if ice-melt? 282.0 1760.0)
+                      tlas      (TmblasPocket.tlas pock)
+                      ent-s     @(Array.unsafe-nth (TlasIndex.entries tlas) iid)
+                      s-vs      @(TlasEntry.voxel-size &ent-s)
+                      p-nrm     (TmvRayPick.pocket-nrm &pk)
+                      m-base    (TlasIndex.local-voxel->world tlas iid &mv-loc)
+                      m-wpos    (Vector3.add &m-base &(Vector3.mul p-nrm (* 0.70 s-vs)))
+                      d-idx     (find-dyn-body-idx sc pid root-iid)
+                      m-vel     (if (>= d-idx 0)
+                                  (let [rbody (DynBody.body (Array.unsafe-nth (GeodeScene.shards sc) d-idx))
+                                        rarm  (Vector3.sub &m-wpos (BlasRigidBody.com-pos rbody))]
+                                    (Vector3.add (BlasRigidBody.vel rbody) &(Vector3.cross (BlasRigidBody.omega rbody) &rarm)))
+                                  (Vector3.init 0.0 0.0 0.0))
+                      fed?      false]
                   (do
                     ;; Feed volume-conserved molten liquid ONLY into a fine-scale nearby melt puddle (`fvs2 <= 0.65 * s_vs`)
                     ;; so melting 2 rock voxels NEVER stamps giant `1.5 * fvs2` lava moons into a coarse zoomed-out parcel!
@@ -247,7 +253,7 @@
                                   z3   (Vector3.init 0.0 0.0 0.0)
                                   fb2  @(FluidParcel.blas-id fp2)]
                               (do
-                                (PdeParcelGrid.stamp-sphere! (FluidParcel.grid fp2) gx gy gz rad2 PDE_PARCEL_MAGMA 1760.0 &z3)
+                                (PdeParcelGrid.stamp-sphere! (FluidParcel.grid fp2) gx gy gz rad2 melt-kind melt-tk &z3)
                                 (FluidParcel.set-awake! fp2 true)
                                 (FluidParcel.set-calm-ticks! fp2 0)
                                 (FluidParcel.set-slab-dirty! fp2 true)
@@ -259,7 +265,7 @@
                                         (GeodeScene.gpu-active-bricks sc))
                                   (Array.aset! (GeodeScene.blas-dirty sc) fb2 true))
                                 (set! fed? true)))))))
-                    ;; Otherwise spawn a crisp `0.30 * s_vs` fine molten Magma droplet (not `1.25 * s_vs` giant blocks!)
+                    ;; Otherwise spawn a crisp `0.30 * s_vs` fine Liquid Water (for Glacial Ice) or molten Magma droplet!
                     (when (and (not fed?) (>= melted 2))
                       (let [f-vs (* 0.30 s-vs)
                             ncel (/ (Double.from-int melted) 0.027)
@@ -267,7 +273,7 @@
                             z3   (Vector3.init 0.0 0.0 0.0)
                             ng   (PdeParcelGrid.new)]
                         (do
-                          (PdeParcelGrid.stamp-sphere! &ng 16.0 16.0 16.0 rad2 PDE_PARCEL_MAGMA 1760.0 &z3)
+                          (PdeParcelGrid.stamp-sphere! &ng 16.0 16.0 16.0 rad2 melt-kind melt-tk &z3)
                           (ignore (spawn-fluid-parcel-from-grid! sc pid &m-wpos &m-vel f-vs ng)))))
 
                     ;; Melting completely through a solid stem or plug micro-arch physically snaps it in 6-DOF!

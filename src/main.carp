@@ -572,12 +572,22 @@
                                                                   &adir (TmvApp.cam-up app) (TmvApp.cam-scale app))))
                                                       (if (= cmd 26)
                                                         (ignore (GeodeScene.cycle-active-blueprint! (TmvApp.scene app) 1))
-                                                        (when (= cmd 27)
+                                                        (if (= cmd 27)
                                                           (let [adir (aim-ray-dir app)]
                                                             (ignore (GeodeScene.toggle-mag-boots!
                                                                       (TmvApp.scene app) (TmvApp.nav app)
                                                                       (TmvApp.cam-pos app) (TmvApp.cam-fwd app) (TmvApp.cam-up app)
-                                                                      &adir (TmvApp.cam-scale app))))))))))))))))))))))))))))
+                                                                      &adir (TmvApp.cam-scale app))))
+                                                          (if (= cmd 28)
+                                                            (let [adir (aim-ray-dir app)]
+                                                              (ignore (GeodeScene.pump-gas-ray!
+                                                                        (TmvApp.scene app) (TmvApp.cam-pos app)
+                                                                        &adir (TmvApp.cam-scale app) TMV_ATMOS_FREZON)))
+                                                            (when (= cmd 29)
+                                                              (let [adir (aim-ray-dir app)]
+                                                                (ignore (GeodeScene.pump-snowstorm-ray!
+                                                                          (TmvApp.scene app) (TmvApp.cam-pos app)
+                                                                          &adir (TmvApp.cam-scale app))))))))))))))))))))))))))))))
 
           (let [prev-keys @(TmvApp.key-latch app)]
             (do
@@ -608,6 +618,7 @@
                 kz   (> (tmv-key-down win 90) 0) ;; 'Z' — Pump High-Pressure Breathable Air Canister!
                 ky   (> (tmv-key-down win 89) 0) ;; 'Y' — Leak SS13 Purple Plasma Gas Canister!
                 ki   (> (tmv-key-down win 73) 0) ;; 'I' — Asplode at Point! (Shift+I = Max-Cap Thermobaric Plasma Bomb!)
+                kbsl (> (tmv-key-down win 92) 0) ;; '\' — Blast 78 K SS13 Frezon Cryo Gas! (Shift+\ = Instant Snowstorm Blizzard!)
                 ktab (> (tmv-key-down win 258) 0) ;; 'Tab' — Toggle Mag-Boots Hull/Cavern/Planetary/Menger Walk!
                 kspc (> (tmv-key-down win 32) 0)  ;; 'Space' — Jump edge in Mag-Boots Walk!
                 sh   (or (> (tmv-key-down win 340) 0) (> (tmv-key-down win 344) 0))
@@ -639,7 +650,8 @@
                      (Int.bit-or (if k8 33554432 0)
                      (Int.bit-or (if k9 67108864 0)
                      (Int.bit-or (if ktab 134217728 0)
-                                 (if kspc 268435456 0)))))))))))))))))))))))))))))
+                     (Int.bit-or (if kspc 268435456 0)
+                                 (if kbsl 536870912 0))))))))))))))))))))))))))))))
                 prev prev-keys
                 edge (Int.bit-and mask (Int.bit-not prev))]
             (do
@@ -745,7 +757,16 @@
                 (let [adir (aim-ray-dir app)]
                   (ignore (GeodeScene.detonate-at-ray!
                             (TmvApp.scene app) (TmvApp.cam-pos app)
-                            &adir (TmvApp.cam-scale app) (tmv-brush-rad) sh))))))
+                            &adir (TmvApp.cam-scale app) (tmv-brush-rad) sh))))
+              (when (/= (Int.bit-and edge 536870912) 0)
+                (let [adir (aim-ray-dir app)]
+                  (if sh
+                    (ignore (GeodeScene.pump-snowstorm-ray!
+                              (TmvApp.scene app) (TmvApp.cam-pos app)
+                              &adir (TmvApp.cam-scale app)))
+                    (ignore (GeodeScene.pump-gas-ray!
+                              (TmvApp.scene app) (TmvApp.cam-pos app)
+                              &adir (TmvApp.cam-scale app) TMV_ATMOS_FREZON)))))))
 
           ;; 2. Target/SOI Velocity-Matching Auto-Lock + 6-DOF `BlasRigidBody` Orbits & Co-Moving Frame Transport!
           (GeodeScene.update-auto-soi-lock!

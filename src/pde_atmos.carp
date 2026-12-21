@@ -18,7 +18,7 @@
 (use Double)
 (use Vector3)
 
-;; Canonical Gas Species IDs (`0 = N2/Air`, `1 = O2`, `2 = Steam H2O`, `3 = SS13 Purple Plasma`, `4 = CO2`, `5 = SS13 Tritium`, `6 = Carbon Soot`)
+;; Canonical Gas Species IDs (`0 = N2/Air`, `1 = O2`, `2 = Steam H2O`, `3 = SS13 Purple Plasma`, `4 = CO2`, `5 = SS13 Tritium`, `6 = Carbon Soot`, `7 = SS13 Frezon Cryo`)
 (def TMV_ATMOS_N2      0)
 (def TMV_ATMOS_O2      1)
 (def TMV_ATMOS_STEAM   2)
@@ -26,14 +26,16 @@
 (def TMV_ATMOS_CO2     4)
 (def TMV_ATMOS_TRITIUM 5)
 (def TMV_ATMOS_SOOT    6)
+(def TMV_ATMOS_FREZON  7)
 
-;; 11-Channel Compressible Multi-Species Gas, Closed 3-Phase H2O Vapor, CO2 Suppression & SS13 Plasma/Tritium Fire PDE (`0` stored pressure bytes!)
+;; 12-Channel Compressible Multi-Species Gas, Closed 3-Phase H2O Vapor/Snow, CO2/Frezon Suppression & SS13 Plasma/Tritium/Cryo PDE (`0` stored pressure bytes!)
 ;;   - `P = rho * r_gas * temp` derived inline in registers
-;;   - Dedicated positive `steam` (`H2O >= 0`) & `soot` (`>= 0`) channels (zero steam/smoke antimatter cancellation!)
-;;   - `CO2` combustion product + dilution fire suppression & high-temp `O2`-rich `Plasma -> Tritium` breeding + `2 Tritium + O2 -> 2 Steam` hyper-burn
+;;   - Dedicated positive `steam` (`H2O >= 0`), `soot` (`>= 0`), & `frezon` (`>= 0`) channels
+;;   - SS13 Endothermic `Frezon + N2/O2` cryo heat sink plunging chambers down toward `70 K` + sub-zero snow/ice phase change
+;;   - `CO2` & `Frezon` fire suppression & high-temp `O2`-rich `Plasma -> Tritium` breeding + `2 Tritium + O2 -> 2 Steam` hyper-burn
 ;;   - `(div-moving ux uy uz)` + `(wall-vx/vy/vz/vn)` 6-DOF moving cut-cell wall compression & `(etd1! ...)` integrating-factor drag
 (defpde TmvAtmosPde
-  [:channels [rho o2 steam plasma temp vx vy vz soot co2 tritium]
+  [:channels [rho o2 steam plasma temp vx vy vz soot co2 tritium frezon]
    :params   [r-gas inv-mm t-act burn-rate heat-cv v-scale c-wave k-therm]]
   (let [p       (* rho (* r-gas temp))
         ux      (* v-scale vx)
@@ -59,10 +61,13 @@
         dsoo    (+ (neg (div-upwind (* soot ux) (* soot uy) (* soot uz) soot c-loc)) (* soot w-comp))
         dco2    (+ (neg (div-upwind (* co2 ux) (* co2 uy) (* co2 uz) co2 c-loc)) (* co2 w-comp))
         dtri    (+ (neg (div-upwind (* tritium ux) (* tritium uy) (* tritium uz) tritium c-loc)) (* tritium w-comp))
+        dfrz    (+ (neg (div-upwind (* frezon ux) (* frezon uy) (* frezon uz) frezon c-loc)) (* frezon w-comp))
         inv-r   (/ 1.0 (max 0.25 rho))
         co2-f   (* co2 inv-r)
-        supp-pl (clamp (* (- 0.58 co2-f) 5.0) 0.0 1.0)
-        supp-tr (clamp (* (- 0.65 co2-f) 3.2) 0.0 1.0)
+        frz-f   (* frezon inv-r)
+        inh-f   (+ co2-f (* 1.65 frz-f))
+        supp-pl (clamp (* (- 0.58 inh-f) 5.0) 0.0 1.0)
+        supp-tr (clamp (* (- 0.65 inh-f) 3.2) 0.0 1.0)
         raw-b   (if (and (> rho 0.02) (and (> temp 535.0) (and (> o2 0.005) (> plasma 0.005))))
                   (* supp-pl (* burn-rate (* (arrhenius temp t-act) (* o2 plasma))))
                   0.0)
@@ -80,6 +85,13 @@
                   0.0)
         max-tr  (* (min 220.0 (/ 0.48 dt-s)) (min (* 0.5 tritium) o2-rem))
         burn-tr (min raw-tr max-tr)
+        n2-air  (max 0.0 (- rho (+ steam (+ plasma (+ co2 (+ tritium frezon))))))
+        cryo-r  (if (and (> rho 0.02) (and (> frezon 0.008) (> temp 72.0)))
+                  (* (* 6.5 (smoothstep 72.0 265.0 temp)) (* frezon (+ 0.40 n2-air)))
+                  0.0)
+        q-cryo  (min (* 185.0 (/ cryo-r (max 0.20 rho)))
+                     (* (/ 0.65 dt-s) (max 0.0 (- temp 70.0))))
+        frz-use (min (* 0.015 cryo-r) (* (/ 0.12 dt-s) frezon))
         invm    (if (> rho 0.006) (* inv-mm (/ 1.0 (max 0.25 rho))) 0.0)
         drag-k  (if (> rho 1.20) 3.2 (if (> rho 0.006) 1.05 6.0))
         inv-vs  (/ 1.0 (max 0.001 v-scale))
@@ -118,7 +130,7 @@
         dtemp   (- (+ t-adv
                       (+ (* k-therm lap-t)
                          (+ t-pdv q-heat)))
-                   r-cool)
+                   (+ r-cool q-cryo))
         u-max   (max c-wave (max w-spd (max (abs ux) (max (abs uy) (abs uz)))))
         cs2     (* v-scale (* rho (* invm (* r-gas temp))))
         s-adv   (+ (* 3.0 u-max) (* 6.0 k-therm))
@@ -134,9 +146,11 @@
     (clamp-range! plasma 0.0 5000.0)
     (next! temp
       (if (> rho 0.015)
-        (max 160.0 (+ temp (* dt dtemp)))
+        (max 65.0 (+ temp (* dt dtemp)))
         (if (> (+ rho (* dt drho)) 0.004)
-          (+ 250.0 (* 0.62 (max 0.0 (- t-seed 250.0))))
+          (if (and (> t-seed 10.0) (< t-seed 250.0))
+            (max 65.0 t-seed)
+            (+ 250.0 (* 0.62 (max 0.0 (- t-seed 250.0)))))
           0.0)))
     (clamp-range! temp 0.0 5200.0)
     (etd1! vx (- fx-p (advect vx ux uy uz)) 0.0 drag-k)
@@ -150,7 +164,9 @@
     (dt! co2     (+ dco2 (* 1.15 burn)))
     (clamp-range! co2 0.0 5000.0)
     (dt! tritium (+ dtri (- breed (* 2.0 burn-tr))))
-    (clamp-range! tritium 0.0 5000.0)))
+    (clamp-range! tritium 0.0 5000.0)
+    (dt! frezon  (- dfrz frz-use))
+    (clamp-range! frezon 0.0 5000.0)))
 
 ;; Declarative `carp-pde` v8 Inhomogeneous 3D Cut-Cell Dielectric Breakdown Eikonal PDE (`|grad T| = 1 / spd`)!
 ;; Compiles simultaneously to `-O3` C99 (`TmvDielectricEikonal.step-cpu!`) and `@workgroup_size(4,4,4)` WGSL!
@@ -406,6 +422,7 @@
       (PdeGrid.set-material! g 8  0.00 0.40 3.50 false) ;; Gilded Amethyst Menger Stone (insulator!)
       (PdeGrid.set-material! g 9  0.12 0.85 0.10 false) ;; Liquid Water Electrolyte
       (PdeGrid.set-material! g 10 0.45 1.60 0.20 false) ;; Molten Magma Conductor
+      (PdeGrid.set-material! g 19 0.002 0.65 0.32 false) ;; Glacial Ice (insulator, brittle crystal!)
       (PdeGrid.set-material! g 20 1.00 3.80 2.00 true)  ;; +V Anode Terminal
       (PdeGrid.set-material! g 21 1.00 3.80 2.00 true)  ;; 0V Ground Terminal
       (PdeGrid.set-material! g 22 0.65 1.20 1.00 false))) ;; Ionized Dielectric Plasma Streamer
@@ -413,7 +430,7 @@
   (defn new [cell-size]
     (let [pg (PdeGrid.new (TmvAtmosPde.channel-count) 32 512 1.0 2 0.032 0.018)
           eg (PdeGrid.new 3 32 512 1.0 1 0.001 0.0002)
-          sm (PdeNestedSeam.new 2 1807 1807)
+          sm (PdeNestedSeam.new 2 3855 3855)
           zb (Byte.from-int 0)
           zu (Uint32.from-long 0l)
           c0 (if (> cell-size (Double.pow 10.0 -295.0)) cell-size 1.0)]
@@ -705,7 +722,9 @@
                             (do
                               (PdeGrid.set-val! pg 1 vx vy vz (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.38 dn)))
                               (PdeGrid.set-val! pg 10 vx vy vz (+ (PdeGrid.get-val pg 10 vx vy vz) (* 0.48 dn))))
-                            (PdeGrid.set-val! pg 1 vx vy vz (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.21 dn))))))
+                            (if (= mode-kind 7) ;; 7 = SS13 Frezon + N2 Cryo Chamber Mix
+                              (PdeGrid.set-val! pg 11 vx vy vz (+ (PdeGrid.get-val pg 11 vx vy vz) (* 0.55 dn)))
+                              (PdeGrid.set-val! pg 1 vx vy vz (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.21 dn)))))))
                       (PdeGrid.set-val! pg 4 vx vy vz t-mix))))))
             (refresh-telemetry! atm)
             (PdeAtmosGrid.set-awake! atm true)
@@ -761,7 +780,9 @@
                                           (PdeGrid.set-val! pg 10 vx vy vz (min rnew (+ (PdeGrid.get-val pg 10 vx vy vz) dn-eff)))
                                           (if (= mode-kind 6) ;; 6 = Pyrogenic Carbon Soot + N2 exhaust
                                             (PdeGrid.set-val! pg 8 vx vy vz (min rnew (+ (PdeGrid.get-val pg 8 vx vy vz) dn-eff)))
-                                            (PdeGrid.set-val! pg 1 vx vy vz (min rnew (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.21 dn-eff))))))))))
+                                            (if (= mode-kind 7) ;; 7 = SS13 Frezon Cryo Gas (`ch 11`)
+                                              (PdeGrid.set-val! pg 11 vx vy vz (min rnew (+ (PdeGrid.get-val pg 11 vx vy vz) dn-eff)))
+                                              (PdeGrid.set-val! pg 1 vx vy vz (min rnew (+ (PdeGrid.get-val pg 1 vx vy vz) (* 0.21 dn-eff)))))))))))
                                 (PdeGrid.set-val! pg 4 vx vy vz tmix)
                                 (set! touched (+ touched 1))))))))))))))
         (when (> touched 0)
@@ -924,7 +945,7 @@
       (let [pg    (PdeAtmosGrid.pgrid atm)
             eg    (PdeAtmosGrid.egrid atm)
             lut   (PdeGrid.mat-lut pg)
-            bm    (Int.clamp 1 10 base-mat)
+            bm    (Int.clamp 1 25 base-mat)
             wmat  (+ 64 slot-idx)
             sig   (cinterop-f2d @(Array.unsafe-nth lut (+ (* bm 4) 0)))
             kap   (cinterop-f2d @(Array.unsafe-nth lut (+ (* bm 4) 1)))
@@ -1587,14 +1608,14 @@
             gx gy gz vx vy vz rad-world
             (cinterop-f64-arr-ptr out-aero6))))))
 
-  ;; Condense supersaturated `H2O` `steam` (`ch 2`) on cold solid walls (`wall-tk-def`) and cool bulk regions
-  ;; below Clausius-Clapeyron `rho_sat(T)`, draining `steam` + `rho` in-place, marking modified `PdeGrid` slots dirty
-  ;; for WebGPU sync, and writing `[cond_moles, cx, cy, cz, wall_moles, wx, wy, wz, onx, ony, onz]` into `out-cond11`!
-  (defn condense-steam! [atm dt wall-tk-def out-cond11]
+  ;; Condense supersaturated `H2O` `steam` (`ch 2`) on cold solid walls (`wall-tk-def`) and sub-zero cryo regions (`< 270 K` -> snow!),
+  ;; draining `steam` + `rho` in-place, marking modified `PdeGrid` slots dirty for WebGPU sync,
+  ;; and writing `[cond_moles, cx, cy, cz, wall_moles, wx, wy, wz, onx, ony, onz, snow_moles]` into `out-cond12`!
+  (defn condense-steam! [atm dt wall-tk-def out-cond12]
     (do
-      (while (< (Array.length out-cond11) 11)
-        (Array.push-back! out-cond11 0.0))
-      (for [k 0 11] (Array.aset! out-cond11 k 0.0))
+      (while (< (Array.length out-cond12) 12)
+        (Array.push-back! out-cond12 0.0))
+      (for [k 0 12] (Array.aset! out-cond12 k 0.0))
       (if (or (not @(PdeAtmosGrid.has-gas atm)) (<= dt 0.00001))
         0
         (let [pg    (PdeAtmosGrid.pgrid atm)
@@ -1608,7 +1629,7 @@
                       (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
                       dt wall-tk-def
                       (cinterop-u32-arr-ptr &bmap)
-                      (cinterop-f64-arr-ptr out-cond11))]
+                      (cinterop-f64-arr-ptr out-cond12))]
           (do
             (when (> n-cnd 0)
               (do
@@ -1618,7 +1639,7 @@
                       (for [b 0 32]
                         (when (cblas-bit? mw z b)
                           (PdeGrid.mark-slot-dirty! pg (+ (* w 32) b)))))))
-                (PdeAtmosGrid.set-cond-accum! atm (+ @(PdeAtmosGrid.cond-accum atm) @(Array.unsafe-nth out-cond11 0)))
+                (PdeAtmosGrid.set-cond-accum! atm (+ @(PdeAtmosGrid.cond-accum atm) @(Array.unsafe-nth out-cond12 0)))
                 (PdeAtmosGrid.set-gpu-dirty! atm true)
                 (PdeAtmosGrid.set-cpu-dirty! atm true)))
             n-cnd)))))

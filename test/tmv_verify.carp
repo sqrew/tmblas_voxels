@@ -51,9 +51,8 @@
 (register tmv-verify-atmos-buf-slot-mat-mask (Fn [(Ptr TmvGPU) Int] Int)                                    "tmv_verify_atmos_buf_slot_mat_mask")
 (register tmv-gpu-destroy-verify             (Fn [(Ptr TmvGPU) (Ptr WGPUContext)] ())                       "tmv_gpu_destroy_verify")
 
-(defn main []
-  (let [state (Test.State.init 0 0)]
-    (do
+(defn run-verify-part1 [state]
+  (do
       (let [sc     (GeodeScene.build)
             used0  (RingPool.live-count (GeodeScene.ring-pool &sc))
             fold0  @(GeodeScene.folded-total &sc)
@@ -1584,16 +1583,45 @@
                                                             has-m16 (/= (Int.bit-and mmask (Int.bit-shift-left 1 16)) 0)
                                                             has-m17 (/= (Int.bit-and mmask (Int.bit-shift-left 1 17)) 0)
                                                             has-m18 (/= (Int.bit-and mmask (Int.bit-shift-left 1 18)) 0)]
-                                                        (set! state (Test.assert-true &state
-                                                          (and (= bad-11 0)
-                                                               (and (> s-stm 1.0)
-                                                                    (and (> s-soot 0.5)
-                                                                         (and (> s-co2 2.0)
-                                                                              (and (> s-trit 2.0)
-                                                                                   (and has-m16 (and has-m17 has-m18)))))))
-                                                          "11-channel WebGPU TmvAtmosPde + cs_atmos_pack preserves coexisting Steam+Soot (mat 16), CO2 (mat 17), & Tritium (mat 18) in VRAM RingPool with 0 antimatter cancellation!")))))))))))))))))))))
-                  (tmv-gpu-destroy-verify gpu ctx)))))))
+                                                        (do
+                                                          (set! state (Test.assert-true &state
+                                                            (and (= bad-11 0)
+                                                                 (and (> s-stm 1.0)
+                                                                      (and (> s-soot 0.5)
+                                                                           (and (> s-co2 2.0)
+                                                                                (and (> s-trit 2.0)
+                                                                                     (and has-m16 (and has-m17 has-m18)))))))
+                                                            "11-channel WebGPU TmvAtmosPde + cs_atmos_pack preserves coexisting Steam+Soot (mat 16), CO2 (mat 17), & Tritium (mat 18) in VRAM RingPool with 0 antimatter cancellation!"))
 
+                                                          ;; Verify 12-channel RX 580 `TMV_ATMOS_FREZON (ch 11)` endothermic cryo cooling & `mat 23` VRAM packing!
+                                                          (PdeAtmosGrid.reset-in-place! atm-11 (PdeAtmosGrid.cell-size atm-11))
+                                                          (AtmosVolume.set-gpu-reset-pend! (Array.unsafe-nth (GeodeScene.atmos-vols &g-sc) evi) true)
+                                                          (ignore (PdeAtmosGrid.inject-sphere! atm-11 16.0 16.0 16.0 4.0 TMV_ATMOS_N2 160.0 295.0))
+                                                          (ignore (PdeAtmosGrid.inject-sphere! atm-11 16.0 16.0 16.0 4.0 TMV_ATMOS_FREZON 220.0 220.0))
+                                                          (for [gf12 0 8]
+                                                            (do
+                                                              (AtmosVolume.set-gpu-pend-dt! (Array.unsafe-nth (GeodeScene.atmos-vols &g-sc) evi) 0.014)
+                                                              (AtmosVolume.set-gpu-pend-vrim! (Array.unsafe-nth (GeodeScene.atmos-vols &g-sc) evi) 1)
+                                                              (AtmosVolume.set-gpu-pend-msub! (Array.unsafe-nth (GeodeScene.atmos-vols &g-sc) evi) 6)
+                                                              (GeodeScene.queue-gpu-pde! gpu &g-sc)
+                                                              (tmv-pde-flush-and-wait-verify gpu)
+                                                              (GeodeScene.harvest-gpu-pde! gpu &g-sc)))
+                                                          (let [bad-12  (tmv-verify-atmos-buf-slot-bad-f16 gpu sl-11)
+                                                                mmask12 (tmv-verify-atmos-buf-slot-mat-mask gpu sl-11)
+                                                                s-frez  (PdeGrid.sum-channel pg-11 11)
+                                                                tk-c12  (PdeGrid.get-val pg-11 4 16 16 16)
+                                                                has-m23 (/= (Int.bit-and mmask12 (Int.bit-shift-left 1 23)) 0)]
+                                                            (set! state (Test.assert-true &state
+                                                              (and (= bad-12 0)
+                                                                   (and (> s-frez 2.0)
+                                                                        (and (>= tk-c12 65.0)
+                                                                             (and (< tk-c12 210.0) has-m23))))
+                                                              "12-channel WebGPU TmvAtmosPde + cs_atmos_pack runs endothermic Frezon cryo cooling (<210 K) on RX 580 & packs TMV_MAT_GAS_FREZON (mat 23) in VRAM RingPool!")))))))))))))))))))))))
+                  (tmv-gpu-destroy-verify gpu ctx)))))))
+    state))
+
+(defn run-verify-part2 [state]
+  (do
       ;; 6. Verify `1.0 m = 1.0x` Camera-Scale Chrono-Dilation (`Bullet-Time`, `1.0x Baseline`, & `6.0x Time-Lapse`)!
       (let [sc-1x  (GeodeScene.build)
             sc-bt  (GeodeScene.build)
@@ -2500,7 +2528,10 @@
                                      (and (< div1 0.40)
                                           (> @(Vector3.x &org1) 0.5)))))
                       "TmvVofLiquidPipe auto-promotes 8x8x8 (512-cell) apron, conserves VOF volume (<5% err), enforces Multigrid Chorin div-free flow, & recenters ALE bricks!")))))))))
+    state))
 
+(defn run-verify-part3 [state]
+  (do
       ;; 22. `blastlas_voxels` Flagship Mechanics Ported to `tmblas_voxels`:
       ;;     A) `(frame-pid, frame-inst)` Velocity-Matching Auto-Lock (`0.0` unwanted EVA spin, Auto-SOI latch/release, `0.0 m` fracture remap)
       ;;     B) Mag-Boots Walk + Jump + Gravity Landing across `PyramidBlas64` Hulls/Caverns & `1.2 km` `HashDag64` Menger Pillars
@@ -3356,6 +3387,148 @@
                                             (and (> nf1 nf0)
                                                  (> rain-h2o 1.5))))))
                         "Closed 3-phase hydrological cycle condenses hot Steam on cold Geode ceiling, warms ceiling rock via latent heat (>303 K), & drips liquid PDE_PARCEL_WATER raindrops!"))))))))
+    state))
 
-      (Test.print-test-results &state)
-      (if (> @(Test.State.failed &state) 0) 1 0))))
+(defn run-verify-part4 [state]
+  (do
+      ;; 28. Snow-Day Cryo Alchemy: 12-Channel SS13 `Frezon` Endothermic Cryo Gas (`< 160 K` + Fire Suppression),
+      ;;     Sub-Zero Snowstorm Desublimation, Cryo Water Freezing -> Buoyant `917 kg/m^3` 6-DOF `Glacial Ice` (`mat 19`),
+      ;;     and `Glacial Ice -> 282 K Liquid Water` Melting (`0` conjured Magma)!
+      (let [f-pool  (RingPool.new 64 512)
+            f-blas  (PyramidBlas64.new &f-pool 64 1)
+            f-atm   (PdeAtmosGrid.new 1.0)
+            f-fire  (PdeAtmosGrid.new 1.0)
+            f-cryo  (PdeAtmosGrid.new 1.0)
+            f-tmp   (the (Array Int) [])]
+        (do
+          ;; 28A. `295 K` Air + `230 K` Frezon plunges far below `230 K` via endothermic `q-cryo` sink & packs `mat == 23`!
+          (ignore (PdeAtmosGrid.inject-sphere! &f-atm 16.0 16.0 16.0 4.2 TMV_ATMOS_N2 160.0 295.0))
+          (ignore (PdeAtmosGrid.inject-sphere! &f-atm 16.0 16.0 16.0 4.2 TMV_ATMOS_FREZON 240.0 230.0))
+          ;; Fire control vs Frezon cryo fire suppression
+          (ignore (PdeAtmosGrid.inject-sphere! &f-fire 16.0 16.0 16.0 4.2 TMV_ATMOS_O2 320.0 300.0))
+          (ignore (PdeAtmosGrid.inject-sphere! &f-fire 16.0 16.0 16.0 4.2 TMV_ATMOS_PLASMA 110.0 300.0))
+          (ignore (PdeAtmosGrid.spark-sphere!  &f-fire 16.0 16.0 16.0 2.8 1450.0))
+
+          (ignore (PdeAtmosGrid.inject-sphere! &f-cryo 16.0 16.0 16.0 4.2 TMV_ATMOS_O2 320.0 300.0))
+          (ignore (PdeAtmosGrid.inject-sphere! &f-cryo 16.0 16.0 16.0 4.2 TMV_ATMOS_PLASMA 110.0 300.0))
+          (ignore (PdeAtmosGrid.inject-sphere! &f-cryo 16.0 16.0 16.0 4.6 TMV_ATMOS_FREZON 680.0 90.0))
+          (ignore (PdeAtmosGrid.spark-sphere!  &f-cryo 16.0 16.0 16.0 2.8 920.0))
+
+          (for [cs 0 18]
+            (do
+              (ignore (PdeAtmosGrid.step-ex! &f-atm  0.016 0 8))
+              (ignore (PdeAtmosGrid.step-ex! &f-fire 0.016 0 8))
+              (ignore (PdeAtmosGrid.step-ex! &f-cryo 0.016 0 8))))
+          (ignore (PdeAtmosGrid.sync-to-blas64! &f-atm &f-blas &f-pool &f-tmp))
+          (let [fpg     (PdeAtmosGrid.pgrid &f-atm)
+                tk-end  (PdeGrid.get-val fpg 4 16 16 16)
+                w-frez  (PyramidBlas64.get-u32 &f-blas &f-pool 32 32 32)
+                tk-hot  (PdeAtmosGrid.max-temp-k &f-fire)
+                tk-sup  (PdeAtmosGrid.max-temp-k &f-cryo)]
+            (set! state (Test.assert-true &state
+              (and (>= tk-end 65.0)
+                   (and (< tk-end 185.0)
+                        (and (= (BlasVoxel.phase w-frez) BLAS_PHASE_GAS)
+                             (and (= (BlasVoxel.mat w-frez) 23)
+                                  (> tk-hot (+ tk-sup 450.0))))))
+              "SS13 Frezon (ch 11) drives endothermic cryo cooling (<185 K from >=230 K inputs), packs BlasVoxel mat 23, & quenches Plasma fire!")))
+
+          ;; 28B. Sub-Zero Snowstorm Blizzard (`pump-snowstorm-ray!`) + Cryo Water Freezing -> Buoyant `917 kg/m^3` 6-DOF `Glacial Ice` (`mat 19`)!
+          (let [sn-sc  (GeodeScene.build)
+                s-1m   (InfiniteScale.from-meters 1.0)
+                ro-sn  (InfinitePos.from-scaled-vec3 &(Vector3.init 0.0 18.0 -12.0) &s-1m)
+                rd-sn  (Vector3.init 0.0 0.0 1.0)
+                nsh-s0 (Array.length (GeodeScene.shards &sn-sc))
+                ok-sn  (GeodeScene.pump-snowstorm-ray! &sn-sc &ro-sn &rd-sn &s-1m)
+                avi-sn (- (Array.length (GeodeScene.atmos-vols &sn-sc)) 1)
+                av-pos @(AtmosVolume.local-pos (Array.unsafe-nth (GeodeScene.atmos-vols &sn-sc) avi-sn))
+                z3     (Vector3.init 0.0 0.0 0.0)
+                wgrid  (PdeParcelGrid.new)]
+            (do
+              ;; Place a `272 K` Water parcel directly inside the `~100 K` Frezon snowstorm cloud so both snow desublimation AND water freezing fire!
+              (PdeParcelGrid.stamp-sphere! &wgrid 16.0 16.0 16.0 4.2 PDE_PARCEL_WATER 271.0 &z3)
+              (ignore (GeodeScene.spawn-fluid-parcel-from-grid!
+                        &sn-sc @(GeodeScene.pock-macro &sn-sc) &av-pos &z3 0.45 wgrid))
+              (let [stm-s0 (PdeGrid.sum-channel
+                             (PdeAtmosGrid.pgrid (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &sn-sc) avi-sn)))
+                             2)
+                    w-m0   @(Vector3.x &(PdeParcelGrid.channel-masses
+                                          (FluidParcel.grid (Array.unsafe-nth (GeodeScene.fluids &sn-sc)
+                                                                              (- (Array.length (GeodeScene.fluids &sn-sc)) 1)))))]
+                (do
+                  (for [sf 0 24]
+                    (GeodeScene.step-orbits! &sn-sc 0.018))
+                  (let [stm-s1   (PdeGrid.sum-channel
+                                   (PdeAtmosGrid.pgrid (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &sn-sc) avi-sn)))
+                                   2)
+                        w-m1     @(Vector3.x &(PdeParcelGrid.channel-masses
+                                                (FluidParcel.grid (Array.unsafe-nth (GeodeScene.fluids &sn-sc)
+                                                                                    (- (Array.length (GeodeScene.fluids &sn-sc)) 1)))))
+                        nsh-s1   (Array.length (GeodeScene.shards &sn-sc))
+                        ice-cnt  0
+                        pool-sn  (GeodeScene.ring-pool &sn-sc)]
+                    (do
+                      (for [di nsh-s0 nsh-s1]
+                        (let [dbid @(BlasRigidBody.blas-id (DynBody.body (Array.unsafe-nth (GeodeScene.shards &sn-sc) di)))
+                              rw-c (PyramidBlas64.get-u32 (Array.unsafe-nth (GeodeScene.blas-list &sn-sc) dbid) pool-sn 32 32 32)]
+                          (when (= (BlasVoxel.mat rw-c) TMV_MAT_ICE)
+                            (set! ice-cnt (+ ice-cnt 1)))))
+                      (set! state (Test.assert-true &state
+                        (and ok-sn
+                             (and (< stm-s1 (* 0.80 stm-s0))
+                                  (and (< w-m1 (- w-m0 1.5))
+                                       (>= ice-cnt 2))))
+                        "Snowstorm Frezon+Steam cloud desublimates H2O snow AND freezes liquid Water (<268 K) into multiple 6-DOF Glacial Ice (mat 19) shards!"))))))))
+
+          ;; 28C. `917 kg/m^3` Glacial Ice (`mat 19`) Archimedes Buoyancy on `1000 kg/m^3` Water + `Hold H` Melting -> `282 K` Water (`0` Magma)!
+          (let [ml-sc  (GeodeScene.build)
+                s-1m   (InfiniteScale.from-meters 1.0)
+                pmac   @(GeodeScene.pock-macro &ml-sc)
+                z3     (Vector3.init 0.0 0.0 0.0)
+                p-pool (Vector3.init 29.8 0.0 0.0)
+                p-ice  (Vector3.init 30.2 0.0 0.0)
+                bgrid  (PdeParcelGrid.new)
+                ok-ib  (GeodeScene.spawn-glacial-iceberg-shard! &ml-sc pmac &p-ice &z3 0.28)
+                ib-idx (- (Array.length (GeodeScene.shards &ml-sc)) 1)
+                ib-m   @(BlasRigidBody.mass (DynBody.body (Array.unsafe-nth (GeodeScene.shards &ml-sc) ib-idx)))]
+            (do
+              ;; Stationary ocean pool resting on the `+X` outer Geode basalt shell (`x ~ 27.5 m`, radial gravity `-X`),
+              ;; submerging the `917 kg/m^3` Glacial Iceberg at `x = 30.2 m` -> Archimedes buoyancy lifts it outward (`+X`)!
+              (PdeParcelGrid.stamp-sphere! &bgrid 16.0 16.0 16.0 10.5 PDE_PARCEL_WATER 300.0 &z3)
+              (ignore (GeodeScene.spawn-fluid-parcel-from-grid! &ml-sc pmac &p-pool &z3 0.32 bgrid))
+              (TmblasWorld.propagate-fields! (GeodeScene.world &ml-sc))
+              (for [bf 0 12]
+                (GeodeScene.step-orbits! &ml-sc 0.016))
+              (let [vx-ice @(Vector3.x (BlasRigidBody.vel (DynBody.body (Array.unsafe-nth (GeodeScene.shards &ml-sc) ib-idx))))
+                    ;; Stamp a Glacial Ice patch onto the solid `-Y` Geode wall and melt it with `heat-beam-ray!`!
+                    ro-ic  (InfinitePos.from-scaled-vec3 &(Vector3.init 0.0 -46.0 0.0) &s-1m)
+                    rd-ic  (Vector3.init 0.0 1.0 0.0)
+                    nf-m0  (Array.length (GeodeScene.fluids &ml-sc))
+                    ok-st  (GeodeScene.sculpt-ray! &ml-sc &ro-ic &rd-ic &s-1m false TMV_MAT_ICE 4.8)
+                    ok-hb  (GeodeScene.heat-beam-ray! &ml-sc &ro-ic &rd-ic &s-1m 3.2)
+                    nf-m1  (Array.length (GeodeScene.fluids &ml-sc))
+                    cm-mlt (if (> nf-m1 nf-m0)
+                             (PdeParcelGrid.channel-masses
+                               (FluidParcel.grid (Array.unsafe-nth (GeodeScene.fluids &ml-sc) (- nf-m1 1))))
+                             (Vector3.init 0.0 999.0 0.0))]
+                (set! state (Test.assert-true &state
+                  (and ok-ib
+                       (and (> ib-m 1.0)
+                            (and (> vx-ice 0.01)
+                                 (and ok-st
+                                      (and ok-hb
+                                           (and (> nf-m1 nf-m0)
+                                                (and (> @(Vector3.x &cm-mlt) 0.5)
+                                                     (= @(Vector3.y &cm-mlt) 0.0))))))))
+                  "917 kg/m^3 Glacial Ice floats upward in 1000 kg/m^3 Water via Archimedes buoyancy, and melting Glacial Ice spawns pure Liquid Water with 0.0 Magma!")))))))
+    state))
+
+(defn main []
+  (let [s0 (Test.State.init 0 0)
+        s1 (run-verify-part1 s0)
+        s2 (run-verify-part2 s1)
+        s3 (run-verify-part3 s2)
+        s4 (run-verify-part4 s3)]
+    (do
+      (Test.print-test-results &s4)
+      (if (> @(Test.State.failed &s4) 0) 1 0))))

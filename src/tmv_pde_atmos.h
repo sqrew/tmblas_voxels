@@ -10,8 +10,8 @@
  *   Ideal-gas pressure `P = rho * R_GAS * temp` is derived 100% inline from
  *   `PdeGrid` channel `0` (`rho`, mol/m^3) and channel `4` (`temp`, K)!
  *
- * `TmvAtmosPde` 11-Channel Layout in `PdeGrid` (`32^3`, `bdim = 8`):
- *   ch  0: `rho`     — Total molar density `mol/m^3` (`N2 + O2 + Steam + Plasma + CO2 + Tritium`)
+ * `TmvAtmosPde` 12-Channel Layout in `PdeGrid` (`32^3`, `bdim = 8`):
+ *   ch  0: `rho`     — Total molar density `mol/m^3` (`N2 + O2 + Steam + Plasma + CO2 + Tritium + Frezon`)
  *   ch  1: `o2`      — `O2` molar density `mol/m^3` (`>= 0`)
  *   ch  2: `steam`   — Conserved `H2O` Water Vapor molar density `mol/m^3` (`>= 0`)
  *   ch  3: `plasma`  — `SS13 Purple Plasma` molar density `mol/m^3` (`>= 0`)
@@ -22,6 +22,7 @@
  *   ch  8: `soot`    — Pyrogenic carbon soot aerosol concentration (`>= 0`)
  *   ch  9: `co2`     — `CO2` molar density `mol/m^3` (`>= 0`, combustion exhaust & fire suppressant)
  *   ch 10: `tritium` — `SS13 Tritium` hyper-fuel molar density `mol/m^3` (`>= 0`)
+ *   ch 11: `frezon`  — `SS13 Frezon` endothermic cryo gas molar density `mol/m^3` (`>= 0`)
  * ============================================================================ */
 
 #include <math.h>
@@ -38,7 +39,7 @@
 #define TMV_PATM_R_GAS   8.3144626f
 #define TMV_PATM_GAMMA   1.40f
 #define TMV_PATM_MAX_DYN 64
-#define TMV_PATM_NCH     11u
+#define TMV_PATM_NCH     12u
 #define TMV_PATM_STRIDE  (TMV_PATM_NCH * 64u)
 
 /* Unified 3-Phase `BlasVoxel` Gas Material Palette (`phase == 2u` in bits `28..29`) */
@@ -50,6 +51,7 @@
 #define TMV_MAT_GAS_SMOKE_STEAM 16u
 #define TMV_MAT_GAS_CO2         17u
 #define TMV_MAT_GAS_TRITIUM     18u
+#define TMV_MAT_GAS_FREZON      23u
 
 static inline int tmv_patm_idx(int x, int y, int z) {
     return ((z << 5) | y) << 5 | x;
@@ -63,6 +65,7 @@ static inline float tmv_patm_spec_mass(int s) {
         case 3:  return (3.0f * 0.0280134f - 2.0f * 0.0319988f); /* Stoichiometric Plasma */
         case 4:  return 0.0440095f; /* CO2 */
         case 5:  return 0.0060321f; /* Tritium (^3H_2) */
+        case 7:  return 0.0520240f; /* SS13 Frezon cryo gas */
         default: return 0.0280134f;
     }
 }
@@ -110,13 +113,15 @@ static inline float tmv_patm_eval_mass_rho(
     float cpl  = fmaxf(0.0f, tmv_patm_read_ch(dir, headers, src_f, fold_pal, 3,  vx, vy, vz));
     float cco2 = fmaxf(0.0f, tmv_patm_read_ch(dir, headers, src_f, fold_pal, 9,  vx, vy, vz));
     float ctr  = fmaxf(0.0f, tmv_patm_read_ch(dir, headers, src_f, fold_pal, 10, vx, vy, vz));
-    float cn2  = fmaxf(0.0f, rho - (co2 + cst + cpl + cco2 + ctr));
+    float cfrz = fmaxf(0.0f, tmv_patm_read_ch(dir, headers, src_f, fold_pal, 11, vx, vy, vz));
+    float cn2  = fmaxf(0.0f, rho - (co2 + cst + cpl + cco2 + ctr + cfrz));
     return tmv_patm_spec_mass(0) * cn2
          + tmv_patm_spec_mass(1) * co2
          + tmv_patm_spec_mass(2) * cst
          + tmv_patm_spec_mass(3) * cpl
          + tmv_patm_spec_mass(4) * cco2
-         + tmv_patm_spec_mass(5) * ctr;
+         + tmv_patm_spec_mass(5) * ctr
+         + tmv_patm_spec_mass(7) * cfrz;
 }
 
 /* Extract `64`-bit `(lo32, hi32)` solid mask + uniform fold material + breach-adjacent-to-gas wake flag
@@ -321,6 +326,7 @@ static inline void tmv_patm_post_step_c(
                             buf_f[sb + 8u  * 64u] *= rim_k;
                             buf_f[sb + 9u  * 64u] *= rim_k;
                             buf_f[sb + 10u * 64u] *= rim_k;
+                            buf_f[sb + 11u * 64u] *= rim_k;
                         } else {
                             float rx = ((float)vx + 0.5f) - 16.0f;
                             float ry = ((float)vy + 0.5f) - 16.0f;
@@ -339,6 +345,7 @@ static inline void tmv_patm_post_step_c(
                                     buf_f[sb + 8u  * 64u] *= sp;
                                     buf_f[sb + 9u  * 64u] *= sp;
                                     buf_f[sb + 10u * 64u] *= sp;
+                                    buf_f[sb + 11u * 64u] *= sp;
                                 }
                             }
                         }
@@ -354,6 +361,7 @@ static inline void tmv_patm_post_step_c(
                                 buf_f[sb + 8u  * 64u] *= vd;
                                 buf_f[sb + 9u  * 64u] *= vd;
                                 buf_f[sb + 10u * 64u] *= vd;
+                                buf_f[sb + 11u * 64u] *= vd;
                                 if (buf_f[sb + 4u * 64u] > 295.0f) {
                                     buf_f[sb + 4u * 64u] = 295.0f + (buf_f[sb + 4u * 64u] - 295.0f) * 0.992f;
                                 }
@@ -383,9 +391,11 @@ static inline void tmv_patm_post_step_c(
                     buf_f[sb + 8u  * 64u] = fminf(5000.0f, fmaxf(0.0f, isfinite(buf_f[sb + 8u  * 64u]) ? buf_f[sb + 8u  * 64u] : 0.0f));
                     buf_f[sb + 9u  * 64u] = fminf(rho, fmaxf(0.0f, isfinite(buf_f[sb + 9u  * 64u]) ? buf_f[sb + 9u  * 64u] : 0.0f));
                     buf_f[sb + 10u * 64u] = fminf(rho, fmaxf(0.0f, isfinite(buf_f[sb + 10u * 64u]) ? buf_f[sb + 10u * 64u] : 0.0f));
-                    float co2 = buf_f[sb + 1u  * 64u];
-                    float cpl = buf_f[sb + 3u  * 64u];
-                    float ctr = buf_f[sb + 10u * 64u];
+                    buf_f[sb + 11u * 64u] = fminf(rho, fmaxf(0.0f, isfinite(buf_f[sb + 11u * 64u]) ? buf_f[sb + 11u * 64u] : 0.0f));
+                    float co2  = buf_f[sb + 1u  * 64u];
+                    float cpl  = buf_f[sb + 3u  * 64u];
+                    float ctr  = buf_f[sb + 10u * 64u];
+                    float cfrz = buf_f[sb + 11u * 64u];
 
                     float p_pa  = rho * TMV_PATM_R_GAS * tk;
                     float p_kpa = 0.001f * p_pa;
@@ -396,7 +406,8 @@ static inline void tmv_patm_post_step_c(
                     if (tk > max_tk)      max_tk   = tk;
                     if (spd > max_spd)    max_spd  = spd;
                     if ((tk > 535.0f && cpl > 0.02f && co2 > 0.02f) ||
-                        (tk > 1080.0f && ctr > 0.01f && co2 > 0.01f)) active_fire = 1;
+                        (tk > 1080.0f && ctr > 0.01f && co2 > 0.01f) ||
+                        (tk > 82.0f && cfrz > 0.02f && (rho - cpl - ctr - cfrz) > 0.02f)) active_fire = 1;
 
                     if (p_pa > 10.0f && vx >= 1 && vx <= 30 && vy >= 1 && vy <= 30 && vz >= 1 && vz <= 30) {
                         int id_me = tmv_patm_idx(vx, vy, vz);
@@ -451,7 +462,7 @@ static inline void tmv_patm_post_step_c(
             if ((pay & CPDE_FOLD_TAG_MASK) != CPDE_STATE_FOLD_TAG) continue;
             const float* fp = &fold_pal[(size_t)(pay & 0x3Fu) * TMV_PATM_NCH];
             float rho = fp[0], co2 = fp[1], cpl = fp[3], tk = fp[4];
-            float ux  = fp[5], uy  = fp[6], uz  = fp[7], ctr = fp[10];
+            float ux  = fp[5], uy  = fp[6], uz  = fp[7], ctr = fp[10], cfrz = fp[11];
             if (!isfinite(rho) || rho <= 8.0e-3f || !isfinite(tk)) continue;
             float p_pa  = rho * TMV_PATM_R_GAS * tk;
             float p_kpa = 0.001f * p_pa;
@@ -461,7 +472,8 @@ static inline void tmv_patm_post_step_c(
             if (tk > max_tk)      max_tk   = tk;
             if (spd > max_spd)    max_spd  = spd;
             if ((tk > 535.0f && cpl > 0.02f && co2 > 0.02f) ||
-                (tk > 1080.0f && ctr > 0.01f && co2 > 0.01f)) active_fire = 1;
+                (tk > 1080.0f && ctr > 0.01f && co2 > 0.01f) ||
+                (tk > 82.0f && cfrz > 0.02f && (rho - cpl - ctr - cfrz) > 0.02f)) active_fire = 1;
         }
     }
 
@@ -738,7 +750,7 @@ static inline int tmv_patm_impart_swept_wake_c(
     p0x /= p0l; p0y /= p0l; p0z /= p0l;
 
     /* Pass 1: Read-only scan measuring core gas/soot to evacuate & open bow/shear collar capacity (100% mole conservation!) */
-    float rem_rho = 0.0f, rem_o2 = 0.0f, rem_st = 0.0f, rem_pl = 0.0f, rem_soot = 0.0f, rem_co2 = 0.0f, rem_tr = 0.0f, rem_enth = 0.0f;
+    float rem_rho = 0.0f, rem_o2 = 0.0f, rem_st = 0.0f, rem_pl = 0.0f, rem_soot = 0.0f, rem_co2 = 0.0f, rem_tr = 0.0f, rem_frz = 0.0f, rem_enth = 0.0f;
     float sum_w_col = 0.0f;
     float max_core_pkpa = 0.0f, max_core_tk = 0.0f, max_core_soot = 0.0f, max_core_vapor = 0.0f;
     int   touched_gas = 0;
@@ -804,7 +816,8 @@ static inline int tmv_patm_impart_swept_wake_c(
                         rem_soot    += buf_f[sb + 8u  * 64u] * w_soot;
                         rem_co2     += buf_f[sb + 9u  * 64u] * w_c;
                         rem_tr      += buf_f[sb + 10u * 64u] * w_soot;
-                        rem_enth    += dr * fmaxf(260.0f, tk);
+                        rem_frz     += buf_f[sb + 11u * 64u] * w_soot;
+                        rem_enth    += dr * fmaxf(65.0f, tk);
                     }
                 } else if (!is_own_solid && !hdr_sol) {
                     float s_par = ((px - (float)c1x) * vhx + (py - (float)c1y) * vhy + (pz - (float)c1z) * vhz) * inv_cs;
@@ -883,9 +896,12 @@ static inline int tmv_patm_impart_swept_wake_c(
                         buf_f[sb + 8u  * 64u] *= keep_s;
                         buf_f[sb + 9u  * 64u] *= keep;
                         buf_f[sb + 10u * 64u] *= keep_s;
+                        buf_f[sb + 11u * 64u] *= keep_s;
                         /* Quench trace gas inside core wake toward 245 K so core is optically clear with 0.000% mole loss! */
                         float tk0 = buf_f[sb + 4u * 64u];
-                        buf_f[sb + 4u * 64u] = 245.0f + fmaxf(0.0f, tk0 - 245.0f) * (1.0f - 0.92f * w_c);
+                        if (tk0 > 245.0f) {
+                            buf_f[sb + 4u * 64u] = 245.0f + (tk0 - 245.0f) * (1.0f - 0.92f * w_c);
+                        }
                     } else if (!is_own_solid && !hdr_sol && d_c < r_outer) {
                         float u_sh   = (d_c - r_core) / (r_outer - r_core);
                         float w_rad  = 4.0f * u_sh * (1.0f - u_sh);
@@ -912,6 +928,7 @@ static inline int tmv_patm_impart_swept_wake_c(
                         buf_f[sb + 8u  * 64u] = fminf(5000.0f, fmaxf(0.0f, buf_f[sb + 8u  * 64u] + rem_soot * frac));
                         buf_f[sb + 9u  * 64u] = fminf(r_new, fmaxf(0.0f, buf_f[sb + 9u  * 64u] + rem_co2  * frac));
                         buf_f[sb + 10u * 64u] = fminf(r_new, fmaxf(0.0f, buf_f[sb + 10u * 64u] + rem_tr   * frac));
+                        buf_f[sb + 11u * 64u] = fminf(r_new, fmaxf(0.0f, buf_f[sb + 11u * 64u] + rem_frz  * frac));
                         buf_f[sb + 4u  * 64u] = t_mix;
                     }
                 }
@@ -1231,7 +1248,7 @@ static inline int tmv_patm_impart_vortex_ring_c(
     const float seg2 = sx * sx + sy * sy + sz * sz;
 
     /* Pass 1: Measure central jet bore gas to evacuate & open 3D toroidal vortex-tube capacity */
-    float rem_rho = 0.0f, rem_o2 = 0.0f, rem_st = 0.0f, rem_pl = 0.0f, rem_soot = 0.0f, rem_co2 = 0.0f, rem_tr = 0.0f, rem_enth = 0.0f;
+    float rem_rho = 0.0f, rem_o2 = 0.0f, rem_st = 0.0f, rem_pl = 0.0f, rem_soot = 0.0f, rem_co2 = 0.0f, rem_tr = 0.0f, rem_frz = 0.0f, rem_enth = 0.0f;
     float sum_w_tor = 0.0f;
     float max_pkpa = 0.0f, max_tk = 0.0f, max_soot = 0.0f, max_vap = 0.0f, max_pl_frac = 0.0f;
     int   touched_gas = 0;
@@ -1301,7 +1318,8 @@ static inline int tmv_patm_impart_vortex_ring_c(
                         rem_soot += buf_f[sb + 8u  * 64u] * w_soot;
                         rem_co2  += buf_f[sb + 9u  * 64u] * w_c;
                         rem_tr   += buf_f[sb + 10u * 64u] * w_soot;
-                        rem_enth += dr * fmaxf(260.0f, tk);
+                        rem_frz  += buf_f[sb + 11u * 64u] * w_soot;
+                        rem_enth += dr * fmaxf(65.0f, tk);
                     }
                 } else {
                     /* Weight around the 3D toroidal ring circle `(r_perp == r_tor_c, s_par_c1 == 0)` */
@@ -1384,8 +1402,11 @@ static inline int tmv_patm_impart_vortex_ring_c(
                         buf_f[sb + 8u  * 64u] *= keep_s;
                         buf_f[sb + 9u  * 64u] *= keep;
                         buf_f[sb + 10u * 64u] *= keep_s;
+                        buf_f[sb + 11u * 64u] *= keep_s;
                         const float tk0 = buf_f[sb + 4u * 64u];
-                        buf_f[sb + 4u * 64u] = 250.0f + fmaxf(0.0f, tk0 - 250.0f) * (1.0f - 0.90f * w_c);
+                        if (tk0 > 250.0f) {
+                            buf_f[sb + 4u * 64u] = 250.0f + (tk0 - 250.0f) * (1.0f - 0.90f * w_c);
+                        }
                     } else {
                         const float dx1 = (px - (float)c1x) * inv_cs;
                         const float dy1 = (py - (float)c1y) * inv_cs;
@@ -1412,6 +1433,7 @@ static inline int tmv_patm_impart_vortex_ring_c(
                             buf_f[sb + 8u  * 64u] = fminf(5000.0f, fmaxf(0.0f, buf_f[sb + 8u  * 64u] + rem_soot * frac));
                             buf_f[sb + 9u  * 64u] = fminf(r_new, fmaxf(0.0f, buf_f[sb + 9u  * 64u] + rem_co2  * frac));
                             buf_f[sb + 10u * 64u] = fminf(r_new, fmaxf(0.0f, buf_f[sb + 10u * 64u] + rem_tr   * frac));
+                            buf_f[sb + 11u * 64u] = fminf(r_new, fmaxf(0.0f, buf_f[sb + 11u * 64u] + rem_frz  * frac));
                             buf_f[sb + 4u  * 64u] = t_mix;
                             const uint32_t msk = 1u << (uint32_t)(bit & 31);
                             const int woff = bit >> 5;
@@ -1639,7 +1661,7 @@ static inline uint32_t tmv_patm_encode_temp_q7(float t_kel) {
 static inline uint32_t tmv_patm_pack_gas_voxel_word(
     float p_kpa, float t_kel,
     float soot_v, float vap_v, float arc_v,
-    float c_pl, float o2_f, float co2_f, float c_tr, bool has_rho
+    float c_pl, float o2_f, float co2_f, float c_tr, float c_frz, bool has_rho
 ) {
     float pk   = tmv_patm_san_f32(p_kpa,  0.0f, 65000.0f);
     float tk   = tmv_patm_san_f32(t_kel,  0.0f, 65000.0f);
@@ -1650,6 +1672,7 @@ static inline uint32_t tmv_patm_pack_gas_voxel_word(
     float o2   = tmv_patm_san_f32(o2_f,   0.0f, 1.0f);
     float co2f = tmv_patm_san_f32(co2_f,  0.0f, 1.0f);
     float tr   = tmv_patm_san_f32(c_tr,   0.0f, 5000.0f);
+    float frz  = tmv_patm_san_f32(c_frz,  0.0f, 5000.0f);
 
     if (!has_rho && av <= 0.012f) return 0u;
     uint32_t tq = tmv_patm_encode_temp_q7(tk);
@@ -1665,17 +1688,24 @@ static inline uint32_t tmv_patm_pack_gas_voxel_word(
         uint32_t q8 = (uint32_t)s4 | ((uint32_t)p4 << 4u);
         return TMV_MAT_GAS_ARC | (q8 << 8u) | (tq << 16u) | ((uint32_t)fq << 23u) | ph_bits;
     }
-    if (tr > 0.03f && tr * 0.45f >= sv && tr * 0.45f >= vv && tr >= pl * 0.55f) {
+    if (tr > 0.03f && tr * 0.45f >= sv && tr * 0.45f >= vv && tr >= pl * 0.55f && tr >= frz * 0.55f) {
         int fq = (int)roundf(fminf(1.0f, tr * (1.0f / 4.5f)) * 31.0f);
         if (fq < 1) fq = 1; if (fq > 31) fq = 31;
         uint32_t q8 = tmv_patm_encode_pkpa_q8(pk);
         return TMV_MAT_GAS_TRITIUM | (q8 << 8u) | (tq << 16u) | ((uint32_t)fq << 23u) | ph_bits;
     }
-    if (pl > 0.03f && pl * 0.35f >= sv && pl * 0.35f >= vv) {
+    if (pl > 0.03f && pl * 0.35f >= sv && pl * 0.35f >= vv && pl >= frz * 0.55f) {
         int fq = (int)roundf(fminf(1.0f, pl * (1.0f / 4.5f)) * 31.0f);
         if (fq < 1) fq = 1; if (fq > 31) fq = 31;
         uint32_t q8 = tmv_patm_encode_pkpa_q8(pk);
         return TMV_MAT_GAS_PLASMA | (q8 << 8u) | (tq << 16u) | ((uint32_t)fq << 23u) | ph_bits;
+    }
+    if (frz > 0.025f && frz * 0.55f >= sv) {
+        float f_str = fminf(1.0f, frz * (1.0f / 3.8f) + vv * 0.45f);
+        int fq = (int)roundf(f_str * 31.0f);
+        if (fq < 1) fq = 1; if (fq > 31) fq = 31;
+        uint32_t q8 = tmv_patm_encode_pkpa_q8(pk);
+        return TMV_MAT_GAS_FREZON | (q8 << 8u) | (tq << 16u) | ((uint32_t)fq << 23u) | ph_bits;
     }
     if (sv > 0.025f && vv > 0.025f) {
         int sq = (int)roundf(fminf(1.0f, sv * (1.0f / 2.55f)) * 5.0f);
@@ -1729,11 +1759,12 @@ static inline uint32_t tmv_patm_eval_state_fold_word_c(const float* fold_pal, in
     float soot_c = tmv_patm_san_f32(fp[8],  0.0f, 5000.0f);
     float c_co2  = tmv_patm_san_f32(fp[9],  0.0f, 5000.0f);
     float c_tr   = tmv_patm_san_f32(fp[10], 0.0f, 5000.0f);
+    float c_frz  = tmv_patm_san_f32(fp[11], 0.0f, 5000.0f);
     float o2_f   = fminf(1.0f, fmaxf(0.0f, c_o2  / (rho + 1.0e-9f)));
     float co2_f  = fminf(1.0f, fmaxf(0.0f, c_co2 / (rho + 1.0e-9f)));
     float soot_v = (soot_c > 0.004f) ? (0.042f * soot_c + 0.34f * sqrtf(soot_c)) : 0.0f;
     float vap_v  = (vap_c  > 0.004f) ? (0.032f * vap_c  + 0.28f * sqrtf(vap_c))  : 0.0f;
-    if (soot_c <= 0.01f * rho && c_co2 <= 0.22f * rho && c_tr <= 0.03f && c_pl <= 0.03f && t_kel < 318.0f) {
+    if (soot_c <= 0.01f * rho && c_co2 <= 0.22f * rho && c_tr <= 0.03f && c_pl <= 0.03f && c_frz <= 0.025f && t_kel < 318.0f) {
         float ux  = tmv_patm_san_f32(fp[5], -355.0f, 355.0f);
         float uy  = tmv_patm_san_f32(fp[6], -355.0f, 355.0f);
         float uz  = tmv_patm_san_f32(fp[7], -355.0f, 355.0f);
@@ -1745,7 +1776,7 @@ static inline uint32_t tmv_patm_eval_state_fold_word_c(const float* fold_pal, in
             vap_v += 1.35f * v_fac * p_nucl;
         }
     }
-    return tmv_patm_pack_gas_voxel_word(p_kpa, t_kel, soot_v, vap_v, 0.0f, c_pl, o2_f, co2_f, c_tr, true);
+    return tmv_patm_pack_gas_voxel_word(p_kpa, t_kel, soot_v, vap_v, 0.0f, c_pl, o2_f, co2_f, c_tr, c_frz, true);
 }
 
 static inline uint32_t tmv_patm_eval_cell_gas_word(
@@ -1754,12 +1785,12 @@ static inline uint32_t tmv_patm_eval_cell_gas_word(
     int vx, int vy, int vz,
     bool* out_is_sol, float* out_pkpa, float* out_tkel,
     float* out_soot, float* out_vap, float* out_arc, float* out_cpl, float* out_o2f,
-    float* out_co2f, float* out_ctr
+    float* out_co2f, float* out_ctr, float* out_cfrz
 ) {
     *out_is_sol = false;
     *out_pkpa = 0.0f; *out_tkel = 0.0f;
     *out_soot = 0.0f; *out_vap  = 0.0f; *out_arc = 0.0f;
-    *out_cpl  = 0.0f; *out_o2f  = 0.0f; *out_co2f = 0.0f; *out_ctr = 0.0f;
+    *out_cpl  = 0.0f; *out_o2f  = 0.0f; *out_co2f = 0.0f; *out_ctr = 0.0f; *out_cfrz = 0.0f;
     if (vx < 0 || vx > 31 || vy < 0 || vy > 31 || vz < 0 || vz > 31) return 0u;
 
     int id = tmv_patm_idx(vx, vy, vz);
@@ -1771,7 +1802,7 @@ static inline uint32_t tmv_patm_eval_cell_gas_word(
     if (sl == 0u) {
         if (arc_v > 0.012f) {
             *out_tkel = 3200.0f; *out_arc = arc_v;
-            return tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_v, 0.0f, 0.0f, 0.0f, 0.0f, false);
+            return tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_v, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false);
         }
         return 0u;
     }
@@ -1781,7 +1812,7 @@ static inline uint32_t tmv_patm_eval_cell_gas_word(
             *out_is_sol = true;
             if (arc_v > 0.012f) {
                 *out_tkel = 3200.0f; *out_arc = arc_v;
-                return tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_v, 0.0f, 0.0f, 0.0f, 0.0f, false);
+                return tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_v, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false);
             }
             return 0u;
         }
@@ -1794,7 +1825,7 @@ static inline uint32_t tmv_patm_eval_cell_gas_word(
             if (!has_r && arc_v <= 0.012f) return 0u;
             if (!has_r) {
                 *out_tkel = 3200.0f; *out_arc = arc_v;
-                return tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_v, 0.0f, 0.0f, 0.0f, 0.0f, false);
+                return tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_v, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false);
             }
             float p_kpa  = tmv_patm_san_f32(0.001f * p_pa, 0.0f, 65000.0f);
             float c_o2   = tmv_patm_san_f32(fp[1],  0.0f, 5000.0f);
@@ -1803,18 +1834,19 @@ static inline uint32_t tmv_patm_eval_cell_gas_word(
             float soot_c = tmv_patm_san_f32(fp[8],  0.0f, 5000.0f);
             float c_co2  = tmv_patm_san_f32(fp[9],  0.0f, 5000.0f);
             float c_tr   = tmv_patm_san_f32(fp[10], 0.0f, 5000.0f);
+            float c_frz  = tmv_patm_san_f32(fp[11], 0.0f, 5000.0f);
             float o2_f   = fminf(1.0f, fmaxf(0.0f, c_o2  / (rho + 1.0e-9f)));
             float co2_f  = fminf(1.0f, fmaxf(0.0f, c_co2 / (rho + 1.0e-9f)));
             float soot_v = (soot_c > 0.004f) ? (0.042f * soot_c + 0.34f * sqrtf(soot_c)) : 0.0f;
             float vap_v  = (vap_c  > 0.004f) ? (0.032f * vap_c  + 0.28f * sqrtf(vap_c))  : 0.0f;
             *out_pkpa = p_kpa; *out_tkel = t_kel;
             *out_soot = soot_v; *out_vap = vap_v; *out_arc = arc_v;
-            *out_cpl  = c_pl;   *out_o2f = o2_f;  *out_co2f = co2_f; *out_ctr = c_tr;
-            return tmv_patm_pack_gas_voxel_word(p_kpa, t_kel, soot_v, vap_v, arc_v, c_pl, o2_f, co2_f, c_tr, true);
+            *out_cpl  = c_pl;   *out_o2f = o2_f;  *out_co2f = co2_f; *out_ctr = c_tr; *out_cfrz = c_frz;
+            return tmv_patm_pack_gas_voxel_word(p_kpa, t_kel, soot_v, vap_v, arc_v, c_pl, o2_f, co2_f, c_tr, c_frz, true);
         }
         if (arc_v > 0.012f) {
             *out_tkel = 3200.0f; *out_arc = arc_v;
-            return tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_v, 0.0f, 0.0f, 0.0f, 0.0f, false);
+            return tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_v, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false);
         }
         return 0u;
     }
@@ -1824,7 +1856,7 @@ static inline uint32_t tmv_patm_eval_cell_gas_word(
         *out_is_sol = true;
         if (arc_v > 0.012f) {
             *out_tkel = 3200.0f; *out_arc = arc_v;
-            return tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_v, 0.0f, 0.0f, 0.0f, 0.0f, false);
+            return tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_v, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false);
         }
         return 0u;
     }
@@ -1837,7 +1869,7 @@ static inline uint32_t tmv_patm_eval_cell_gas_word(
     if (!has_r && arc_v <= 0.012f) return 0u;
     if (!has_r) {
         *out_tkel = 3200.0f; *out_arc = arc_v;
-        return tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_v, 0.0f, 0.0f, 0.0f, 0.0f, false);
+        return tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_v, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false);
     }
 
     float p_kpa  = tmv_patm_san_f32(0.001f * p_pa, 0.0f, 65000.0f);
@@ -1848,13 +1880,14 @@ static inline uint32_t tmv_patm_eval_cell_gas_word(
     float soot_c = tmv_patm_san_f32(src_f[sb + 8u  * 64u], 0.0f, 5000.0f);
     float c_co2  = tmv_patm_san_f32(src_f[sb + 9u  * 64u], 0.0f, 5000.0f);
     float c_tr   = tmv_patm_san_f32(src_f[sb + 10u * 64u], 0.0f, 5000.0f);
+    float c_frz  = tmv_patm_san_f32(src_f[sb + 11u * 64u], 0.0f, 5000.0f);
     float o2_f   = fminf(1.0f, fmaxf(0.0f, c_o2  / (rho + 1.0e-9f)));
     float co2_f  = fminf(1.0f, fmaxf(0.0f, c_co2 / (rho + 1.0e-9f)));
 
     float soot_v = (soot_c > 0.004f) ? (0.042f * soot_c + 0.34f * sqrtf(soot_c)) : 0.0f;
     float vap_v  = (vap_c  > 0.004f) ? (0.032f * vap_c  + 0.28f * sqrtf(vap_c))  : 0.0f;
 
-    if (soot_c <= 0.01f * rho && c_co2 <= 0.22f * rho && c_tr <= 0.03f && c_pl <= 0.03f && t_kel < 318.0f) {
+    if (soot_c <= 0.01f * rho && c_co2 <= 0.22f * rho && c_tr <= 0.03f && c_pl <= 0.03f && c_frz <= 0.025f && t_kel < 318.0f) {
         float ux  = tmv_patm_san_f32(src_f[sb + 5u * 64u], -355.0f, 355.0f);
         float uy  = tmv_patm_san_f32(src_f[sb + 6u * 64u], -355.0f, 355.0f);
         float uz  = tmv_patm_san_f32(src_f[sb + 7u * 64u], -355.0f, 355.0f);
@@ -1869,8 +1902,8 @@ static inline uint32_t tmv_patm_eval_cell_gas_word(
 
     *out_pkpa = p_kpa; *out_tkel = t_kel;
     *out_soot = soot_v; *out_vap = vap_v; *out_arc = arc_v;
-    *out_cpl  = c_pl;   *out_o2f = o2_f;  *out_co2f = co2_f; *out_ctr = c_tr;
-    return tmv_patm_pack_gas_voxel_word(p_kpa, t_kel, soot_v, vap_v, arc_v, c_pl, o2_f, co2_f, c_tr, true);
+    *out_cpl  = c_pl;   *out_o2f = o2_f;  *out_co2f = co2_f; *out_ctr = c_tr; *out_cfrz = c_frz;
+    return tmv_patm_pack_gas_voxel_word(p_kpa, t_kel, soot_v, vap_v, arc_v, c_pl, o2_f, co2_f, c_tr, c_frz, true);
 }
 
 /* Synthesize `32^3` `phase == 2u` `BlasVoxel` cells (`0u` in vacuum / interior solid) with 1-cell solid-wall boundary dilation! */
@@ -1909,10 +1942,10 @@ static inline void tmv_patm_pack_blas_cells_c(
                 for (int lx = 0; lx < 4; lx++) {
                     int vx = bx * 4 + lx;
                     int id = tmv_patm_idx(vx, vy, vz);
-                    bool is_sol; float pk, tk, sv, vv, av, pl, o2, co2f, ctr;
+                    bool is_sol; float pk, tk, sv, vv, av, pl, o2, co2f, ctr, cfrz;
                     uint32_t w = tmv_patm_eval_cell_gas_word(
                         dir, headers, src_f, fold_pal, arc_glow32768, has_arc,
-                        vx, vy, vz, &is_sol, &pk, &tk, &sv, &vv, &av, &pl, &o2, &co2f, &ctr);
+                        vx, vy, vz, &is_sol, &pk, &tk, &sv, &vv, &av, &pl, &o2, &co2f, &ctr, &cfrz);
                     if (w != 0u) out_vox32768[id] = w;
                 }
             }
@@ -1922,7 +1955,7 @@ static inline void tmv_patm_pack_blas_cells_c(
     if (has_arc) {
         for (int id = 0; id < 32768; id++) {
             if (out_vox32768[id] == 0u && arc_glow32768[id] > 0.012f) {
-                out_vox32768[id] = tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_glow32768[id], 0.0f, 0.0f, 0.0f, 0.0f, false);
+                out_vox32768[id] = tmv_patm_pack_gas_voxel_word(0.0f, 3200.0f, 0.0f, 0.0f, arc_glow32768[id], 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false);
             }
         }
     }
@@ -1952,14 +1985,14 @@ static inline void tmv_patm_pack_blas_cells_c(
                         if (out_vox32768[nid] != 0u) continue;
                         if (!cpde_is_voxel_solid_global(dir, headers, 8, 2, nx, ny, nz)) continue;
 
-                        float sum_p = 0.0f, sum_t = 0.0f, sum_s = 0.0f, sum_v = 0.0f, sum_a = 0.0f, max_pl = 0.0f, sum_o2 = 0.0f, sum_co2 = 0.0f, max_tr = 0.0f;
+                        float sum_p = 0.0f, sum_t = 0.0f, sum_s = 0.0f, sum_v = 0.0f, sum_a = 0.0f, max_pl = 0.0f, sum_o2 = 0.0f, sum_co2 = 0.0f, max_tr = 0.0f, max_frz = 0.0f;
                         int cnt = 0;
                         for (int d2 = 0; d2 < 6; d2++) {
-                            bool nsol; float pk, tk, sv, vv, av, pl, o2, co2f, ctr;
+                            bool nsol; float pk, tk, sv, vv, av, pl, o2, co2f, ctr, cfrz;
                             uint32_t mw = tmv_patm_eval_cell_gas_word(
                                 dir, headers, src_f, fold_pal, arc_glow32768, has_arc,
                                 nx + dx6[d2], ny + dy6[d2], nz + dz6[d2],
-                                &nsol, &pk, &tk, &sv, &vv, &av, &pl, &o2, &co2f, &ctr);
+                                &nsol, &pk, &tk, &sv, &vv, &av, &pl, &o2, &co2f, &ctr, &cfrz);
                             if (!nsol && mw != 0u) {
                                 sum_p   += pk;
                                 sum_t   += (tk > 10.0f) ? tk : 295.0f;
@@ -1969,7 +2002,8 @@ static inline void tmv_patm_pack_blas_cells_c(
                                 if (pl > max_pl) max_pl = pl;
                                 sum_o2  += o2;
                                 sum_co2 += co2f;
-                                if (ctr > max_tr) max_tr = ctr;
+                                if (ctr > max_tr)  max_tr  = ctr;
+                                if (cfrz > max_frz) max_frz = cfrz;
                                 cnt++;
                             }
                         }
@@ -1978,7 +2012,7 @@ static inline void tmv_patm_pack_blas_cells_c(
                             out_vox32768[nid] = tmv_patm_pack_gas_voxel_word(
                                 sum_p * inv_c, sum_t * inv_c,
                                 sum_s * inv_c * 0.94f, sum_v * inv_c * 0.94f, sum_a * inv_c * 0.94f,
-                                max_pl, sum_o2 * inv_c, sum_co2 * inv_c, max_tr, (sum_p * inv_c) > 0.005f);
+                                max_pl, sum_o2 * inv_c, sum_co2 * inv_c, max_tr, max_frz, (sum_p * inv_c) > 0.005f);
                         }
                     }
                 }
@@ -2748,18 +2782,20 @@ static inline void tmv_patm_couple_hot_blas_c(
     io_stats4[3] = (double)woke;
 }
 
-/* Closed 3-Phase `H2O` Condensation Kernel (`Gas Steam ch 2 -> Cold Wall Latent Heat + Liquid Rain Condensate`):
+/* Closed 3-Phase `H2O` Condensation & Sub-Zero Snow/Ice Desublimation Kernel
+ * (`Gas Steam ch 2 -> Cold Wall Latent Heat + Liquid Rain OR Sub-270K Snow / Rime Ice`):
  *   - Chills hot humid boundary steam (`ch 2 > 0.12`) touching cold solid rock walls (`prev_solid[nid] != 0`) toward `wall_tk_def`
- *   - Evaluates Clausius-Clapeyron saturation density `rho_sat(T) = 1.25 * exp(0.0435 * (T - 298))` (`1.25 mol/m^3` at `298 K`, `32.8 mol/m^3` at `373.15 K`)
- *   - Drains supersaturated `d_cond` out of BOTH `steam` (`ch 2`) and `rho` (`ch 0`), conserving all non-condensable species (`o2, plasma, soot, co2, tritium, N2`)
+ *   - In sub-freezing cryo air (`tk < 268 K` or `frezon ch 11 > 0.04` with `tk < 285 K`), homogeneously desublimates `H2O` vapor
+ *     into mid-air snow & rime frost (`out_cond12[11] = snow_moles`)!
+ *   - Drains supersaturated `d_cond` out of BOTH `steam` (`ch 2`) and `rho` (`ch 0`), conserving all non-condensable species
  *   - Marks modified `PdeGrid` slots in `dirty_bmap16` for instant WebGPU sync and writes:
- *     `out_cond11 = [cond_moles, cx, cy, cz, wall_moles, wx, wy, wz, open_nx, open_ny, open_nz]`! */
+ *     `out_cond12 = [cond_moles, cx, cy, cz, wall_moles, wx, wy, wz, open_nx, open_ny, open_nz, snow_moles]`! */
 static inline int tmv_patm_condense_steam_c(
     const uint32_t* dir, uint32_t* headers, float* buf_f, const uint8_t* prev_solid,
-    double dt, double wall_tk_def, uint32_t* dirty_bmap16, double* out_cond11
+    double dt, double wall_tk_def, uint32_t* dirty_bmap16, double* out_cond12
 ) {
-    if (out_cond11) {
-        for (int i = 0; i < 11; i++) out_cond11[i] = 0.0;
+    if (out_cond12) {
+        for (int i = 0; i < 12; i++) out_cond12[i] = 0.0;
     }
     if (!dir || !headers || !buf_f || !prev_solid || dt <= 1.0e-5) return 0;
 
@@ -2772,6 +2808,7 @@ static inline int tmv_patm_condense_steam_c(
     double sum_cond = 0.0, sum_cx = 0.0, sum_cy = 0.0, sum_cz = 0.0;
     double sum_wmol = 0.0, sum_wx = 0.0, sum_wy = 0.0, sum_wz = 0.0;
     double sum_nx   = 0.0, sum_ny = 0.0, sum_nz = 0.0;
+    double sum_snow = 0.0;
     int    n_cells  = 0;
 
     for (int bi = 0; bi < 512; bi++) {
@@ -2801,8 +2838,9 @@ static inline int tmv_patm_condense_steam_c(
                     if (!(stm > 0.055f) || !(rho > 0.015f)) continue;
                     float tk  = buf_f[sb + 4u * 64u];
                     if (!isfinite(tk) || tk <= 1.0f) continue;
+                    float frz = fmaxf(0.0f, buf_f[sb + 11u * 64u]);
 
-                    /* Check adjacent solid ceiling/wall contacts for heterogeneous film condensation */
+                    /* Check adjacent solid ceiling/wall contacts for heterogeneous film condensation / rime frost */
                     int   n_wall = 0;
                     float wcx = 0.0f, wcy = 0.0f, wcz = 0.0f;
                     float onx = 0.0f, ony = 0.0f, onz = 0.0f;
@@ -2819,26 +2857,31 @@ static inline int tmv_patm_condense_steam_c(
                         }
                     }
 
-                    /* Heterogeneous liquid condensation requires a cold solid surface (open P~0 vacuum disperses vapor!) */
-                    if (n_wall <= 0) continue;
+                    bool is_cryo = (tk < 268.0f) || (frz > 0.04f && tk < 285.0f);
 
-                    if (tk > w_tk + 2.0f) {
-                        /* Cold ceiling rock conductively chills the boundary steam layer */
-                        float chill = fminf(0.80f, (1.85f + 0.50f * (float)n_wall) * dt_f);
-                        tk -= chill * (tk - w_tk);
-                        buf_f[sb + 4u * 64u] = tk;
-                        slot_mod = true;
+                    /* Liquid condensation requires a cold solid surface, whereas cryo snow nucleates in bulk air too! */
+                    if (!is_cryo && n_wall <= 0) continue;
+
+                    float d_cond = 0.0f;
+                    if (is_cryo) {
+                        float rho_sat = 0.004f * expf(0.055f * (fmaxf(120.0f, tk) - 273.15f));
+                        if (stm <= rho_sat + 0.008f) continue;
+                        float rate = fminf(0.88f, (3.20f + 0.45f * (float)n_wall) * dt_f);
+                        d_cond = fminf(stm, (stm - rho_sat) * rate);
+                    } else {
+                        if (tk > w_tk + 2.0f) {
+                            float chill = fminf(0.80f, (1.85f + 0.50f * (float)n_wall) * dt_f);
+                            tk -= chill * (tk - w_tk);
+                            buf_f[sb + 4u * 64u] = tk;
+                            slot_mod = true;
+                        }
+                        float t_film = 0.68f * w_tk + 0.32f * tk;
+                        if (t_film >= 373.15f) continue;
+                        float rho_sat = 0.045f * expf(0.0405f * (fmaxf(250.0f, t_film) - 298.0f));
+                        if (stm <= rho_sat + 0.012f) continue;
+                        float rate = fminf(0.82f, (2.40f + 0.40f * (float)n_wall) * dt_f);
+                        d_cond = fminf(stm, (stm - rho_sat) * rate);
                     }
-
-                    float t_film = 0.68f * w_tk + 0.32f * tk;
-                    if (t_film >= 373.15f) continue;
-
-                    /* Clausius-Clapeyron saturation density (`3.85 kPa` at `298 K`, `101.1 kPa` at `373.15 K`) */
-                    float rho_sat = 0.045f * expf(0.0405f * (fmaxf(250.0f, t_film) - 298.0f));
-                    if (stm <= rho_sat + 0.012f) continue;
-
-                    float rate   = fminf(0.82f, (2.40f + 0.40f * (float)n_wall) * dt_f);
-                    float d_cond = fminf(stm, (stm - rho_sat) * rate);
                     if (d_cond <= 0.002f) continue;
 
                     float r_rem = fmaxf(0.0f, rho - d_cond);
@@ -2847,13 +2890,13 @@ static inline int tmv_patm_condense_steam_c(
                         float soot_rem = buf_f[sb + 8u * 64u];
                         for (size_t c = 0; c < TMV_PATM_NCH; c++) buf_f[sb + c * 64u] = 0.0f;
                         if (soot_rem > 1.0e-3f) {
-                            buf_f[sb + 4u * 64u] = w_tk;
+                            buf_f[sb + 4u * 64u] = is_cryo ? 220.0f : w_tk;
                             buf_f[sb + 8u * 64u] = soot_rem;
                         }
                     } else {
                         buf_f[sb + 0u * 64u] = r_rem;
                         buf_f[sb + 2u * 64u] = s_rem;
-                        if (tk < 370.0f) {
+                        if (!is_cryo && tk < 370.0f) {
                             buf_f[sb + 4u * 64u] = fminf(371.0f, tk + 16.0f * (d_cond / fmaxf(0.35f, r_rem)));
                         }
                     }
@@ -2862,6 +2905,7 @@ static inline int tmv_patm_condense_steam_c(
 
                     double w = (double)d_cond;
                     sum_cond += w;
+                    if (is_cryo) sum_snow += w;
                     sum_cx   += w * ((double)vx + 0.5);
                     sum_cy   += w * ((double)vy + 0.5);
                     sum_cz   += w * ((double)vz + 0.5);
@@ -2884,22 +2928,23 @@ static inline int tmv_patm_condense_steam_c(
         }
     }
 
-    if (out_cond11 && sum_cond > 1.0e-7) {
+    if (out_cond12 && sum_cond > 1.0e-7) {
         double inv_c = 1.0 / sum_cond;
-        out_cond11[0] = sum_cond;
-        out_cond11[1] = sum_cx * inv_c;
-        out_cond11[2] = sum_cy * inv_c;
-        out_cond11[3] = sum_cz * inv_c;
-        out_cond11[4] = sum_wmol;
+        out_cond12[0]  = sum_cond;
+        out_cond12[1]  = sum_cx * inv_c;
+        out_cond12[2]  = sum_cy * inv_c;
+        out_cond12[3]  = sum_cz * inv_c;
+        out_cond12[4]  = sum_wmol;
         if (sum_wmol > 1.0e-7) {
             double inv_w = 1.0 / sum_wmol;
-            out_cond11[5]  = sum_wx * inv_w;
-            out_cond11[6]  = sum_wy * inv_w;
-            out_cond11[7]  = sum_wz * inv_w;
-            out_cond11[8]  = sum_nx * inv_w;
-            out_cond11[9]  = sum_ny * inv_w;
-            out_cond11[10] = sum_nz * inv_w;
+            out_cond12[5]  = sum_wx * inv_w;
+            out_cond12[6]  = sum_wy * inv_w;
+            out_cond12[7]  = sum_wz * inv_w;
+            out_cond12[8]  = sum_nx * inv_w;
+            out_cond12[9]  = sum_ny * inv_w;
+            out_cond12[10] = sum_nz * inv_w;
         }
+        out_cond12[11] = sum_snow;
     }
     return n_cells;
 }

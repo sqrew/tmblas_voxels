@@ -542,10 +542,21 @@ static inline int tmv_passive_melt_hot_blas_c(
         if ((sl & CPDE_FOLD_BIT) != 0u) {
             uint32_t fraw = sl & CPDE_PAYLOAD30;
             if (fraw == 0u || ((fraw >> 28u) & 3u) != 0u || !cblas_voxel_inside_sdf(fraw)) continue;
-            uint32_t ftq = (fraw >> 16u) & 0x7Fu;
+            uint32_t fmid = fraw & 0xFFu;
+            uint32_t ftq  = (fraw >> 16u) & 0x7Fu;
+            if (fmid == 19u) {
+                if (ftq >= 1u) {
+                    for (int bit = 0; bit < 64 && nm < max_melt; bit++) {
+                        out_melt3[nm * 3 + 0] = bx * 4 + (bit & 3);
+                        out_melt3[nm * 3 + 1] = by * 4 + ((bit >> 2) & 3);
+                        out_melt3[nm * 3 + 2] = bz * 4 + ((bit >> 4) & 3);
+                        nm++;
+                    }
+                }
+                continue;
+            }
             if (ftq < 45u) continue;
             float ftk = 300.0f + 20.0f * (float)ftq;
-            uint32_t fmid = fraw & 0xFFu;
             float ftm = (tmelt_lut256[fmid] > 350.0f) ? tmelt_lut256[fmid] : 1520.0f;
             if (ftk > ftm) {
                 for (int bit = 0; bit < 64 && nm < max_melt; bit++) {
@@ -568,10 +579,19 @@ static inline int tmv_passive_melt_hot_blas_c(
             uint32_t raw = p64[bit];
             if (raw == 0u || ((raw >> 28u) & 3u) != 0u) continue;
             if (!cblas_voxel_inside_sdf(raw)) continue;
-            uint32_t tq = (raw >> 16u) & 0x7Fu;
-            if (tq < 45u) continue; /* `< 1,200 K` fast skip */
-            float tk  = 300.0f + 20.0f * (float)tq;
             uint32_t mid = raw & 0xFFu;
+            uint32_t tq  = (raw >> 16u) & 0x7Fu;
+            if (mid == 19u) {
+                if (tq >= 1u) {
+                    out_melt3[nm * 3 + 0] = bx * 4 + (bit & 3);
+                    out_melt3[nm * 3 + 1] = by * 4 + ((bit >> 2) & 3);
+                    out_melt3[nm * 3 + 2] = bz * 4 + ((bit >> 4) & 3);
+                    nm++;
+                }
+                continue;
+            }
+            if (tq < 45u) continue; /* `< 1,200 K` fast skip for rock/metals */
+            float tk  = 300.0f + 20.0f * (float)tq;
             float tm  = (tmelt_lut256[mid] > 350.0f) ? tmelt_lut256[mid] : 1520.0f;
             if (tk > tm) {
                 out_melt3[nm * 3 + 0] = bx * 4 + (bit & 3);

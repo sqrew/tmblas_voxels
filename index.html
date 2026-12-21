@@ -149,6 +149,8 @@
     <div class="btn-grid">
       <button onclick="sendCmd(10)">B · Bonk 2 Water BLASes!</button>
       <button onclick="sendCmd(11)">M · Water vs Magma Bonk!</button>
+      <button onclick="sendCmd(28)" style="border-color: rgba(132, 234, 255, 0.72);">\ · Frezon Cryo Blast!</button>
+      <button onclick="sendCmd(29)" style="border-color: rgba(208, 246, 255, 0.85);">Shift+\ · Snowstorm!</button>
       <button onclick="sendCmd(14)" style="grid-column: span 2; border-color: rgba(124, 232, 255, 0.55);">X · Shoot 3D Kelvin Vortex Ring!</button>
       <button onclick="sendCmd(12)">U/O · Shoot Fluid Glob</button>
       <button onclick="sendCmd(13)">H · Thermal / Spark Beam</button>
@@ -192,6 +194,7 @@
       <select id="sel-gas" onchange="setParam(11, parseFloat(this.value))">
         <option value="0" selected>Station Air 79/21 O₂ (Key Z)</option>
         <option value="3">SS13 Purple Plasma (Key Y)</option>
+        <option value="7">SS13 Frezon Cryo Gas (78 K · Key \ · Freeze!)</option>
         <option value="4">CO₂ Fire Suppressant (Shift+Z)</option>
         <option value="5">SS13 Tritium Hyper-Fuel (Shift+Y)</option>
         <option value="2">Superheated Steam H₂O (520 K · Rain!)</option>
@@ -222,6 +225,7 @@
       <span>RMB Stamp</span>
       <select id="sel-mat" onchange="setParam(1, parseFloat(this.value))">
         <option value="3" selected>Cyan Crystal (520 kg/m³ · Brittle)</option>
+        <option value="19">Glacial Ice (917 kg/m³ · Floats on Water · Tmelt=273K)</option>
         <option value="2">Rift Aether Core (1800 kg/m³ · Floats on Magma)</option>
         <option value="8">Gilded Amethyst (900 kg/m³ · Menger Stone)</option>
         <option value="5">Emerald Lattice (210 kg/m³ · Floats on Water!)</option>
@@ -249,7 +253,7 @@
     <div class="help">
       <b>Click canvas</b> mouse-look (<kbd>Esc</kbd> unlock) · <kbd>WASD</kbd>+<kbd>Space</kbd>/<kbd>C</kbd> fly · <kbd>Tab</kbd>: Mag-Boots Walk · <kbd>F</kbd>: Vel-Lock<br/>
       <b>Hold <kbd>;</kbd> / MMB</b>: Tractor Sling (Scroll reels · RMB punts!) · <b>Hold <kbd>[</kbd>/<kbd>]</kbd></b>: Scalar Beam · <b>Scroll</b>/<kbd>Q</kbd>/<kbd>E</kbd>: Zoom<br/>
-      <kbd>0</kbd>: Menger · <kbd>J</kbd>: Seal Air · <kbd>I</kbd>/<kbd>Shift+I</kbd>: Asplode · <b>Hold <kbd>H</kbd></b>: Melt · <kbd>L</kbd>: Zap · <kbd>7</kbd>: Joint · <kbd>V</kbd>: View · <kbd>T</kbd>: Tool
+      <kbd>0</kbd>: Menger · <kbd>J</kbd>: Seal Air · <kbd>\</kbd>/<kbd>Shift+\</kbd>: Frezon/Snow! · <kbd>I</kbd>: Asplode · <b>Hold <kbd>H</kbd></b>: Melt · <kbd>L</kbd>: Zap · <kbd>7</kbd>: Joint · <kbd>V</kbd>: View · <kbd>T</kbd>: Tool
     </div>
   </div>
 

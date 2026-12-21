@@ -394,6 +394,33 @@ fn tmv_measure_fluid_slab(inst: TlasInstanceGPU, ro_cam: vec3<f32>, rd_cam: vec3
     return tau;
 }
 
+// Measure optical thickness (in solid voxel units) through a translucent `Glacial Ice` (`mat_id == 19`) crystal!
+fn tmv_measure_ice_slab(inst: TlasInstanceGPU, ro_cam: vec3<f32>, rd_cam: vec3<f32>, t_hit_cam: f32, max_t_cam: f32) -> f32 {
+    let blas_id = bitcast<u32>(inst.meta_ext.y);
+    if (ctmblas_is_hashdag_id(blas_id)) { return 1.5; }
+    let vs     = max(1.0e-6, inst.pos_vs.w);
+    let box    = tmv_intersect_obb(inst, ro_cam, rd_cam);
+    let t1     = clamp(min(box.y, max_t_cam), t_hit_cam + vs * 0.25, t_hit_cam + vs * 64.0);
+    let ro_v   = ctlas_quat_rot(inst.inv_rot, ro_cam - inst.pos_vs.xyz) / vs + vec3<f32>(32.0);
+    let rd_v   = ctlas_quat_rot(inst.inv_rot, rd_cam);
+    let tv0    = t_hit_cam / vs + 0.15;
+    let tv1    = t1 / vs;
+    let span_v = max(0.20, tv1 - tv0);
+    let step_v = max(0.65, span_v / 12.0);
+    var tau: f32 = 0.0;
+    var tv = tv0;
+    for (var s: u32 = 0u; s < 12u; s = s + 1u) {
+        if (tv > tv1) { break; }
+        let p  = ro_v + rd_v * tv;
+        let ds = min(step_v, tv1 - tv + 0.05);
+        if (tmv_voxel_solid_or_interior(blas_id, i32(floor(p.x)), i32(floor(p.y)), i32(floor(p.z)))) {
+            tau += ds;
+        }
+        tv += step_v;
+    }
+    return tau;
+}
+
 // Unconditional Sub-Voxel Secant/Bisection Root Polish (even across `occ == 0 -> 1` diagonal entries!)
 fn tmv_polish_sdf_root(
     blas_id: u32, ro_v: vec3<f32>, rd_v: vec3<f32>,
@@ -785,6 +812,8 @@ fn tmv_material_albedo(mat_id: u32) -> vec4<f32> {
         case 9u:  { return vec4<f32>(0.10, 0.68, 0.96, 0.08); } // Translucent Liquid Water (`ALE` Fluid!)
         case 10u: { return vec4<f32>(0.95, 0.32, 0.06, 0.45); } // Molten Magma (`ALE` Fluid!)
         case 11u: { return vec4<f32>(0.86, 0.91, 0.98, 0.12); } // Volumetric Steam Plume (`ALE` Gas!)
+        case 19u: { return vec4<f32>(0.76, 0.92, 1.00, 0.14); } // Glacial Ice (`917 kg/m^3` · Floats on Water!)
+        case 23u: { return vec4<f32>(0.54, 0.90, 1.00, 0.24); } // SS13 Frezon Cryo Mist (`ALE` Gas!)
         default:  { return vec4<f32>(0.55, 0.58, 0.65, 0.00); }
     }
 }
@@ -1007,7 +1036,8 @@ fn tmv_shade_surface(hit: BlasHit, ro: vec3<f32>, rd: vec3<f32>, cone_tan: f32, 
         // Mode 3: Thermal, Phase & Structural Stress/Fatigue Inspector | Mode 4: Backdrop for 3D Pressure Isobars!
         if (mode == 4) {
             let ndl4 = max(0.24, dot(nrm, normalize(u.sun_dir.xyz)) * 0.55 + 0.45);
-            let base4 = select(vec3<f32>(0.10, 0.14, 0.24), vec3<f32>(0.14, 0.42, 0.36), hit.mat_id == 5u || hit.mat_id == 6u);
+            let base4 = select(select(vec3<f32>(0.10, 0.14, 0.24), vec3<f32>(0.14, 0.42, 0.36), hit.mat_id == 5u || hit.mat_id == 6u),
+                               vec3<f32>(0.24, 0.56, 0.68), hit.mat_id == 19u);
             return base4 * ndl4 * ao * (1.0 - 0.55 * crack);
         }
         let th_n  = clamp((hit.temp_k - 295.0) / 1600.0, 0.0, 1.0);
@@ -1020,6 +1050,8 @@ fn tmv_shade_surface(hit: BlasHit, ro: vec3<f32>, rd: vec3<f32>, cone_tan: f32, 
         }
         if (hit.phase == 1u && hit.mat_id == 9u) {
             ph_c = mix(vec3<f32>(0.08, 0.78, 0.96), ph_c, th_n);
+        } else if (hit.phase == 0u && hit.mat_id == 19u) {
+            ph_c = mix(vec3<f32>(0.56, 0.96, 1.00), ph_c, th_n);
         } else if (hit.phase == 2u) {
             ph_c = vec3<f32>(0.72, 0.88, 1.00);
         }
@@ -1086,9 +1118,11 @@ fn tmv_shade_surface(hit: BlasHit, ro: vec3<f32>, rd: vec3<f32>, cone_tan: f32, 
             + base_albedo * (mat.w * emis_mod)
             + bb_glow;
     if (crack > 0.001) {
-        let is_crys = (hit.mat_id == 2u || hit.mat_id == 3u || hit.mat_id == 5u || hit.mat_id == 6u);
+        let is_crys = (hit.mat_id == 2u || hit.mat_id == 3u || hit.mat_id == 5u || hit.mat_id == 6u || hit.mat_id == 19u);
         let piezo   = select(vec3<f32>(0.0), base_albedo * (1.35 * s_dmg), is_crys);
-        let ember   = tmv_blackbody_glow(hit.temp_k + 380.0 * s_dmg) * 0.65;
+        let ember   = select(tmv_blackbody_glow(hit.temp_k + 380.0 * s_dmg) * 0.65,
+                             vec3<f32>(0.42, 0.82, 1.00) * (0.85 * s_dmg),
+                             hit.mat_id == 19u && hit.temp_k < 315.0);
         col = col * (1.0 - 0.74 * crack) + (piezo + ember) * crack;
     }
     return col;
@@ -1104,10 +1138,11 @@ struct AtmosSamp {
     arc:   f32,
     co2:   f32,
     trit:  f32,
+    frez:  f32,
 }
 
 fn tmv_empty_gas_samp() -> AtmosSamp {
-    return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    return AtmosSamp(0.0, 2.7, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
 }
 
 fn tmv_decode_gas_voxel(raw: u32, is_fluid_layer: bool) -> AtmosSamp {
@@ -1121,32 +1156,37 @@ fn tmv_decode_gas_voxel(raw: u32, is_fluid_layer: bool) -> AtmosSamp {
     let f01  = f32(fq) * (1.0 / 31.0);
     if (is_fluid_layer) {
         // Interfacial boiling steam froth (`mat 11u`) inside `TMV_LAYER_FLUID` (`FluidParcel`)
-        return AtmosSamp(f01 * 75.0, tkel, -0.21, 0.0, f01 * 1.65, 0.0, 0.0, 0.0);
+        return AtmosSamp(f01 * 75.0, tkel, -0.21, 0.0, f01 * 1.65, 0.0, 0.0, 0.0, 0.0);
     }
     let up   = f32(q8) * (1.0 / 255.0);
     let pkpa = 1600.0 * up * up;
     switch (mat) {
-        case 11u: { return AtmosSamp(pkpa, tkel, -0.21, 0.0, f01 * 2.55, 0.0, 0.0, 0.0); }
+        case 11u: { return AtmosSamp(pkpa, tkel, -0.21, 0.0, f01 * 2.55, 0.0, 0.0, 0.0, 0.0); }
         case 12u: {
             let o2_f = f32(max(1u, fq) - 1u) * (0.30 / 30.0);
-            return AtmosSamp(pkpa, tkel, -o2_f, 0.0, 0.0, 0.0, 0.0, 0.0);
+            return AtmosSamp(pkpa, tkel, -o2_f, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         }
-        case 13u: { return AtmosSamp(pkpa, tkel, f01 * 4.5, 0.0, 0.0, 0.0, 0.0, 0.0); }
-        case 14u: { return AtmosSamp(pkpa, tkel, -0.05, f01 * 2.55, 0.0, 0.0, 0.0, 0.0); }
+        case 13u: { return AtmosSamp(pkpa, tkel, f01 * 4.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0); }
+        case 14u: { return AtmosSamp(pkpa, tkel, -0.05, f01 * 2.55, 0.0, 0.0, 0.0, 0.0, 0.0); }
         case 15u: {
             let sv  = f32(q8 & 0xFu) * (2.4 / 15.0);
             let up4 = f32((q8 >> 4u) & 0xFu) * (1.0 / 15.0);
-            return AtmosSamp(1600.0 * up4 * up4, max(tkel, 2840.0), 0.0, sv, 0.0, f01 * 3.1, 0.0, 0.0);
+            return AtmosSamp(1600.0 * up4 * up4, max(tkel, 2840.0), 0.0, sv, 0.0, f01 * 3.1, 0.0, 0.0, 0.0);
         }
         case 16u: {
             // Coexisting Pyrogenic Soot + Boiled H2O Steam Quench Plume (`zero` antimatter cancellation!)
             let idx = max(1u, fq) - 1u;
             let sq  = f32(min(5u, idx / 5u)) * (2.55 / 5.0);
             let vq  = f32(idx % 5u) * (2.55 / 4.0);
-            return AtmosSamp(pkpa, tkel, -0.10, max(0.08, sq), max(0.08, vq), 0.0, 0.0, 0.0);
+            return AtmosSamp(pkpa, tkel, -0.10, max(0.08, sq), max(0.08, vq), 0.0, 0.0, 0.0, 0.0);
         }
-        case 17u: { return AtmosSamp(pkpa, tkel, 0.0, 0.0, 0.0, 0.0, f01, 0.0); }
-        case 18u: { return AtmosSamp(pkpa, tkel, 0.0, 0.0, 0.0, 0.0, 0.0, f01 * 4.5); }
+        case 17u: { return AtmosSamp(pkpa, tkel, 0.0, 0.0, 0.0, 0.0, f01, 0.0, 0.0); }
+        case 18u: { return AtmosSamp(pkpa, tkel, 0.0, 0.0, 0.0, 0.0, 0.0, f01 * 4.5, 0.0); }
+        case 23u: {
+            // SS13 Frezon Cryo Gas (`temp_q7 == 0` encodes sub-zero `245 K .. 75 K` cryogenic mist!)
+            let t_frz = select(tkel, mix(245.0, 75.0, f01), ((raw >> 16u) & 0x7Fu) == 0u);
+            return AtmosSamp(pkpa, t_frz, -0.05, 0.0, 0.0, 0.0, 0.0, 0.0, f01 * 4.2);
+        }
         default: { return tmv_empty_gas_samp(); }
     }
 }
@@ -1172,14 +1212,14 @@ fn tmv_trilinear_mix_gas(
     f: vec3<f32>
 ) -> AtmosSamp {
     // Activity-weighted intensive `tkel` prevents `2.7 K` vacuum cells from chilling fireball & steam rims!
-    let w000 = max(c000.pkpa + (c000.soot + c000.vapor + c000.arc + c000.trit) * 14.0, 1.0e-5);
-    let w100 = max(c100.pkpa + (c100.soot + c100.vapor + c100.arc + c100.trit) * 14.0, 1.0e-5);
-    let w010 = max(c010.pkpa + (c010.soot + c010.vapor + c010.arc + c010.trit) * 14.0, 1.0e-5);
-    let w110 = max(c110.pkpa + (c110.soot + c110.vapor + c110.arc + c110.trit) * 14.0, 1.0e-5);
-    let w001 = max(c001.pkpa + (c001.soot + c001.vapor + c001.arc + c001.trit) * 14.0, 1.0e-5);
-    let w101 = max(c101.pkpa + (c101.soot + c101.vapor + c101.arc + c101.trit) * 14.0, 1.0e-5);
-    let w011 = max(c011.pkpa + (c011.soot + c011.vapor + c011.arc + c011.trit) * 14.0, 1.0e-5);
-    let w111 = max(c111.pkpa + (c111.soot + c111.vapor + c111.arc + c111.trit) * 14.0, 1.0e-5);
+    let w000 = max(c000.pkpa + (c000.soot + c000.vapor + c000.arc + c000.trit + c000.frez) * 14.0, 1.0e-5);
+    let w100 = max(c100.pkpa + (c100.soot + c100.vapor + c100.arc + c100.trit + c100.frez) * 14.0, 1.0e-5);
+    let w010 = max(c010.pkpa + (c010.soot + c010.vapor + c010.arc + c010.trit + c010.frez) * 14.0, 1.0e-5);
+    let w110 = max(c110.pkpa + (c110.soot + c110.vapor + c110.arc + c110.trit + c110.frez) * 14.0, 1.0e-5);
+    let w001 = max(c001.pkpa + (c001.soot + c001.vapor + c001.arc + c001.trit + c001.frez) * 14.0, 1.0e-5);
+    let w101 = max(c101.pkpa + (c101.soot + c101.vapor + c101.arc + c101.trit + c101.frez) * 14.0, 1.0e-5);
+    let w011 = max(c011.pkpa + (c011.soot + c011.vapor + c011.arc + c011.trit + c011.frez) * 14.0, 1.0e-5);
+    let w111 = max(c111.pkpa + (c111.soot + c111.vapor + c111.arc + c111.trit + c111.frez) * 14.0, 1.0e-5);
     let a00  = mix(vec4<f32>(c000.pkpa, c000.tkel * w000, c000.spec, c000.soot), vec4<f32>(c100.pkpa, c100.tkel * w100, c100.spec, c100.soot), f.x);
     let a10  = mix(vec4<f32>(c010.pkpa, c010.tkel * w010, c010.spec, c010.soot), vec4<f32>(c110.pkpa, c110.tkel * w110, c110.spec, c110.soot), f.x);
     let a01  = mix(vec4<f32>(c001.pkpa, c001.tkel * w001, c001.spec, c001.soot), vec4<f32>(c101.pkpa, c101.tkel * w101, c101.spec, c101.soot), f.x);
@@ -1192,7 +1232,9 @@ fn tmv_trilinear_mix_gas(
     let bm   = mix(mix(b00, b10, f.y), mix(b01, b11, f.y), f.z);
     let wm   = mix(mix(mix(w000, w100, f.x), mix(w010, w110, f.x), f.y),
                    mix(mix(w001, w101, f.x), mix(w011, w111, f.x), f.y), f.z);
-    return AtmosSamp(am.x, am.y / max(wm, 1.0e-5), am.z, am.w, bm.x, bm.y, bm.z, bm.w);
+    let fm   = mix(mix(mix(c000.frez, c100.frez, f.x), mix(c010.frez, c110.frez, f.x), f.y),
+                   mix(mix(c001.frez, c101.frez, f.x), mix(c011.frez, c111.frez, f.x), f.y), f.z);
+    return AtmosSamp(am.x, am.y / max(wm, 1.0e-5), am.z, am.w, bm.x, bm.y, bm.z, bm.w, fm);
 }
 
 fn tmv_sample_gas_trilinear(blas_id: u32, is_fluid_layer: bool, q_grid: vec3<f32>) -> AtmosSamp {
@@ -1295,7 +1337,8 @@ fn tmv_eval_gas_blas_step(
     let arc   = av.arc;
     let co2_f = av.co2;
     let trit  = av.trit;
-    if (pkpa <= 0.10 && soot <= 0.006 && vapor <= 0.006 && arc <= 0.012 && trit <= 0.02) {
+    let frez  = av.frez;
+    if (pkpa <= 0.10 && soot <= 0.006 && vapor <= 0.006 && arc <= 0.012 && trit <= 0.02 && frez <= 0.015) {
         return vec4<f32>(0.0);
     }
 
@@ -1306,13 +1349,15 @@ fn tmv_eval_gas_blas_step(
 
     if (mode == 4) {
         if (is_fl) { return vec4<f32>(0.0); }
-        // Mode 4: SS13 3D Volumetric Pressure Isobar, O2 Breathability, CO2 Asphyxiation, Tritium & Tesla Arc Inspector!
-        let obb_w4 = (1.0 - smoothstep(0.88, 0.985, box_m)) * smoothstep(0.10, 2.0, pkpa + arc * 25.0 + trit * 12.0);
+        // Mode 4: SS13 3D Volumetric Pressure Isobar, O2 Breathability, CO2 Asphyxiation, Tritium, Frezon & Tesla Arc Inspector!
+        let obb_w4 = (1.0 - smoothstep(0.88, 0.985, box_m)) * smoothstep(0.10, 2.0, pkpa + arc * 25.0 + trit * 12.0 + frez * 14.0);
         if (obb_w4 <= 0.002) { return vec4<f32>(0.0); }
         let p_n    = clamp(pkpa / 550.0, 0.0, 1.25);
         let isobar = 0.72 + 0.28 * cos(pkpa * 0.12566);
         var m4_col = vec3<f32>(0.08, 0.86, 0.62); // Breathable ~101 kPa Emerald-Teal
-        if (trit > 0.04) {
+        if (frez > 0.04) {
+            m4_col = mix(m4_col, vec3<f32>(0.36, 0.90, 1.35), clamp(frez * 0.30, 0.0, 0.96));
+        } else if (trit > 0.04) {
             m4_col = mix(m4_col, vec3<f32>(0.18, 1.25, 0.95), clamp(trit * 0.28, 0.0, 0.95));
         } else if (spec > 0.04) {
             m4_col = mix(m4_col, vec3<f32>(0.86, 0.24, 1.00), clamp(spec * 0.22, 0.0, 0.92));
@@ -1359,7 +1404,7 @@ fn tmv_eval_gas_blas_step(
     let r_obl = pow(dot(au2, au2), 0.25);
     let obb_w = (1.0 - smoothstep(0.76, 0.98, r_obl + bill * 0.65))
               * (1.0 - smoothstep(0.88, 0.99, box_m))
-              * smoothstep(0.08, 1.8, pkpa + (soot + vapor) * 14.0 + arc * 22.0);
+              * smoothstep(0.08, 1.8, pkpa + (soot + vapor + frez) * 14.0 + arc * 22.0);
     if (obb_w <= 0.002) {
         return vec4<f32>(0.0);
     }
@@ -1385,6 +1430,19 @@ fn tmv_eval_gas_blas_step(
         let d_co2 = 0.018 * clamp((co2_f - 0.18) * 1.15, 0.0, 1.0) * sw_c * obb_w;
         sig += d_co2 * 0.85;
         emi += d_co2 * vec3<f32>(0.58, 0.72, 0.88) * (0.55 + 0.45 * sun_lit);
+    }
+    if (frez > 0.018 && tkel <= 325.0) {
+        // SS13 Frezon Cryo Mist + Swirling 3D Falling Snowflakes (`+sw_t` drifts crystals downward `-Y`!)
+        let sw_fz  = 0.74 + 0.26 * sin(qg.x * 1.15 + sw_t * 1.7) * cos(qg.z * 1.15 - sw_t * 1.5);
+        let d_frz  = 0.048 * clamp(frez * 0.34, 0.0, 1.55) * sw_fz * obb_w;
+        let psn1   = qg * 2.55 + vec3<f32>(sin(sw_t * 1.35 + qg.z * 0.55) * 0.90, sw_t * 3.40, cos(sw_t * 1.15 + qg.x * 0.55) * 0.90);
+        let psn2   = qg * 4.70 + vec3<f32>(cos(sw_t * 1.95 - qg.y * 0.45) * 0.75, sw_t * 5.10, sin(sw_t * 1.75 + qg.z * 0.45) * 0.75);
+        let flk1   = smoothstep(0.76, 0.98, sin(psn1.x) * cos(psn1.y) * sin(psn1.z));
+        let flk2   = smoothstep(0.80, 0.99, cos(psn2.x) * sin(psn2.y) * cos(psn2.z));
+        let snow_g = (flk1 * 1.45 + flk2 * 1.85) * (0.55 + 0.85 * clamp(vapor, 0.0, 1.5)) * smoothstep(275.0, 130.0, tkel);
+        let frz_c  = mix(vec3<f32>(0.42, 0.86, 1.12), vec3<f32>(0.92, 0.98, 1.18), clamp(snow_g * 0.55, 0.0, 1.0));
+        sig += d_frz * (0.76 + 0.45 * snow_g);
+        emi += d_frz * (frz_c * (0.62 + 0.48 * sun_lit) + vec3<f32>(0.95, 0.99, 1.25) * snow_g);
     }
     if (trit > 0.03 && tkel <= 820.0) {
         // SS13 Radioactive Tritium Cherenkov Emerald-Cyan Mist
@@ -1583,13 +1641,13 @@ fn tmv_scout_atmos_plume(
                 if (box_m >= 0.88) { continue; }
                 let qv      = clamp(vec3<i32>(floor((u_rel * 0.5 + vec3<f32>(0.5)) * 32.0)), vec3<i32>(0), vec3<i32>(31));
                 let av      = tmv_read_gas_cell(blas_id, false, qv.x, qv.y, qv.z);
-                if (av.pkpa <= 0.25 && av.soot <= 0.02 && av.vapor <= 0.02) { continue; }
+                if (av.pkpa <= 0.25 && av.soot <= 0.02 && av.vapor <= 0.02 && av.frez <= 0.02) { continue; }
 
                 let au2   = au * au;
                 let r_obl = pow(dot(au2, au2), 0.25);
                 let obb_w = (1.0 - smoothstep(0.76, 0.98, r_obl + 0.12))
                           * (1.0 - smoothstep(0.88, 0.99, box_m))
-                          * smoothstep(0.15, 2.0, av.pkpa + (av.soot + av.vapor) * 14.0);
+                          * smoothstep(0.15, 2.0, av.pkpa + (av.soot + av.vapor + av.frez) * 14.0);
                 if (obb_w <= 0.01) { continue; }
 
                 let hot_s  = smoothstep(340.0, 620.0, av.tkel);
@@ -1606,7 +1664,7 @@ fn tmv_scout_atmos_plume(
                 let fire0  = 0.216 * tf0 * r_fire * 1.20;
                 let fire1  = 0.216 * tf1 * r_fire * (0.28 + 0.92 * cb);
 
-                let vap_m  = 0.055 * clamp(av.vapor, 0.0, 2.55);
+                let vap_m  = 0.055 * clamp(av.vapor, 0.0, 2.55) + 0.014 * clamp(av.frez, 0.0, 4.2);
                 let sig_m  = (min(soot0 + fire0, soot1 + fire1) + vap_m) * obb_w * 0.78;
                 sum_tau   += min(sig_m * (dt_cam / cw_s), 0.55);
             }
@@ -1739,9 +1797,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         atmos_max       = hit.t_cam;
         let behind_haze = (hit.t_cam > t_plume_lod);
         let is_water    = ((mode == 0 || mode == 4) && hit.phase == 1u && hit.mat_id == 9u);
+        let is_ice      = ((mode == 0 || mode == 4) && hit.phase == 0u && hit.mat_id == 19u);
 
-        // Primary rays NEVER stop on `phase == 2u` Gas/Steam, so boiling Water behind Steam ALWAYS hits `is_water`
-        // and preserves full underwater refraction, Beer-Lambert cyan scatter, Fresnel reflection & specular!
+        // Primary rays NEVER stop on `phase == 2u` Gas/Steam, so boiling Water or floating Glacial Ice behind Steam
+        // ALWAYS preserves full refraction, Beer-Lambert subsurface scatter, Fresnel reflection & specular!
         var shade_hit  = hit;
         var shade_ro   = ro;
         var shade_rd   = rd;
@@ -1749,17 +1808,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var allow_sh   = !(behind_haze && plume_trans < 0.24);
         var t_bg0      = 0.0;
 
-        if (is_water) {
+        if (is_water || is_ice) {
             if (behind_haze && plume_trans < 0.18) {
                 shade_hit.hit = false;
             } else {
                 let vs_w      = max(1.0e-6, hit.eff_vs);
                 t_bg0         = hit.t_cam + vs_w * 0.05;
                 shade_ro      = ro + rd * t_bg0;
-                shade_rd      = normalize(rd - hit.world_nrm * 0.10);
-                shade_cone    = shade_cone * 1.35;
+                shade_rd      = normalize(rd - hit.world_nrm * select(0.10, 0.14, is_ice));
+                shade_cone    = shade_cone * select(1.35, 1.50, is_ice);
                 let sec_max_t = select(2.0e6, max(0.05, t_opaque * 1.15 - t_bg0), t_opaque < 1.0e6);
-                shade_hit = tmv_trace_multiscale(shade_ro, shade_rd, sec_max_t, 128u, shade_cone, i32(hit.inst_idx), 0u, max(0.0, t_plume_lod - t_bg0), bg_cone_mul);
+                let sec_iters = select(128u, 112u, is_ice);
+                shade_hit = tmv_trace_multiscale(shade_ro, shade_rd, sec_max_t, sec_iters, shade_cone, i32(hit.inst_idx), 0u, max(0.0, t_plume_lod - t_bg0), bg_cone_mul);
             }
         }
 
@@ -1785,6 +1845,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let spec    = pow(max(0.0, dot(nrm, half_v)), 110.0) * 1.45;
             let boil_gl = tmv_blackbody_glow(hit.temp_k) * 0.35;
             col = mix(surf_col * absorb + scatter, refl_c, fresnel) + vec3<f32>(spec) + boil_gl;
+        } else if (is_ice) {
+            // Single-Pass Refractive / Beer-Lambert Frosted Glacial Ice (`phase == 0 && mat_id == 19`)!
+            let i_inst  = tlas_insts[hit.inst_idx];
+            let t_bg_i  = select(t_opaque, min(t_opaque, t_bg0 + shade_hit.t_cam), shade_hit.hit);
+            atmos_max   = t_bg_i;
+            eff_t_fog   = select(hit.t_cam, t_bg_i, shade_hit.hit);
+            let tau_i   = clamp(tmv_measure_ice_slab(i_inst, ro, shade_rd, hit.t_cam, t_bg_i), 0.35, 16.0);
+            let nrm     = hit.world_nrm;
+            let sun_l   = normalize(u.sun_dir.xyz);
+            let p_hit_i = ro + rd * hit.t_cam;
+            let vs_i    = max(1.0e-6, hit.eff_vs);
+            let pv_i    = ctlas_quat_rot(i_inst.inv_rot, p_hit_i - i_inst.pos_vs.xyz) / vs_i + vec3<f32>(32.0);
+            let rime    = 0.5 + 0.5 * sin(pv_i.x * 3.1 + cos(pv_i.z * 2.9)) * cos(pv_i.y * 2.7 - pv_i.x * 1.8);
+            let fresnel = 0.08 + 0.86 * pow(1.0 - max(0.0, dot(nrm, -rd)), 3.5);
+            let absorb  = exp(-vec3<f32>(0.34, 0.095, 0.025) * tau_i);
+            let scatter = mix(vec3<f32>(0.18, 0.54, 0.80), vec3<f32>(0.72, 0.90, 1.00), 0.25 + 0.30 * rime)
+                        * (1.0 - exp(-0.24 * tau_i));
+            let refl_d  = reflect(rd, nrm);
+            let refl_c  = tmv_sky_and_core_halo(refl_d, 2.0e6) * 1.30 + vec3<f32>(0.24, 0.42, 0.62);
+            let half_v  = normalize(sun_l - rd);
+            let spec    = pow(max(0.0, dot(nrm, half_v)), 88.0) * 1.35 + smoothstep(0.92, 1.0, rime) * max(0.0, dot(nrm, sun_l)) * 0.45;
+            col = mix(surf_col * absorb + scatter, refl_c, fresnel) + vec3<f32>(0.88, 0.96, 1.05) * spec;
         }
 
         let sky_0   = tmv_sky_bg(rd);
@@ -1899,7 +1981,7 @@ fn cs_fluid_bricks(
             wg_water[k] = max(0.0, wm.x);
             wg_magma[k] = max(0.0, wm.y);
             wg_steam[k] = max(0.0, st.x);
-            wg_temp[k]  = clamp(st.y, 250.0, 3200.0);
+            wg_temp[k]  = clamp(st.y, 65.0, 3200.0);
             wg_vel[k]   = clamp(vec3<f32>(uv.x, uv.y, wr.x), vec3<f32>(-0.34), vec3<f32>(0.34));
             wg_rac[k]   = select(clamp(wr.y, 0.65, 1.55), 1.0, is_s);
             wg_solid[k] = select(0u, 1u, is_s);

@@ -1019,7 +1019,7 @@ static int tmv_pde_atmos_harvest(
             if ((pay & CPDE_FOLD_TAG_MASK) != CPDE_STATE_FOLD_TAG) continue;
             const float* fp = &fold_pal[(size_t)(pay & 0x3Fu) * TMV_ATMOS_NCH];
             float rho = fp[0], co2 = fp[1], cpl = fp[3], tk = fp[4];
-            float ux  = fp[5], uy  = fp[6], uz  = fp[7], ctr = fp[10];
+            float ux  = fp[5], uy  = fp[6], uz  = fp[7], ctr = fp[10], cfrz = fp[11];
             if (!isfinite(rho) || rho <= 8.0e-3f || !isfinite(tk)) continue;
             float p_pa  = rho * 8.3144626f * tk;
             float p_kpa = 0.001f * p_pa;
@@ -1029,7 +1029,8 @@ static int tmv_pde_atmos_harvest(
             if (tk > max_tk)      max_tk   = tk;
             if (spd > max_spd)    max_spd  = spd;
             if ((tk > 535.0f && cpl > 0.02f && co2 > 0.02f) ||
-                (tk > 1080.0f && ctr > 0.01f && co2 > 0.01f)) active_fire = 1;
+                (tk > 1080.0f && ctr > 0.01f && co2 > 0.01f) ||
+                (tk > 82.0f && cfrz > 0.02f && (rho - cpl - ctr - cfrz) > 0.02f)) active_fire = 1;
         }
     }
 
@@ -1399,7 +1400,7 @@ static int tmv_verify_atmos_buf_slot_bad_f16(TmvGPU* g, int slot) {
                     uint32_t mat = raw & 0xFFu;
                     uint32_t fq  = (raw >> 23u) & 0x1Fu;
                     if ((raw & 0xF0000000u) != 0x20000000u) bad++; /* phase == 2u (bits 28..29), bit 30 == 0, bit 31 == 0 */
-                    if (mat < 11u || mat > 18u || fq == 0u) bad++;
+                    if ((mat < 11u || (mat > 18u && mat != 23u)) || fq == 0u) bad++;
                 }
             }
         }

@@ -30,6 +30,7 @@
         (Array.aset! &lut 9 1000.0f)
         (Array.aset! &lut 10 2650.0f)
         (Array.aset! &lut 11 1.2f)
+        (Array.aset! &lut 19 917.0f) ;; Glacial Ice (`917 kg/m^3` < `1000` Water -> real Archimedes iceberg buoyancy!)
         (Array.aset! &lut 20 4500.0f)
         (Array.aset! &lut 21 4500.0f)
         lut)))
@@ -51,6 +52,7 @@
         (Array.aset! &lut 6 2200.0f)
         (Array.aset! &lut 7 1950.0f)
         (Array.aset! &lut 8 2300.0f)
+        (Array.aset! &lut 19 273.15f) ;; Glacial Ice melts into cold Liquid Water above `273.15 K` (`0 C`)!
         (Array.aset! &lut 20 2600.0f)
         (Array.aset! &lut 21 2600.0f)
         lut)))
