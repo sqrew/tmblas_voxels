@@ -19,6 +19,7 @@
 (load "GLFW.carp")
 (load "WGPURender.carp")
 (add-lib "-lX11")
+(add-cflag "-O1")
 (relative-include "../src/tmblas_wgpu.h")
 (load "../src/scene_geode.carp")
 (load "../../carp-pde/pde_wgpu.carp")
