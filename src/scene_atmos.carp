@@ -541,8 +541,9 @@
                                         diid  @(BlasRigidBody.inst-id dbody)
                                         dgpos (BlasDynamics.geometric-center dbody)
                                         hd    @(DynBody.half-diag db)
-                                        host? (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= diid viid))]
-                                    (when (and (or host? (>= hd (* 0.95 cs)))
+                                        host? (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= diid viid))
+                                        jnt?  (if host? false (instance-has-any-joint? sc pid diid))]
+                                    (when (and (or host? (or jnt? (>= hd (* 0.35 cs))))
                                                (< (Vector3.mag &(Vector3.sub &dgpos &vpos)) (+ r-vol hd)))
                                       (let [dbid  @(BlasRigidBody.blas-id dbody)
                                             dblas (Array.unsafe-nth blst dbid)
@@ -1248,6 +1249,100 @@
                 (do
                   (PdeAtmosGrid.set-awake! atm true)
                   (PdeAtmosGrid.set-calm-ticks! atm 0)))))))))
+
+  ;; Conductive Cold-End Heatsink (`Q_out` cooling!) from hot enclosed gas (`T > wall_T + 20 K`) into cold
+  ;; `Sculpted Gold` (`mat 7`, `tq <= 2`, high-`kappa` radiator cooling fins!) and `Glacial Ice` (`mat 19`, `273.15 K`
+  ;; cryogenic cooling jacket — warms & sweats the ice contact skin when cooling `> 440 K` exhaust/cylinder gas!)
+  (defn couple-cold-blas-sink-into-atmos! [sc pid iid raw-bid atm cs vpos ivrot host? bpos brot bvs lut dt-th]
+    (when (and (PdeAtmosGrid.has-gas? atm)
+               (and (> dt-th 0.000001)
+                    (> @(PdeAtmosGrid.peak-temp atm) 330.0)))
+      (let [blas  (Array.unsafe-nth (GeodeScene.blas-list sc) raw-bid)
+            pool  (GeodeScene.ring-pool sc)
+            bd    @(PyramidBlas64.bdim blas)
+            dm-f  (* 0.5 (Double.from-int @(PyramidBlas64.dim blas)))
+            tiny  (Double.pow 10.0 -300.0)
+            invc  (/ 1.0 (max tiny cs))
+            c0    (* (- 0.5 dm-f) bvs)
+            bloc0 (Vector3.init c0 c0 c0)
+            rel0  (if host?
+                    (Vector3.copy &bloc0)
+                    (Quaternion.rotate ivrot &(Vector3.sub &(Vector3.add bpos &(Quaternion.rotate brot &bloc0)) vpos)))
+            stp-a (* bvs invc)
+            ex    (if host?
+                    (Vector3.init stp-a 0.0 0.0)
+                    (Quaternion.rotate ivrot &(Quaternion.rotate brot &(Vector3.init stp-a 0.0 0.0))))
+            ey    (if host?
+                    (Vector3.init 0.0 stp-a 0.0)
+                    (Quaternion.rotate ivrot &(Quaternion.rotate brot &(Vector3.init 0.0 stp-a 0.0))))
+            ez    (if host?
+                    (Vector3.init 0.0 0.0 stp-a)
+                    (Quaternion.rotate ivrot &(Quaternion.rotate brot &(Vector3.init 0.0 0.0 stp-a))))
+            aff12 [(+ (* @(Vector3.x &rel0) invc) 16.0)
+                   (+ (* @(Vector3.y &rel0) invc) 16.0)
+                   (+ (* @(Vector3.z &rel0) invc) 16.0)
+                   @(Vector3.x &ex) @(Vector3.y &ex) @(Vector3.z &ex)
+                   @(Vector3.x &ey) @(Vector3.y &ey) @(Vector3.z &ey)
+                   @(Vector3.x &ez) @(Vector3.y &ez) @(Vector3.z &ez)]
+            pg    (PdeAtmosGrid.pgrid atm)
+            pblas (PdeGrid.blas pg)
+            uz    (Uint32.from-long 0l)
+            dbm16 (Array.replicate 16 &uz)
+            iz0   0
+            ice48 (Array.replicate 48 &iz0)
+            agold (if @(Array.unsafe-nth (GeodeScene.blas-therm sc) raw-bid) 0 1)
+            st4   [0.0 0.0 0.0 9999.0]]
+        (do
+          (tmv-patm-couple-cold-sink-blas-c
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+            (RingPool.raw-ptr pool)
+            bd agold
+            (cinterop-f32-arr-ptr lut)
+            (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir pblas))
+            (cinterop-u32-arr-ptr (PyramidBlas64.headers pblas))
+            (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+            dt-th
+            (cinterop-f64-arr-ptr &aff12)
+            (cinterop-f64-arr-ptr &st4)
+            (cinterop-u32-arr-ptr &dbm16)
+            (cinterop-i32-arr-ptr &ice48))
+          (when (> @(Array.unsafe-nth &st4 0) 0.5)
+            (do
+              (for [wi 0 16]
+                (let [mw @(Array.unsafe-nth &dbm16 wi)]
+                  (when (not (Uint32.= mw uz))
+                    (for [bi 0 32]
+                      (when (cblas-bit? mw uz bi)
+                        (PdeGrid.mark-slot-dirty! pg (+ (* wi 32) bi)))))))
+              (PdeAtmosGrid.set-gpu-dirty! atm true)
+              (PdeAtmosGrid.set-cpu-dirty! atm true)
+              (when (> @(Array.unsafe-nth &st4 1) 0.5)
+                (do
+                  (PdeAtmosGrid.set-awake! atm true)
+                  (PdeAtmosGrid.set-calm-ticks! atm 0)))
+              (let [n-ice (Int.clamp 0 16 (Double.to-int @(Array.unsafe-nth &st4 2)))]
+                (when (and (> n-ice 0) (>= iid 0))
+                  (let [ubid  (ensure-unique-blas! sc pid iid raw-bid)
+                        ublas (Array.unsafe-nth (GeodeScene.blas-list sc) ubid)
+                        upool (GeodeScene.ring-pool sc)]
+                    (do
+                      (for [ii 0 n-ice]
+                        (let [ivx @(Array.unsafe-nth &ice48 (* ii 3))
+                              ivy @(Array.unsafe-nth &ice48 (+ (* ii 3) 1))
+                              ivz @(Array.unsafe-nth &ice48 (+ (* ii 3) 2))
+                              cw  (PyramidBlas64.get-u32 ublas upool ivx ivy ivz)]
+                          (when (and (not (Uint32.= cw uz))
+                                     (= (Int.bit-and (cinterop-u2i cw) 255) TMV_MAT_ICE))
+                            (let [d0 (cblas-get-voxel-sdf cw)]
+                              (PyramidBlas64.set-u32!
+                                ublas upool ivx ivy ivz
+                                (cblas-pack-solid-sdf-word TMV_MAT_ICE d0 306.0)
+                                (<= d0 0.0) false)))))
+                      (Array.aset! (GeodeScene.blas-therm sc) ubid true)
+                      (Array.aset! (GeodeScene.blas-dirty sc) ubid true)
+                      (queue-all-blas-dirty-slots! sc (Array.unsafe-nth (GeodeScene.blas-list sc) ubid))))))))))))
 
   ;; Latent heat of steam condensation into cold solid `PyramidBlas64` ceiling/wall rock (`< 368 K`):
   ;; warms the exact adjacent solid surface (or rays along `wall-dir` when symmetric dome walls average inside the cavity)
@@ -1990,10 +2085,11 @@
                                 p-rat    (max 0.000001 (min 1.0 (InfiniteScale.ratio-f64 (TmblasPocket.scale pock) &s-1m)))
                                 si-f-sc  (* (/ 1.0 (* p-rat p-rat)) 0.35)
                                 is-wt?   @(AtmosVolume.is-wake-trail av0)
-                                dyn-near false]
+                                dyn-near false
+                                jnt-near false]
                             (do
-                              ;; Re-sync solids ONLY on primary volumes (`not is-wt?`) when a non-host large `DynBody`
-                              ;; actively moves through gas cells (co-rotating host `DynBody`s & wake trails skip!)
+                              ;; Re-sync solids ONLY on primary volumes (`not is-wt?`) when a non-host `DynBody`
+                              ;; or jointed piston/poppet plug actively moves near gas cells!
                               (when (not is-wt?)
                                 (for [di 0 (min 63 (Array.length dlist))]
                                   (let [db (Array.unsafe-nth dlist di)]
@@ -2001,24 +2097,31 @@
                                       (let [dbody (DynBody.body db)
                                             diid  @(BlasRigidBody.inst-id dbody)
                                             hd    @(DynBody.half-diag db)
-                                            host? (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= diid viid))]
-                                        (when (and (not host?) (>= hd (* 0.95 cs)))
+                                            host? (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= diid viid))
+                                            jnt?  (if host? false (instance-has-any-joint? sc pid diid))]
+                                        (when (and (not host?) (or jnt? (>= hd (* 0.35 cs))))
                                           (let [dgpos (BlasDynamics.geometric-center dbody)
-                                                rel-d (Quaternion.rotate &ivrot &(Vector3.sub &dgpos &vpos))]
-                                            (when (and (< (Vector3.mag &rel-d) (+ (* 17.5 cs) (* 0.56 hd)))
+                                                rel-d (Quaternion.rotate &ivrot &(Vector3.sub &dgpos &vpos))
+                                                r-prb (max (* 1.5 cs) (* 0.56 hd))]
+                                            (when (and (< (Vector3.mag &rel-d) (+ (* 17.5 cs) r-prb))
                                                        (PdeAtmosGrid.box-has-gas?
                                                          (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
-                                                         @(Vector3.x &rel-d) @(Vector3.y &rel-d) @(Vector3.z &rel-d) (* 0.56 hd)))
-                                              (set! dyn-near true)))))))))
+                                                         @(Vector3.x &rel-d) @(Vector3.y &rel-d) @(Vector3.z &rel-d) r-prb))
+                                              (do
+                                                (set! dyn-near true)
+                                                (when jnt?
+                                                  (set! jnt-near true)))))))))))
 
                               (if @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
                                 (sync-atmos-vol-solids! sc vi)
                                 (when (and dyn-near
-                                           (and (< dyn-sync-ct 2)
-                                                (and (= (Int.mod (+ @(GeodeScene.therm-tick sc) vi) dyn-mod) 0)
-                                                     (PdeAtmosGrid.has-gas? (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))))))
+                                           (and (or jnt-near
+                                                    (and (< dyn-sync-ct 2)
+                                                         (= (Int.mod (+ @(GeodeScene.therm-tick sc) vi) dyn-mod) 0)))
+                                                (PdeAtmosGrid.has-gas? (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi)))))
                                   (do
-                                    (set! dyn-sync-ct (+ dyn-sync-ct 1))
+                                    (when (not jnt-near)
+                                      (set! dyn-sync-ct (+ dyn-sync-ct 1)))
                                     (sync-atmos-vol-solids! sc vi))))
 
                               ;; 2A–2C. Rate-matched `TmvAtmosPde` (`SS13` gas pressure, Gold thermal bridges, moving walls,
@@ -2077,36 +2180,52 @@
                                               (let [sb (Array.unsafe-nth slist si)]
                                                 (when (= @(StaticBody.pocket-id sb) pid)
                                                   (let [sbody (StaticBody.body sb)
-                                                        sbid  @(BlasRigidBody.blas-id sbody)]
-                                                    (when @(Array.unsafe-nth bthm sbid)
-                                                      (let [sgpos (BlasDynamics.geometric-center sbody)]
-                                                        (when (< (Vector3.mag &(Vector3.sub &sgpos &vpos)) (+ r-vol @(StaticBody.half-diag sb)))
-                                                          (couple-hot-blas-body-into-atmos!
-                                                            atm-h cs &vpos &ivrot
-                                                            (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= @(BlasRigidBody.inst-id sbody) viid))
-                                                            (Array.unsafe-nth blst sbid) pool &sgpos (BlasRigidBody.rot sbody)
-                                                            @(BlasRigidBody.voxel-size sbody) lut dt-th))))))))
+                                                        siid  @(BlasRigidBody.inst-id sbody)
+                                                        sbid  @(BlasRigidBody.blas-id sbody)
+                                                        sgpos (BlasDynamics.geometric-center sbody)]
+                                                    (when (< (Vector3.mag &(Vector3.sub &sgpos &vpos)) (+ r-vol @(StaticBody.half-diag sb)))
+                                                      (let [shost? (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= siid viid))]
+                                                        (do
+                                                          (when @(Array.unsafe-nth (GeodeScene.blas-therm sc) sbid)
+                                                            (couple-hot-blas-body-into-atmos!
+                                                              atm-h cs &vpos &ivrot shost?
+                                                              (Array.unsafe-nth (GeodeScene.blas-list sc) sbid)
+                                                              (GeodeScene.ring-pool sc) &sgpos (BlasRigidBody.rot sbody)
+                                                              @(BlasRigidBody.voxel-size sbody) lut dt-th))
+                                                          (when (> @(PdeAtmosGrid.peak-temp atm-h) 330.0)
+                                                            (couple-cold-blas-sink-into-atmos!
+                                                              sc pid siid sbid atm-h cs &vpos &ivrot shost?
+                                                              &sgpos (BlasRigidBody.rot sbody)
+                                                              @(BlasRigidBody.voxel-size sbody) lut dt-th)))))))))
                                             (for [di 0 (min 63 (Array.length dlist))]
                                               (let [db (Array.unsafe-nth dlist di)]
                                                 (when (= @(DynBody.pocket-id db) pid)
                                                   (let [dbody (DynBody.body db)
-                                                        dbid  @(BlasRigidBody.blas-id dbody)]
-                                                    (when @(Array.unsafe-nth bthm dbid)
-                                                      (let [dgpos (BlasDynamics.geometric-center dbody)]
-                                                        (when (< (Vector3.mag &(Vector3.sub &dgpos &vpos)) (+ r-vol @(DynBody.half-diag db)))
-                                                          (couple-hot-blas-body-into-atmos!
-                                                            atm-h cs &vpos &ivrot
-                                                            (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= @(BlasRigidBody.inst-id dbody) viid))
-                                                            (Array.unsafe-nth blst dbid) pool &dgpos (BlasRigidBody.rot dbody)
-                                                            @(BlasRigidBody.voxel-size dbody) lut dt-th))))))))
+                                                        diid  @(BlasRigidBody.inst-id dbody)
+                                                        dbid  @(BlasRigidBody.blas-id dbody)
+                                                        dgpos (BlasDynamics.geometric-center dbody)]
+                                                    (when (< (Vector3.mag &(Vector3.sub &dgpos &vpos)) (+ r-vol @(DynBody.half-diag db)))
+                                                      (let [dhost? (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= diid viid))]
+                                                        (do
+                                                          (when @(Array.unsafe-nth (GeodeScene.blas-therm sc) dbid)
+                                                            (couple-hot-blas-body-into-atmos!
+                                                              atm-h cs &vpos &ivrot dhost?
+                                                              (Array.unsafe-nth (GeodeScene.blas-list sc) dbid)
+                                                              (GeodeScene.ring-pool sc) &dgpos (BlasRigidBody.rot dbody)
+                                                              @(BlasRigidBody.voxel-size dbody) lut dt-th))
+                                                          (when (> @(PdeAtmosGrid.peak-temp atm-h) 330.0)
+                                                            (couple-cold-blas-sink-into-atmos!
+                                                              sc pid diid dbid atm-h cs &vpos &ivrot dhost?
+                                                              &dgpos (BlasRigidBody.rot dbody)
+                                                              @(BlasRigidBody.voxel-size dbody) lut dt-th)))))))))
                                               (when (/= akind TMV_ATMOS_ANCHOR_FREE)
                                                 (condense-atmos-vol-steam-and-rain! sc vi dt-th)))))
 
                                       (for [ast 0 1]
                                         (do
                                           ;; 2B. Continuous 3D Swept Bow-Shock, Wake Tunnel Evacuation, Karman Vortex Street & Spin Swirl
-                                          ;;     for moving 6-DOF `DynBody`s (6-DOF cut-cell wall compression & `P * dV` now run natively
-                                          ;;     in CPU/GPU `TmvAtmosPde` via `PdeGrid.set-wall-motion!` + `(div-moving ...)`!)
+                                          ;;     for free-flying 6-DOF `DynBody` projectiles (jointed pistons/poppets use exact cut-cell
+                                          ;;     `PdeGrid.set-wall-motion!` + `(div-moving ...)` compression without wake evacuation!)
                                           (let [atm-w (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))]
                                             (when (and cpu-mut-ok? (PdeAtmosGrid.has-gas? atm-w))
                                               (let [nd-w0   (min 63 (Array.length dlist))
@@ -2121,7 +2240,7 @@
                                                           (let [dbody (DynBody.body db)
                                                                 diid  @(BlasRigidBody.inst-id dbody)
                                                                 host? (and (= akind TMV_ATMOS_ANCHOR_BLAS) (= diid viid))]
-                                                            (when (not host?)
+                                                            (when (and (not host?) (not (instance-has-any-joint? sc pid diid)))
                                                               (let [dgpos (BlasDynamics.geometric-center dbody)
                                                                     c-rel (Quaternion.rotate &ivrot &(Vector3.sub &dgpos &vpos))
                                                                     v-rel (Vector3.mul &(Quaternion.rotate &ivrot (BlasRigidBody.vel dbody)) t-rat-a)

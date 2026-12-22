@@ -69,6 +69,9 @@ static float g_tmv_mouse_ndc_x  = 0.0f;
 static float g_tmv_mouse_ndc_y  = 0.0f;
 static double g_tmv_last_hud_t  = 0.0;
 static int   g_tmv_hud_jkind    = 0;
+static int   g_tmv_req_jkind    = -1;
+static int   g_tmv_jdrive_mode  = 2;    /* 0 = Passive Free (Pure P*dA), 1 = Sprang + Preload (Relief Valve), 2 = Motor + PDE */
+static float g_tmv_jspring_sc   = 1.0f; /* 0.2 .. 4.0 multiplier on interactive spring k */
 static int   g_tmv_hud_jpend    = 0;
 static int   g_tmv_hud_jcnt     = 0;
 static int   g_tmv_hud_bp_idx   = 0;
@@ -778,6 +781,9 @@ static double tmv_brush_rad(void)       { return (double)g_tmv_brush_rad; }
 static int    tmv_tool_mode(void)       { return (int)roundf(g_tmv_tool_mode); }
 static int    tmv_fluid_kind(void)      { return (int)roundf(g_tmv_fluid_kind); }
 static int    tmv_gas_kind(void)        { return (int)roundf(g_tmv_gas_kind); }
+static int    tmv_consume_req_jkind(void) { int k = g_tmv_req_jkind; g_tmv_req_jkind = -1; return k; }
+static int    tmv_joint_drive_mode(void)  { return g_tmv_jdrive_mode; }
+static double tmv_joint_spring_scale(void){ return (double)g_tmv_jspring_sc; }
 static int    tmv_is_paused(void)       { return g_tmv_paused; }
 static double tmv_mouse_ndc_x(void)     { return (double)g_tmv_mouse_ndc_x; }
 static double tmv_mouse_ndc_y(void)     { return (double)g_tmv_mouse_ndc_y; }
@@ -815,6 +821,9 @@ void tmv_set_param(int id, float val) {
         case 16: g_tmv_mouse_btns    = (int)roundf(val); break;
         case 17: g_tmv_mouse_ndc_x   = val; break;
         case 18: g_tmv_mouse_ndc_y   = val; break;
+        case 19: g_tmv_req_jkind     = (int)roundf(val); break;
+        case 20: g_tmv_jdrive_mode   = (int)roundf(val); break;
+        case 21: g_tmv_jspring_sc    = val; break;
         default: break;
     }
 }

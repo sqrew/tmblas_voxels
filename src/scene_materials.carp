@@ -98,35 +98,207 @@
           mat    (if (< tips (+ arm-x 0.03)) 7.0f 3.0f)]
       (MatSDF.init d mat)))
 
-  ;; Build preloaded Scale-Invariant Starter Contraption Blueprint `#0` (`"Aether Turbine Rig"`):
+  ;; Starter Blueprint `#1` Part 0 (`vs = 0.05` -> half-span `1.60`): Obsidian Pressure Boiler with Sculpted Gold (`mat=7`)
+  ;; firebox floor and top central `0.64 x 0.64` relief exhaust throat (`100%` airtight `0.40`-thick walls at `cs = 0.125`)!
+  (defn sdf-bp-boiler-vessel [x y z]
+    (let [mx      (* 1.60 x)
+          my      (* 1.60 y)
+          mz      (* 1.60 z)
+          outer-d (CSG.sd-chamfer-box mx (+ my 0.165) mz 0.95 0.685 0.95 0.06)
+          cav-d   (CSG.sd-box mx (+ my 0.10) mz 0.55 0.35 0.55)
+          thrt-d  (CSG.sd-box mx (- my 0.38) mz 0.32 0.22 0.32)
+          void-d  (CSG.dmin cav-d thrt-d)
+          d       (* (CSG.dmax outer-d (- 0.0 void-d)) 0.625)
+          mat     (if (< my -0.44) 7.0f 4.0f)]
+      (MatSDF.init d mat)))
+
+  ;; Starter Blueprint `#1` Part 1 (`vs = 0.05` -> half-span `1.60`): Flanged Cyan-Crystal Poppet Relief Cap + Gold guide stem
+  (defn sdf-bp-boiler-poppet [x y z]
+    (let [mx     (* 1.60 x)
+          my     (* 1.60 y)
+          mz     (* 1.60 z)
+          cap-d  (CSG.sd-chamfer-box mx (+ my 0.01) mz 0.64 0.17 0.64 0.04)
+          stem-d (CSG.sd-chamfer-box mx (- my 0.23) mz 0.14 0.11 0.14 0.03)
+          d      (* (CSG.dmin cap-d stem-d) 0.625)
+          mat    (if (< stem-d cap-d) 7.0f 3.0f)]
+      (MatSDF.init d mat)))
+
+  ;; Starter Blueprint `#2` Part 0 (`vs = 0.05` -> half-span `1.60`): Upright 1-Cylinder 2-Stroke Engine Block
+  ;;   - Sculpted Gold (`mat=7`) firebox cylinder head at bottom (`my < -0.96`) for external Heat-Beam (`Hold H`) or internal SS13 Plasma!
+  ;;   - Obsidian (`mat=4`) cylinder barrel (`0.42`-thick airtight walls) with upper cold Gold radiator cooling fins (`Q_out` heatsink!)
+  ;;   - `+X` Uniflow / 2-Stroke exhaust blowdown port (`my in [-0.30 .. -0.14]`) uncovered automatically near top-of-stroke!
+  ;;   - Integral `-Z` Obsidian Crankshaft Bearing Pillar rising to `my = +1.48` (`0` extra frame weld needed!)
+  (defn sdf-bp-engine-block [x y z]
+    (let [mx     (* 1.60 x)
+          my     (* 1.60 y)
+          mz     (* 1.60 z)
+          cyl-d  (CSG.sd-chamfer-box mx (+ my 0.465) mz 0.88 0.885 0.88 0.05)
+          fin1-d (CSG.sd-box mx (+ my 0.02) mz 0.96 0.055 0.96)
+          fin2-d (CSG.sd-box mx (- my 0.24) mz 0.96 0.055 0.96)
+          fins-d (CSG.dmin fin1-d fin2-d)
+          post-d (CSG.sd-chamfer-box mx (- my 0.92) (+ mz 0.68) 0.28 0.58 0.20 0.04)
+          body-d (CSG.dmin (CSG.dmin cyl-d fins-d) post-d)
+          bore-d (CSG.sd-box mx (- my 0.02) mz 0.46 1.00 0.46)
+          port-d (CSG.sd-box (- mx 0.68) (+ my 0.22) mz 0.30 0.085 0.20)
+          void-d (CSG.dmin bore-d port-d)
+          d      (* (CSG.dmax body-d (- 0.0 void-d)) 0.625)
+          mat    (if (or (< my -0.96) (< fins-d (+ cyl-d 0.01))) 7.0f 4.0f)]
+      (MatSDF.init d mat)))
+
+  ;; Starter Blueprint `#2` Part 1 (`vs = 0.04` -> half-span `1.28`): Airtight Square-Skirt Piston (`0.86 x 0.40 x 0.86`) + Top Wrist-Pin Lug
+  (defn sdf-bp-engine-piston [x y z]
+    (let [mx     (* 1.28 x)
+          my     (* 1.28 y)
+          mz     (* 1.28 z)
+          skrt-d (CSG.sd-chamfer-box mx my mz 0.43 0.20 0.43 0.03)
+          lug-d  (CSG.sd-chamfer-box mx (- my 0.22) mz 0.16 0.10 0.16 0.025)
+          d      (* (CSG.dmin skrt-d lug-d) 0.78125)
+          mat    (if (< lug-d skrt-d) 4.0f 3.0f)]
+      (MatSDF.init d mat)))
+
+  ;; Starter Blueprint `#2` Part 2 (`vs = 0.04` -> half-span `1.28`): Heavy Sculpted Gold (`4,500 kg/m^3`) Flywheel + Rear Axle Hub + Front Eccentric Crank Pin (`R = 0.30`)
+  (defn sdf-bp-engine-flywheel [x y z]
+    (let [mx     (* 1.28 x)
+          my     (* 1.28 y)
+          mz     (* 1.28 z)
+          r-xy   (Double.sqrt (+ (* mx mx) (* my my)))
+          wheel  (CSG.dmax (- r-xy 0.54) (- (Double.abs (+ mz 0.03)) 0.09))
+          hub-d  (CSG.dmax (- r-xy 0.16) (- (Double.abs (+ mz 0.16)) 0.11))
+          dx-p   (- mx 0.27)
+          dy-p   (+ my 0.13)
+          r-pin  (Double.sqrt (+ (* dx-p dx-p) (* dy-p dy-p)))
+          pin-d  (CSG.dmax (- r-pin 0.13) (- (Double.abs (- mz 0.15)) 0.12))
+          arm-d  (CSG.sd-chamfer-box (- mx 0.135) (+ my 0.065) (- mz 0.06) 0.18 0.11 0.07 0.025)
+          d      (* (CSG.dmin (CSG.dmin wheel hub-d) (CSG.dmin pin-d arm-d)) 0.78125)
+          mat    (if (< (CSG.dmin pin-d hub-d) (+ wheel 0.01)) 3.0f 7.0f)]
+      (MatSDF.init d mat)))
+
+  (defn- verified-bp-vox [blas pool vs aloc]
+    (let [v0 (BlasJoints.anchor-local->voxel3 blas vs aloc)]
+      (BlasJoints.snap-to-nearest-solid-voxel3 blas pool &v0)))
+
+  ;; Build preloaded Scale-Invariant Starter Contraption Blueprints (`#0..#2`):
+  ;;   `#0`: `"Aether Turbine Rig"` (Powered + Atmos-wind Hinge rotor)
+  ;;   `#1`: `"Spring-Poppet Relief Boiler"` (Preloaded Hookean `Slider+Sprang` safety valve, `P_crack ~ 178 kPa`!)
+  ;;   `#2`: `"1-Cyl 2-Stroke Crank Engine"` (Pure passive `P*dA` Piston -> `Distance` Conn-Rod -> `Hinge` Gold Flywheel!)
   ;; Uses a temporary scratch `RingPool` that frees immediately (`0` live `GeodeScene.ring-pool` slots consumed at boot!)
   (defn build-starter-blueprints []
-    (let [tmp-pool (RingPool.new 64 2048)
+    (let [tmp-pool (RingPool.new 64 8192)
           b-stat   (PyramidBlas64.new &tmp-pool 64 1)
           b-rot    (PyramidBlas64.new &tmp-pool 64 1)
+          b-boil   (PyramidBlas64.new &tmp-pool 64 1)
+          b-pop    (PyramidBlas64.new &tmp-pool 64 1)
+          b-blk    (PyramidBlas64.new &tmp-pool 64 1)
+          b-pis    (PyramidBlas64.new &tmp-pool 64 1)
+          b-fly    (PyramidBlas64.new &tmp-pool 64 1)
           q0       (Quaternion.identity)
-          ax-y     (Vector3.init 0.0 1.0 0.0)]
+          ax-y     (Vector3.init 0.0 1.0 0.0)
+          ax-z     (Vector3.init 0.0 0.0 1.0)]
       (do
+        ;; `#0`: Aether Turbine Rig (bake -> pack -> free scratch slots immediately!)
         (ignore (SdfBaker.bake-sdf-pyramid! &b-stat &tmp-pool &sdf-bp-turbine-stator))
         (ignore (SdfBaker.bake-sdf-pyramid! &b-rot  &tmp-pool &sdf-bp-turbine-rotor))
-        ;; Reference scale = `1.0`: `vs = 0.05` (`64 * 0.05 = 3.2` span -> `half-diag = 2.6`)
-        ;; Stator at `(0, -0.14, 0)`, Rotor at `(0, +0.28, 0)`, Hinge axle pivot at `(0, +0.18, 0)`:
-        ;;   - `anchor-a = (0, +0.32, 0)` -> voxel `(32, 38, 32)` deep inside solid Obsidian bearing pin (`vy = 24..41`)!
-        ;;   - `anchor-b = (0, -0.10, 0)` -> voxel `(32, 30, 32)` deep inside solid Crystal rotor hub (`vy = 27..36`)!
-        (let [p0 (BlasBlueprints.pack-part
-                   &b-stat &tmp-pool &(Vector3.init 0.0 -0.14 0.0) &q0 0.05 2.4 false)
-              p1 (BlasBlueprints.pack-part
-                   &b-rot  &tmp-pool &(Vector3.init 0.0  0.28 0.0) &q0 0.05 2.6 false)
-              j0 (BlasBlueprintJoint.init
-                   BLAS_JOINT_HINGE 0 1
-                   (Vector3.init 32 38 32)
-                   (Vector3.init 32 30 32)
-                   (Vector3.init 0.0  0.32 0.0)
-                   (Vector3.init 0.0 -0.10 0.0)
-                   (Vector3.copy &ax-y) ax-y q0
-                   1.0 -1.0
-                   5.5 52000.0
-                   0.0 0.0
-                   1.0)]
-          [(BlasBlueprint.init @"Aether Turbine Rig" [p0 p1] [j0])]))))
+        (let [t-p0 (BlasBlueprints.pack-part
+                     &b-stat &tmp-pool &(Vector3.init 0.0 -0.14 0.0) &q0 0.05 2.4 false)
+              t-p1 (BlasBlueprints.pack-part
+                     &b-rot  &tmp-pool &(Vector3.init 0.0  0.28 0.0) &q0 0.05 2.6 false)
+              t-j0 (BlasBlueprintJoint.init
+                     BLAS_JOINT_HINGE 0 1
+                     (Vector3.init 32 38 32)
+                     (Vector3.init 32 30 32)
+                     (Vector3.init 0.0  0.32 0.0)
+                     (Vector3.init 0.0 -0.10 0.0)
+                     (Vector3.copy &ax-y) (Vector3.copy &ax-y) (Quaternion.copy &q0)
+                     1.0 -1.0
+                     5.5 52000.0
+                     0.0 0.0 0.0
+                     0.0 0.0
+                     1.0)]
+          (do
+            (PyramidBlas64.clear! &b-stat &tmp-pool)
+            (PyramidBlas64.clear! &b-rot  &tmp-pool)
+
+            ;; `#1`: Spring-Poppet Relief Boiler (`P_crack = 48000 * 0.42 / (0.35 * 562.5) ~ 102.4 kPa` across all scales!)
+            (ignore (SdfBaker.bake-sdf-pyramid! &b-boil &tmp-pool &sdf-bp-boiler-vessel))
+            (ignore (SdfBaker.bake-sdf-pyramid! &b-pop  &tmp-pool &sdf-bp-boiler-poppet))
+            (let [v-p0 (BlasBlueprints.pack-part
+                         &b-boil &tmp-pool &(Vector3.init 0.0 -0.10 0.0) &q0 0.05 2.65 false)
+                  v-p1 (BlasBlueprints.pack-part
+                         &b-pop  &tmp-pool &(Vector3.init 0.0  0.60 0.0) &q0 0.05 1.80 false)
+                  v-aa (Vector3.init 0.0  0.52 -0.44)
+                  v-ab (Vector3.init 0.0 -0.18 -0.44)
+                  v-va (verified-bp-vox &b-boil &tmp-pool 0.05 &v-aa)
+                  v-vb (verified-bp-vox &b-pop  &tmp-pool 0.05 &v-ab)
+                  v-j0 (BlasBlueprintJoint.init
+                         BLAS_JOINT_SLIDER 0 1
+                         v-va v-vb
+                         v-aa v-ab
+                         (Vector3.copy &ax-y) (Vector3.copy &ax-y) (Quaternion.copy &q0)
+                         0.0 0.46
+                         0.0 0.0
+                         48000.0 3400.0 -0.42
+                         0.0 0.0
+                         0.0)]
+              (do
+                (PyramidBlas64.clear! &b-boil &tmp-pool)
+                (PyramidBlas64.clear! &b-pop  &tmp-pool)
+
+                ;; `#2`: 1-Cyl 2-Stroke Crank Engine (mid-power-stroke `dx = +0.27, dy = -0.13` crank throw `R = 0.30`, `L_rod = 1.35`)
+                (ignore (SdfBaker.bake-sdf-pyramid! &b-blk &tmp-pool &sdf-bp-engine-block))
+                (ignore (SdfBaker.bake-sdf-pyramid! &b-pis &tmp-pool &sdf-bp-engine-piston))
+                (ignore (SdfBaker.bake-sdf-pyramid! &b-fly &tmp-pool &sdf-bp-engine-flywheel))
+                (let [e-p0   (BlasBlueprints.pack-part
+                               &b-blk &tmp-pool &(Vector3.init 0.0 -0.20   0.0)   &q0 0.05 2.75 false)
+                      e-p1   (BlasBlueprints.pack-part
+                               &b-pis &tmp-pool &(Vector3.init 0.0 -0.5627 0.0)   &q0 0.04 1.25 false)
+                      e-p2   (BlasBlueprints.pack-part
+                               &b-fly &tmp-pool &(Vector3.init 0.0  1.05  -0.24)  &q0 0.04 1.45 false)
+                      ;; `j0`: Passive bore Slider (`Block <-> Piston` along `+Y`)
+                      e-s-aa (Vector3.init 0.0 -0.3627 -0.45)
+                      e-s-ab (Vector3.init 0.0  0.0    -0.45)
+                      e-j0   (BlasBlueprintJoint.init
+                               BLAS_JOINT_SLIDER 0 1
+                               (verified-bp-vox &b-blk &tmp-pool 0.05 &e-s-aa)
+                               (verified-bp-vox &b-pis &tmp-pool 0.04 &e-s-ab)
+                               e-s-aa e-s-ab
+                               (Vector3.copy &ax-y) (Vector3.copy &ax-y) (Quaternion.copy &q0)
+                               -0.34 0.56
+                               0.0 0.0
+                               0.0 0.0 0.0
+                               0.0 0.0
+                               0.0)
+                      ;; `j1`: Passive Crankshaft Hinge (`Block <-> Gold Flywheel` along `+Z`)
+                      e-h-aa (Vector3.init 0.0 1.25 -0.48)
+                      e-h-ab (Vector3.init 0.0 0.0  -0.24)
+                      e-j1   (BlasBlueprintJoint.init
+                               BLAS_JOINT_HINGE 0 2
+                               (verified-bp-vox &b-blk &tmp-pool 0.05 &e-h-aa)
+                               (verified-bp-vox &b-fly &tmp-pool 0.04 &e-h-ab)
+                               e-h-aa e-h-ab
+                               (Vector3.copy &ax-z) (Vector3.copy &ax-z) (Quaternion.copy &q0)
+                               1.0 -1.0
+                               0.0 0.0
+                               0.0 0.0 0.0
+                               0.0 0.0
+                               0.0)
+                      ;; `j2`: Rigid Two-Point Connecting Rod (`Piston Wrist-Pin <-> Flywheel Crank-Pin`, coplanar at `z = 0.00`!)
+                      e-r-aa (Vector3.init 0.0   0.16  0.0)
+                      e-r-ab (Vector3.init 0.27 -0.13  0.24)
+                      r-vec  (Vector3.sub &(Vector3.init 0.27 0.92 0.0) &(Vector3.init 0.0 -0.4027 0.0))
+                      l-rod  (Vector3.mag &r-vec)
+                      r-dir  (Vector3.normalize &r-vec)
+                      e-j2   (BlasBlueprintJoint.init
+                               BLAS_JOINT_DISTANCE 1 2
+                               (verified-bp-vox &b-pis &tmp-pool 0.04 &e-r-aa)
+                               (verified-bp-vox &b-fly &tmp-pool 0.04 &e-r-ab)
+                               e-r-aa e-r-ab
+                               (Vector3.copy &r-dir) r-dir q0
+                               l-rod l-rod
+                               0.0 0.0
+                               0.0 0.0 l-rod
+                               0.0 0.0
+                               0.0)]
+                  [(BlasBlueprint.init @"Aether Turbine Rig"          [t-p0 t-p1]      [t-j0])
+                   (BlasBlueprint.init @"Spring-Poppet Relief Boiler" [v-p0 v-p1]      [v-j0])
+                   (BlasBlueprint.init @"1-Cyl 2-Stroke Crank Engine" [e-p0 e-p1 e-p2] [e-j0 e-j1 e-j2])]))))))))
 )

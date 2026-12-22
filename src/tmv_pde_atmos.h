@@ -2782,6 +2782,147 @@ static inline void tmv_patm_couple_hot_blas_c(
     io_stats4[3] = (double)woke;
 }
 
+/* Fast sparse solid-to-gas conductive HEATSINK (`Q_out` cooling!) for cold Sculpted Gold (`mid == 7u && tq <= 2u`,
+ * `kappa = 3.80` radiator fins!) and Glacial Ice (`mid == 19u && tq == 0u`, `273.15 K` cryogenic cooling jacket!).
+ * Cools adjacent hot cylinder/chamber gas (`tgas > wall_tk + 20 K`) and outputs up to `16` warmed Ice jacket
+ * voxel `[vx, vy, vz]` triples into `out_ice48` (`io_stats4 = [cooled_cnt, woke_flag, ice_warmed_cnt, min_tnew]`)! */
+static inline void tmv_patm_couple_cold_sink_blas_c(
+    const uint32_t* bdir, const uint32_t* bhdr, const uint32_t* bpool,
+    int bdim, int allow_gold,
+    const float* mat_lut,
+    const uint8_t* prev_solid,
+    const uint32_t* pdir, uint32_t* phdr, float* pbuf,
+    double dt_th,
+    const double* aff12,
+    double* io_stats4,
+    uint32_t* dirty_bmap16,
+    int* out_ice48
+) {
+    if (!bdir || !bhdr || !bpool || !prev_solid || !pdir || !phdr || !pbuf || !aff12 || !io_stats4 || dt_th <= 1.0e-6) return;
+    const float a0x = (float)aff12[0], a0y = (float)aff12[1], a0z = (float)aff12[2];
+    const float dxx = (float)aff12[3], dxy = (float)aff12[4], dxz = (float)aff12[5];
+    const float dyx = (float)aff12[6], dyy = (float)aff12[7], dyz = (float)aff12[8];
+    const float dzx = (float)aff12[9], dzy = (float)aff12[10], dzz = (float)aff12[11];
+    const int n_bricks = bdim * bdim * bdim;
+    static const int dx6[6] = {-1, 1, 0, 0, 0, 0};
+    static const int dy6[6] = {0, 0, -1, 1, 0, 0};
+    static const int dz6[6] = {0, 0, 0, 0, -1, 1};
+
+    int   cooled   = 0;
+    int   woke     = 0;
+    int   n_ice    = 0;
+    float min_tnew = 9999.0f;
+
+    const float rad_ax = 1.5f * (fabsf(dxx) + fabsf(dyx) + fabsf(dzx)) + 0.05f;
+    const float rad_ay = 1.5f * (fabsf(dxy) + fabsf(dyy) + fabsf(dzy)) + 0.05f;
+    const float rad_az = 1.5f * (fabsf(dxz) + fabsf(dyz) + fabsf(dzz)) + 0.05f;
+
+    for (int bi = 0; bi < n_bricks; bi++) {
+        uint32_t sl = bdir[bi];
+        if (sl == 0u) continue;
+        int is_fold = ((sl & CPDE_FOLD_BIT) != 0u);
+        uint32_t fold_mid = is_fold ? (sl & 255u) : 0u;
+        if (is_fold && !((allow_gold && fold_mid == 7u) || fold_mid == 19u)) continue;
+
+        int bz = bi / (bdim * bdim);
+        int rem = bi - bz * (bdim * bdim);
+        int by = rem / bdim;
+        int bx = rem - by * bdim;
+
+        const float vcx = (float)(bx * 4) + 1.5f;
+        const float vcy = (float)(by * 4) + 1.5f;
+        const float vcz = (float)(bz * 4) + 1.5f;
+        const float acx = a0x + vcx * dxx + vcy * dyx + vcz * dzx;
+        if (acx < 1.0f - rad_ax || acx > 31.0f + rad_ax) continue;
+        const float acy = a0y + vcx * dxy + vcy * dyy + vcz * dzy;
+        if (acy < 1.0f - rad_ay || acy > 31.0f + rad_ay) continue;
+        const float acz = a0z + vcx * dxz + vcy * dyz + vcz * dzz;
+        if (acz < 1.0f - rad_az || acz > 31.0f + rad_az) continue;
+
+        const uint32_t* bh8   = NULL;
+        const uint32_t* cells = NULL;
+        if (!is_fold) {
+            uint32_t bpid = sl & CPDE_PAYLOAD30;
+            bh8 = &bhdr[(size_t)bpid * 8u];
+            if ((bh8[0] | bh8[1]) == 0u) continue;
+            cells = &bpool[(size_t)bpid * 64u];
+        }
+
+        for (int bit = 0; bit < 64; bit++) {
+            uint32_t mid = fold_mid;
+            uint32_t tq  = 0u;
+            float wall_tk = (fold_mid == 19u) ? 273.15f : 300.0f;
+            if (!is_fold) {
+                uint32_t raw = cells[bit];
+                mid = raw & 255u;
+                if (!((allow_gold && mid == 7u) || mid == 19u)) continue;
+                tq = (raw >> 16u) & 0x7Fu;
+                if (mid == 7u  && tq > 1u)  continue;
+                if (mid == 19u && tq != 0u) continue;
+                if (!cblas_voxel_inside_sdf(raw)) continue;
+                if (!cpde_hdr_bit(bh8, 0, bit)) continue;
+                wall_tk = (mid == 19u) ? 273.15f : cblas_get_voxel_temp_k(raw);
+            }
+
+            int lx = bit & 3, ly = (bit >> 2) & 3, lz = (bit >> 4) & 3;
+            int ivx = bx * 4 + lx, ivy = by * 4 + ly, ivz = bz * 4 + lz;
+            float vx = (float)ivx, vy = (float)ivy, vz = (float)ivz;
+            int ax = (int)floorf(a0x + vx * dxx + vy * dyx + vz * dzx);
+            int ay = (int)floorf(a0y + vx * dxy + vy * dyy + vz * dzy);
+            int az = (int)floorf(a0z + vx * dxz + vy * dyz + vz * dzz);
+            if (ax < 1 || ax > 30 || ay < 1 || ay > 30 || az < 1 || az > 30) continue;
+
+            float th_k  = mat_lut ? fmaxf(0.35f, mat_lut[mid * 4u + 1u]) : ((mid == 7u) ? 3.8f : 1.4f);
+            float alpha = fminf(0.55f, 0.95f * th_k * (float)dt_th);
+            int ice_hit = 0;
+
+            for (int k = 0; k < 6; k++) {
+                int nx = ax + dx6[k], ny = ay + dy6[k], nz = az + dz6[k];
+                int nid = tmv_patm_idx(nx, ny, nz);
+                if (prev_solid[nid] != 0u) continue;
+                int pbi = ((nz >> 2) * 8 + (ny >> 2)) * 8 + (nx >> 2);
+                uint32_t psl = pdir[pbi];
+                if (psl == 0u || (psl & CPDE_FOLD_BIT) != 0u) continue;
+                uint32_t ppid = psl & CPDE_PAYLOAD30;
+                uint32_t* ph8 = &phdr[(size_t)ppid * 8u];
+                int pbit = cpde_local_bit(nx & 3, ny & 3, nz & 3);
+                if (cpde_hdr_bit(ph8, 2, pbit)) continue;
+
+                size_t psb = (size_t)ppid * TMV_PATM_STRIDE + (size_t)pbit;
+                float rho  = pbuf[psb + 0u * 64u];
+                float tgas = pbuf[psb + 4u * 64u];
+                if (rho * TMV_PATM_R_GAS * tgas > 50.0f && tgas > wall_tk + 20.0f) {
+                    float dT   = alpha * (tgas - wall_tk);
+                    float tnew = fmaxf(wall_tk, tgas - dT);
+                    pbuf[psb + 4u * 64u] = tnew;
+                    uint32_t msk = 1u << (uint32_t)(pbit & 31);
+                    int woff = pbit >> 5;
+                    ph8[0 + woff] |= msk;
+                    ph8[4 + woff] |= msk;
+                    if (dirty_bmap16 && ppid > 0u && ppid < 512u) {
+                        dirty_bmap16[ppid >> 5u] |= (1u << (ppid & 31u));
+                    }
+                    if (tnew < min_tnew) min_tnew = tnew;
+                    if (dT > 1.5f) woke = 1;
+                    if (mid == 19u && tgas > 440.0f && dT > 18.0f) ice_hit = 1;
+                    cooled++;
+                }
+            }
+            if (ice_hit && out_ice48 && n_ice < 16) {
+                out_ice48[n_ice * 3 + 0] = ivx;
+                out_ice48[n_ice * 3 + 1] = ivy;
+                out_ice48[n_ice * 3 + 2] = ivz;
+                n_ice++;
+            }
+        }
+    }
+
+    io_stats4[0] = (double)cooled;
+    io_stats4[1] = (double)woke;
+    io_stats4[2] = (double)n_ice;
+    io_stats4[3] = (double)min_tnew;
+}
+
 /* Closed 3-Phase `H2O` Condensation & Sub-Zero Snow/Ice Desublimation Kernel
  * (`Gas Steam ch 2 -> Cold Wall Latent Heat + Liquid Rain OR Sub-270K Snow / Rime Ice`):
  *   - Chills hot humid boundary steam (`ch 2 > 0.12`) touching cold solid rock walls (`prev_solid[nid] != 0`) toward `wall_tk_def`

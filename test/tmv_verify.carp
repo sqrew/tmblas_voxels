@@ -2618,10 +2618,10 @@
                     w-rel  (Vector3.mag &(Vector3.sub (BlasRigidBody.omega (DynBody.body db-vb))
                                                       (BlasRigidBody.omega (DynBody.body db-va))))]
                 (set! state (Test.assert-true &state
-                  (and (= nbp-0 1)
+                  (and (= nbp-0 3)
                        (and (>= iid-m0 0)
-                            (and (= cap-id 1)
-                                 (and (= nbp-1 2)
+                            (and (= cap-id nbp-0)
+                                 (and (= nbp-1 (+ nbp-0 1))
                                       (and (>= iid-v0 0)
                                            (and (= (- nsh-v1 nsh-v0) 2)
                                                 (and (= (- nj-v1 nj-v0) 1)
@@ -3727,7 +3727,172 @@
                                            (and (> nf-m1 nf-m0)
                                                 (and (> @(Vector3.x &cm-mlt) 0.5)
                                                      (= @(Vector3.y &cm-mlt) 0.0))))))))
-                  "917 kg/m^3 Glacial Ice floats upward in 1000 kg/m^3 Water via Archimedes buoyancy, and melting Glacial Ice spawns pure Liquid Water with 0.0 Magma!")))))))
+                  "917 kg/m^3 Glacial Ice floats upward in 1000 kg/m^3 Water via Archimedes buoyancy, and melting Glacial Ice spawns pure Liquid Water with 0.0 Magma!")))))
+
+          ;; 28D. Blueprint `#1` (`"Spring-Poppet Relief Boiler"`): First-Principles `P*dA` Valve Seating, Overpressure Cracking, Venting & Spring Reseating!
+          (let [vb-sc   (GeodeScene.build)
+                pmac    @(GeodeScene.pock-macro &vb-sc)
+                q0      (Quaternion.identity)
+                p-stnd  (Vector3.init 0.0 21.0 0.0)
+                p-bolt  (Vector3.init 0.0 20.25 0.0)
+                ay      (Vector3.init 0.0 1.0 0.0)
+                nbp     (GeodeScene.blueprint-count &vb-sc)
+                nsh0    (Array.length (GeodeScene.shards &vb-sc))
+                iid-b0  (GeodeScene.stamp-blueprint-in-pocket! &vb-sc 1 pmac &p-stnd &q0 1.0)
+                di-boil nsh0
+                di-pop  (+ nsh0 1)
+                iid-pop @(BlasRigidBody.inst-id (DynBody.body (Array.unsafe-nth (GeodeScene.shards &vb-sc) di-pop)))
+                bid-b0  @(BlasRigidBody.blas-id (DynBody.body (Array.unsafe-nth (GeodeScene.shards &vb-sc) di-boil)))]
+            (do
+              (GeodeScene.set-time-dilation-on! &vb-sc false)
+              ;; Bolt the solid Gold base (`y = 20.25`) of the Boiler Vessel (`iid-b0`) to the cavern test-stand frame (`-1`)!
+              (ignore (GeodeScene.add-joint-between-instances!
+                        &vb-sc pmac -1 iid-b0 BLAS_JOINT_WELD &p-bolt &ay 1.0 -1.0 0.0 0.0 0.0 0.0 0.0))
+              (let [vi-b  (GeodeScene.find-or-create-atmos-for-blas! &vb-sc pmac iid-b0 bid-b0)
+                    y-p0  (- @(Vector3.y (BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards &vb-sc) di-pop))))
+                             @(Vector3.y (BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards &vb-sc) di-boil)))))]
+                (do
+                  (GeodeScene.sync-atmos-vol-solids! &vb-sc vi-b)
+                  ;; 1. Sub-cracking full-chamber pressure (`~60 kPa < 102 kPa` Air): Poppet stays seated (`|lift| < 0.03 m`) & sealed!
+                  (ignore (PdeAtmosGrid.inject-sphere!
+                            (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &vb-sc) vi-b))
+                            16.0 15.0 16.0 5.5 0 75.0 305.0))
+                  (for [st 0 16]
+                    (GeodeScene.step-orbits! &vb-sc 0.016))
+                  (let [y-sub    (- @(Vector3.y (BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards &vb-sc) di-pop))))
+                                    @(Vector3.y (BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards &vb-sc) di-boil)))))
+                        lift-sub (- y-sub y-p0)
+                        p-sub    (PdeAtmosGrid.sample-pres-at-local
+                                   (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &vb-sc) vi-b))
+                                   0.0 -0.10 0.0)]
+                    (do
+                      ;; 2. Overpressure (`+420 kPa` hot Air -> `> 360 kPa >> 102 kPa`): Poppet cracks open via `P*dA`, vents gas, & reseats!
+                      (ignore (PdeAtmosGrid.inject-sphere!
+                                (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &vb-sc) vi-b))
+                                16.0 15.0 16.0 5.8 0 420.0 540.0))
+                      (let [p-peak   (PdeAtmosGrid.sample-pres-at-local
+                                       (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &vb-sc) vi-b))
+                                       0.0 -0.10 0.0)
+                            max-lift 0.0]
+                        (do
+                          (for [st 0 72]
+                            (do
+                              (GeodeScene.step-orbits! &vb-sc 0.016)
+                              (let [yc (- @(Vector3.y (BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards &vb-sc) di-pop))))
+                                          @(Vector3.y (BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards &vb-sc) di-boil)))))
+                                    lf (- yc y-p0)]
+                                (when (> lf max-lift)
+                                  (set! max-lift lf)))))
+                          (let [y-end    (- @(Vector3.y (BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards &vb-sc) di-pop))))
+                                            @(Vector3.y (BlasRigidBody.com-pos (DynBody.body (Array.unsafe-nth (GeodeScene.shards &vb-sc) di-boil)))))
+                                lift-end (- y-end y-p0)
+                                p-end    (PdeAtmosGrid.sample-pres-at-local
+                                           (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &vb-sc) vi-b))
+                                           0.0 -0.10 0.0)]
+                            (do
+                              (ignore iid-pop)
+                              (set! state (Test.assert-true &state
+                                (and (>= nbp 3)
+                                     (and (>= iid-b0 0)
+                                          (and (= @(GeodeScene.broken-joint-count &vb-sc) 0)
+                                               (and (< (Double.abs lift-sub) 0.03)
+                                                    (and (> p-sub 35.0)
+                                                         (and (> max-lift 0.05)
+                                                              (and (< p-end (* 0.75 p-peak))
+                                                                   (< lift-end (* 0.75 max-lift)))))))))
+                                "Blueprint #1 Spring-Poppet Relief Boiler stays seated below cracking pressure, lifts open under >350 kPa P*dA overpressure, vents gas, & reseats!"))))))))))))
+
+          ;; 28E. Blueprint `#2` (`"1-Cyl 2-Stroke Crank Engine"`): Pure `P*dA` Piston -> Rigid `Distance` Conn-Rod -> `Hinge` Gold Flywheel + Cold Heatsink!
+          (let [en-sc   (GeodeScene.build)
+                pmac    @(GeodeScene.pock-macro &en-sc)
+                q0      (Quaternion.identity)
+                z3      (Vector3.init 0.0 0.0 0.0)
+                p-stnd2 (Vector3.init 0.0 21.0 0.0)
+                p-bolt2 (Vector3.init 0.0 19.65 0.0)
+                ay      (Vector3.init 0.0 1.0 0.0)
+                nsh0    (Array.length (GeodeScene.shards &en-sc))
+                nj0     (Array.length (GeodeScene.joints &en-sc))
+                iid-blk (GeodeScene.stamp-blueprint-in-pocket! &en-sc 2 pmac &p-stnd2 &q0 1.0)
+                di-blk  nsh0
+                di-pis  (+ nsh0 1)
+                di-fly  (+ nsh0 2)
+                bid-blk @(BlasRigidBody.blas-id (DynBody.body (Array.unsafe-nth (GeodeScene.shards &en-sc) di-blk)))
+                rod-j   (GeodeJoint.joint (Array.unsafe-nth (GeodeScene.joints &en-sc) (+ nj0 2)))
+                l-rod0  @(BlasJoint.spring-rest rod-j)]
+            (do
+              (GeodeScene.set-time-dilation-on! &en-sc false)
+              ;; Bolt the solid Gold pedestal (`y = 19.65`) of the Engine Block (`iid-blk`) to the test-stand frame (`-1`)!
+              (ignore (GeodeScene.add-joint-between-instances!
+                        &en-sc pmac -1 iid-blk BLAS_JOINT_WELD &p-bolt2 &ay 1.0 -1.0 0.0 0.0 0.0 0.0 0.0))
+              (let [vi-e   (GeodeScene.find-or-create-atmos-for-blas! &en-sc pmac iid-blk bid-blk)
+                    y-pis0 @(Vector3.y (BlasRigidBody.com-pos
+                                         (DynBody.body (Array.unsafe-nth (GeodeScene.shards &en-sc) di-pis))))]
+                (do
+                  (GeodeScene.sync-atmos-vol-solids! &en-sc vi-e)
+                  ;; Inject high-pressure `720 K` expanding combustion charge in the sealed cylinder chamber below the piston (`gy ~ 10.0`)!
+                  (ignore (PdeAtmosGrid.inject-sphere!
+                            (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &en-sc) vi-e))
+                            16.0 10.0 16.0 3.2 0 460.0 720.0))
+                  (let [max-dy  0.0
+                        max-wz  0.0]
+                    (do
+                      (for [st 0 36]
+                        (do
+                          (GeodeScene.step-orbits! &en-sc 0.016)
+                          (let [b-pis (DynBody.body (Array.unsafe-nth (GeodeScene.shards &en-sc) di-pis))
+                                b-fly (DynBody.body (Array.unsafe-nth (GeodeScene.shards &en-sc) di-fly))
+                                dy-p  (- @(Vector3.y (BlasRigidBody.com-pos b-pis)) y-pis0)
+                                wz-f  (Double.abs @(Vector3.z (BlasRigidBody.omega b-fly)))]
+                            (do
+                              (when (> dy-p max-dy) (set! max-dy dy-p))
+                              (when (> wz-f max-wz) (set! max-wz wz-f))))))
+                      (let [b-pis1  (DynBody.body (Array.unsafe-nth (GeodeScene.shards &en-sc) di-pis))
+                            b-fly1  (DynBody.body (Array.unsafe-nth (GeodeScene.shards &en-sc) di-fly))
+                            has-rj? (> (Array.length (GeodeScene.joints &en-sc)) (+ nj0 2))
+                            rod-err (if (not has-rj?)
+                                      999.0
+                                      (let [rj1     (GeodeJoint.joint (Array.unsafe-nth (GeodeScene.joints &en-sc) (+ nj0 2)))
+                                            gp-pis1 (BlasDynamics.geometric-center b-pis1)
+                                            gp-fly1 (BlasDynamics.geometric-center b-fly1)
+                                            r-wrst1 (Quaternion.rotate (BlasRigidBody.rot b-pis1) (BlasJoint.anchor-a rj1))
+                                            r-crnk1 (Quaternion.rotate (BlasRigidBody.rot b-fly1) (BlasJoint.anchor-b rj1))
+                                            p-wrist (Vector3.add &gp-pis1 &r-wrst1)
+                                            p-crank (Vector3.add &gp-fly1 &r-crnk1)
+                                            rod-dif (Vector3.sub &p-crank &p-wrist)]
+                                        (Double.abs (- (Vector3.mag &rod-dif) l-rod0))))
+                            ;; Also verify conductive cold-end heatsink (`Glacial Ice` cooling hot `680 K` gas & warming Ice jacket!)
+                            p-ice   (Vector3.init 0.0 20.80 0.0)
+                            ok-ice  (GeodeScene.spawn-glacial-iceberg-shard! &en-sc pmac &p-ice &z3 0.06)
+                            di-ice  (- (Array.length (GeodeScene.shards &en-sc)) 1)
+                            b-ice   (DynBody.body (Array.unsafe-nth (GeodeScene.shards &en-sc) di-ice))
+                            iid-ice @(BlasRigidBody.inst-id b-ice)
+                            bid-ice @(BlasRigidBody.blas-id b-ice)
+                            av-e    (Array.unsafe-nth (GeodeScene.atmos-vols &en-sc) vi-e)
+                            atm-e   (AtmosVolume.grid av-e)
+                            cs-e    (PdeAtmosGrid.cell-size atm-e)]
+                        (do
+                          (ignore (PdeAtmosGrid.inject-sphere! atm-e 16.0 16.0 16.0 5.0 0 220.0 680.0))
+                          (let [t-hot0 (PdeGrid.sum-channel (PdeAtmosGrid.pgrid atm-e) 4)
+                                vpos-e @(AtmosVolume.local-pos av-e)
+                                ivrt-e (Quaternion.conjugate (AtmosVolume.local-rot av-e))
+                                gp-ice (BlasDynamics.geometric-center b-ice)]
+                            (do
+                              (GeodeScene.couple-cold-blas-sink-into-atmos!
+                                &en-sc pmac iid-ice bid-ice atm-e cs-e &vpos-e &ivrt-e false
+                                &gp-ice (BlasRigidBody.rot b-ice) @(BlasRigidBody.voxel-size b-ice)
+                                (PdeGrid.mat-lut (GeodeScene.pde-grid &en-sc)) 0.20)
+                              (let [t-hot1   (PdeGrid.sum-channel (PdeAtmosGrid.pgrid atm-e) 4)
+                                    ice-ubid @(BlasRigidBody.blas-id (DynBody.body (Array.unsafe-nth (GeodeScene.shards &en-sc) di-ice)))
+                                    ice-thm? @(Array.unsafe-nth (GeodeScene.blas-therm &en-sc) ice-ubid)]
+                                (set! state (Test.assert-true &state
+                                  (and (>= iid-blk 0)
+                                       (and (> max-dy 0.05)
+                                            (and (> max-wz 0.20)
+                                                 (and (< rod-err 0.03)
+                                                      (and ok-ice
+                                                           (and (< t-hot1 (- t-hot0 50.0))
+                                                                ice-thm?))))))
+                                  "Blueprint #2 1-Cyl 2-Stroke Crank Engine converts P*dA cylinder pressure into Piston stroke & Gold Flywheel spin (<3cm rod error), and Ice heatsink cools hot gas!")))))))))))))))
     state))
 
 (defn main []

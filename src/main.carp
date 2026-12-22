@@ -71,6 +71,9 @@
 (register tmv-tool-mode         (Fn [] Int)                                                    "tmv_tool_mode")
 (register tmv-fluid-kind        (Fn [] Int)                                                    "tmv_fluid_kind")
 (register tmv-gas-kind          (Fn [] Int)                                                    "tmv_gas_kind")
+(register tmv-consume-req-jkind (Fn [] Int)                                                    "tmv_consume_req_jkind")
+(register tmv-joint-drive-mode  (Fn [] Int)                                                    "tmv_joint_drive_mode")
+(register tmv-joint-spring-scale (Fn [] Double)                                                "tmv_joint_spring_scale")
 (register tmv-is-paused         (Fn [] Int)                                                    "tmv_is_paused")
 (register tmv-mouse-ndc-x       (Fn [] Double)                                                 "tmv_mouse_ndc_x")
 (register tmv-mouse-ndc-y       (Fn [] Double)                                                 "tmv_mouse_ndc_y")
@@ -474,6 +477,11 @@
           (TmvApp.set-prev-wall! app now-t)
           (TmvApp.set-fps-ema! app ema)
           (TmvApp.set-brush-cd! app (max 0.0 (- @(TmvApp.brush-cd app) dt)))
+          (ignore (GeodeScene.select-joint-drive-mode! (TmvApp.scene app) (tmv-joint-drive-mode)))
+          (ignore (GeodeScene.select-joint-spring-scale! (TmvApp.scene app) (tmv-joint-spring-scale)))
+          (let [rjk (tmv-consume-req-jkind)]
+            (when (>= rjk 0)
+              (ignore (GeodeScene.select-joint-kind! (TmvApp.scene app) rjk))))
 
           ;; 1. Handle UI / Hotkey Commands (`1..5` Bookmarks, `F` Lock, `V` View, `T` Tool, `G` Boulder, `K` Kick,
           ;;    `B` Bonk 2 Water Globs, `M` Bonk Water vs Magma, `U` Water Glob, `O` Magma Glob, `H` Heat Beam, `P` Pause, `R` Reset)

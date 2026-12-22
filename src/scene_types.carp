@@ -292,7 +292,9 @@
   tmelt-lut          (Array Float)         ;; Unified `256`-material melting point LUT (`Kelvin`) for passive & beam phase change!
   joints             (Array GeodeJoint)    ;; Active 6-DOF bilateral constraints (`Weld`, `Ball`, `Hinge+Motor`, `Slider+Piston`)!
   broken-joint-count Int                   ;; Telemetry: count of joints snapped by force/torque overload or melted/shattered anchors
-  joint-kind-sel     Int                   ;; Selected joint kind for interactive rigging (`0=Weld, 1=Ball, 2=Hinge, 3=Slider`)
+  joint-kind-sel     Int                   ;; Selected joint kind for interactive rigging (`0=Weld, 1=Ball, 2=Hinge, 3=Slider, 4=Rod, 5=Sprang, 6=Rope`)
+  joint-drive-mode   Int                   ;; `0=Passive Free (Pure P*dA)`, `1=Sprang + Preload (Relief Valve)`, `2=Motor + PDE`
+  joint-spring-scale Double                ;; Interactive spring stiffness multiplier (`0.2 .. 4.0`, default `1.0`)
   joint-pend-pid     Int                   ;; Pending first-click pocket (`-1` = none)
   joint-pend-iid     Int                   ;; Pending first-click instance (`-1` = world anchor)
   joint-pend-vox     (Vector3 Int)         ;; Pending first-click voxel

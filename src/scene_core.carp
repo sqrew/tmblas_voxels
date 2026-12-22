@@ -672,6 +672,8 @@
                       []
                       0
                       BLAS_JOINT_HINGE
+                      2
+                      1.0
                       -1
                       -1
                       (Vector3.init -1 -1 -1)

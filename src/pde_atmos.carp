@@ -354,6 +354,17 @@
               double dt_th, double* aff12, double* st4, uint32_t* dbm)"
   "$DECL { tmv_patm_couple_hot_blas_c(bdir, bhdr, bpool, bdm, lut, ps, pdir, phdr, pbuf, dt_th, aff12, st4, dbm); }")
 
+(deftemplate tmv-patm-couple-cold-sink-blas-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int
+       (Ptr Float) (Ptr Byte)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       Double (Ptr Double) (Ptr Double) (Ptr Uint32) (Ptr Int)] ())
+  "void $NAME(uint32_t* bdir, uint32_t* bhdr, uint32_t* bpool, int bdm, int ag,
+              float* lut, uint8_t* ps,
+              uint32_t* pdir, uint32_t* phdr, float* pbuf,
+              double dt_th, double* aff12, double* st4, uint32_t* dbm, int* ice48)"
+  "$DECL { tmv_patm_couple_cold_sink_blas_c(bdir, bhdr, bpool, bdm, ag, lut, ps, pdir, phdr, pbuf, dt_th, aff12, st4, dbm, ice48); }")
+
 (deftemplate tmv-step-solid-thermal-blas-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int Int
        (Ptr Float) Double

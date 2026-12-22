@@ -167,12 +167,15 @@
                                       &ba &bb &cent rloc
                                       @(GeodeJoint.pde-motor-gain gj))))))))))
 
-                    ;; Keep library bounded (`<= 12` slots, preserving Starter Blueprint `#0`!)
+                    ;; Keep library bounded (`<= 12` slots, preserving Starter Blueprints `#0..#2`!)
                     (when (>= (Array.length (GeodeScene.blueprints sc)) 12)
                       (let [old  (GeodeScene.blueprints sc)
-                            kept (the (Array BlasBlueprint) [@(Array.unsafe-nth old 0)])]
+                            n0   (min 3 (Array.length old))
+                            kept (the (Array BlasBlueprint) [])]
                         (do
-                          (for [m 2 (Array.length old)]
+                          (for [s0 0 n0]
+                            (Array.push-back! &kept @(Array.unsafe-nth old s0)))
+                          (for [m (+ n0 1) (Array.length old)]
                             (Array.push-back! &kept @(Array.unsafe-nth old m)))
                           (GeodeScene.set-blueprints! sc kept))))
 

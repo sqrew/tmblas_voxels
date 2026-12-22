@@ -162,13 +162,40 @@
       <button id="btn-sdf" class="active" style="grid-column: span 2;" onclick="toggleSdfUi()">N · Surface: Smooth Sub-Voxel SDF (sdf_q8)</button>
     </div>
 
-    <div class="sec-lbl">6-DOF Joints, Motors &amp; Scale-Invariant Blueprints</div>
+    <div class="sec-lbl">6-DOF Joints, Sprangs, Valves &amp; Blueprints</div>
     <div class="btn-grid">
-      <button id="btn-jkind" onclick="sendCmd(22)">6 · Joint: Weld</button>
+      <button id="btn-jkind" onclick="sendCmd(22)">6 · Joint: Hinge</button>
       <button id="btn-jrig" onclick="activateJointRiggerUi()" style="border-color: rgba(103, 245, 166, 0.65);">7 · Rig 6-DOF Joint A→B</button>
       <button onclick="sendCmd(24)" style="border-color: rgba(124, 232, 255, 0.65);">8 · Capture Blueprint</button>
       <button onclick="sendCmd(26)">Shift+8 · Next Blueprint</button>
       <button id="btn-bpstamp" onclick="sendCmd(25)" style="grid-column: span 2; border-color: rgba(255, 209, 102, 0.78);">9 · Stamp Contraption Blueprint at Zoom Scale!</button>
+    </div>
+
+    <div class="ctrl-row">
+      <span>Joint (<kbd>6</kbd>)</span>
+      <select id="sel-jkind" onchange="setParam(19, parseFloat(this.value))">
+        <option value="0">0 · Weld (Rigid 6-DOF Bolt)</option>
+        <option value="1">1 · Ball-Socket (3-DOF Gimbal)</option>
+        <option value="2" selected>2 · Hinge Axle (Rotor / Crank / Flapper)</option>
+        <option value="3">3 · Slider Rail (Piston / Poppet Valve)</option>
+        <option value="4">4 · Connecting Rod (In-Place |A−B| = L₀)</option>
+        <option value="5">5 · 3D Coil Sprang (In-Place Hookean)</option>
+        <option value="6">6 · Slack Rope (Unilateral |A−B| ≤ L₀)</option>
+      </select>
+    </div>
+
+    <div class="ctrl-row">
+      <span>Joint Drive</span>
+      <select id="sel-jdrive" onchange="setParam(20, parseFloat(this.value))">
+        <option value="0">0 · Passive Free (Pure P·dA Piston / Crank!)</option>
+        <option value="1">1 · Sprang + Preload (Poppet Relief Valve!)</option>
+        <option value="2" selected>2 · Powered Motor + Atmos/Tesla PDE</option>
+      </select>
+    </div>
+
+    <div class="ctrl-row">
+      <span>Sprang k</span>
+      <input id="rng-jspring" type="range" min="0.2" max="4.0" step="0.1" value="1.0" oninput="setParam(21, parseFloat(this.value))" />
     </div>
 
     <div class="ctrl-row">
@@ -263,8 +290,9 @@
     const hud      = document.getElementById('hud');
     const selTool  = document.getElementById('sel-tool');
     const selShade = document.getElementById('sel-shade');
+    const selJkind = document.getElementById('sel-jkind');
     const btnSdf   = document.getElementById('btn-sdf');
-    const JK_NAMES = ['Weld', 'Ball', 'Hinge+Motor', 'Slider+Piston'];
+    const JK_NAMES = ['Weld', 'Ball', 'Hinge', 'Slider', 'Conn-Rod', 'Coil Sprang', 'Slack Rope'];
     let   sdfUiOn  = 1;
 
     function blurActiveHud() {
@@ -377,7 +405,8 @@
 
       const btnJk = document.getElementById('btn-jkind');
       if (btnJk && typeof jKind === 'number') {
-        btnJk.textContent = `6 · Joint: ${JK_NAMES[jKind & 3] || 'Weld'}`;
+        btnJk.textContent = `6 · Joint: ${JK_NAMES[jKind] || 'Weld'}`;
+        if (selJkind && document.activeElement !== selJkind) selJkind.value = String(jKind);
       }
       const btnJr = document.getElementById('btn-jrig');
       if (btnJr) {
