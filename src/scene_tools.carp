@@ -599,24 +599,39 @@
                                         (do
                                           (Array.aset! &vis nid oneb)
                                           (Array.push-back! &q nid))))))))))))))
-                (if (<= (Array.length &q) 2)
-                  0
-                  (let [frem   (Int.mod far (* dm dm))
-                        gz     (/ far (* dm dm))
-                        gy     (/ frem dm)
-                        gx     (Int.mod frem dm)
-                        bid    (ensure-unique-blas! sc pid iid raw-bid)
-                        nsol-0 (PyramidBlas64.count-solid-capped (Array.unsafe-nth (GeodeScene.blas-list sc) bid) 262144)
-                        fg     (PdeGrid.new 4 dm 2048 1.0 1 0.0005 0.0001)
-                        f-par  [3.20]
-                        mat-a  (Int.bit-and (cinterop-u2i (PyramidBlas64.get-u32 (Array.unsafe-nth (GeodeScene.blas-list sc) bid) (GeodeScene.ring-pool sc) ax ay az)) 255)
-                        mat-g  (Int.bit-and (cinterop-u2i (PyramidBlas64.get-u32 (Array.unsafe-nth (GeodeScene.blas-list sc) bid) (GeodeScene.ring-pool sc) gx gy gz)) 255)]
-                    (do
-                      (configure-pde-materials! &fg)
-                      (PdeGrid.set-material! &fg 7  40.0 3.80 1.80 false)
-                      (PdeGrid.set-material! &fg 2  40.0 3.20 3.00 false)
-                      (PdeGrid.set-material! &fg 20 40.0 3.80 2.00 true)
-                      (PdeGrid.set-material! &fg 21 40.0 3.80 2.00 true)
+                  (if (<= (Array.length &q) 2)
+                    0
+                    (let [gpin3  [-1 -1 -1]
+                          has-gp (get-blas-ground-pin! sc pid iid &gpin3)
+                          gp-id  (if has-gp
+                                   (+ (* (+ (* (Int.clamp 0 (- dm 1) @(Array.unsafe-nth &gpin3 2)) dm)
+                                            (Int.clamp 0 (- dm 1) @(Array.unsafe-nth &gpin3 1)))
+                                         dm)
+                                      (Int.clamp 0 (- dm 1) @(Array.unsafe-nth &gpin3 0)))
+                                   -1)
+                          g-cell (if (and (>= gp-id 0)
+                                          (and (/= gp-id start)
+                                               (not (Byte.= @(Array.unsafe-nth &vis gp-id) zb))))
+                                   gp-id
+                                   far)
+                          frem   (Int.mod g-cell (* dm dm))
+                          gz     (/ g-cell (* dm dm))
+                          gy     (/ frem dm)
+                          gx     (Int.mod frem dm)
+                          bid    (ensure-unique-blas! sc pid iid raw-bid)
+                          nsol-0 (PyramidBlas64.count-solid-capped (Array.unsafe-nth (GeodeScene.blas-list sc) bid) 262144)
+                          fg     (PdeGrid.new 4 dm 2048 1.0 1 0.0005 0.0001)
+                          f-par  [3.20]
+                          mat-a  (Int.bit-and (cinterop-u2i (PyramidBlas64.get-u32 (Array.unsafe-nth (GeodeScene.blas-list sc) bid) (GeodeScene.ring-pool sc) ax ay az)) 255)
+                          mat-g  (Int.bit-and (cinterop-u2i (PyramidBlas64.get-u32 (Array.unsafe-nth (GeodeScene.blas-list sc) bid) (GeodeScene.ring-pool sc) gx gy gz)) 255)]
+                      (do
+                        (configure-pde-materials! &fg)
+                        (PdeGrid.set-material! &fg 7  40.0 3.80 1.80 false)
+                        (PdeGrid.set-material! &fg 2  40.0 3.20 3.00 false)
+                        (PdeGrid.set-material! &fg 24 4.50 1.45 1.90 false)
+                        (PdeGrid.set-material! &fg 25 14.0 2.10 2.80 false)
+                        (PdeGrid.set-material! &fg 20 40.0 3.80 2.00 true)
+                        (PdeGrid.set-material! &fg 21 40.0 3.80 2.00 true)
                       (PdeGrid.set-solid-ambient! &fg 1 295.0)
                       (TmvElectroFusePipe.bind-grid! &fg)
                       (PdeCoupling.sync-from-voxel-blas!
@@ -662,13 +677,15 @@
                                     (TmblasWorld.propagate-fields! (GeodeScene.world sc))
                                     (GeodeScene.set-pool-dirty! sc true)
                                     (sync-merged-headers! sc))
-                                  (if (/= bid raw-bid)
-                                    (queue-all-blas-dirty-slots! sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
-                                    (queue-blas-box-dirty-slots!
-                                      sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
-                                      (/ (max 0 (- mnx 1)) 4) (min bd (+ (/ (+ mxx 1) 4) 1))
-                                      (/ (max 0 (- mny 1)) 4) (min bd (+ (/ (+ mxy 1) 4) 1))
-                                      (/ (max 0 (- mnz 1)) 4) (min bd (+ (/ (+ mxz 1) 4) 1))))))))
+                                    (if (/= bid raw-bid)
+                                      (queue-all-blas-dirty-slots! sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid))
+                                      (queue-blas-box-dirty-slots!
+                                        sc (Array.unsafe-nth (GeodeScene.blas-list sc) bid)
+                                        (/ (max 0 (- mnx 1)) 4) (min bd (+ (/ (+ mxx 1) 4) 1))
+                                        (/ (max 0 (- mny 1)) 4) (min bd (+ (/ (+ mxy 1) 4) 1))
+                                        (/ (max 0 (- mnz 1)) 4) (min bd (+ (/ (+ mxz 1) 4) 1))))))))
+                          (when (= nsol-1 nsol-0)
+                            (energize-blas-circuit! sc pid iid ax ay az gx gy gz 140.0 2.6))
                           mod-c))))))))))))
 
   ;; 3D Tesla Lightning & Voxel-Circuit Discharge Wand (`Key L` / Command `18` / Tool Mode 5 `LMB`; `RMB` sets Ground Pin)!
@@ -702,6 +719,10 @@
               (let [vi (find-or-create-atmos-for-blas! sc pid iid rbid)]
                 (or (dispatch-electric-in-atmos-vol! sc vi lh &loco set-ground?) f-hit?))
               (let [hvox  (TmvRayPick.vox &pk)
+                    _     (when set-ground?
+                            (set-blas-ground-pin!
+                              sc pid iid
+                              @(Vector3.x hvox) @(Vector3.y hvox) @(Vector3.z hvox)))
                     c-mod (if set-ground?
                             0
                             (discharge-voxel-blas-circuit!

@@ -816,6 +816,8 @@ fn tmv_material_albedo(mat_id: u32) -> vec4<f32> {
         case 11u: { return vec4<f32>(0.86, 0.91, 0.98, 0.12); } // Volumetric Steam Plume (`ALE` Gas!)
         case 19u: { return vec4<f32>(0.76, 0.92, 1.00, 0.14); } // Glacial Ice (`917 kg/m^3` · Floats on Water!)
         case 23u: { return vec4<f32>(0.54, 0.90, 1.00, 0.24); } // SS13 Frezon Cryo Mist (`ALE` Gas!)
+        case 24u: { return vec4<f32>(0.78, 0.18, 0.22, 0.05); } // Polarized Permanent Magnet (+X Crimson North / -X Cobalt South!)
+        case 25u: { return vec4<f32>(0.37, 0.40, 0.46, 0.015); } // Soft Ferromagnetic Iron (Brushed Gunmetal Steel!)
         default:  { return vec4<f32>(0.55, 0.58, 0.65, 0.00); }
     }
 }
@@ -1068,13 +1070,22 @@ fn tmv_shade_surface(hit: BlasHit, ro: vec3<f32>, rd: vec3<f32>, cone_tan: f32, 
     if (mode == 2) {
         let g_mag = length(mfield.grav_phi.xyz);
         let u_mag = length(mfield.vel_vis.xyz);
-        let heat  = clamp(log2(1.0 + g_mag * 8.0 + u_mag * 1.6 + mfield.mag_irr.w * 0.25) * 0.24, 0.0, 1.0);
+        let b_mag = length(mfield.mag_irr.xyz);
+        let heat  = clamp(log2(1.0 + g_mag * 8.0 + b_mag * 3.5 + u_mag * 0.8 + mfield.mag_irr.w * 0.25) * 0.22, 0.0, 1.0);
         let c_lo  = vec3<f32>(0.08, 0.18, 0.52);
         let c_mid = vec3<f32>(0.12, 0.85, 0.78);
         let c_hi  = vec3<f32>(1.00, 0.62, 0.14);
         var ramp  = select(mix(c_lo, c_mid, heat * 2.0), mix(c_mid, c_hi, (heat - 0.5) * 2.0), heat > 0.5);
-        let v_w   = clamp(u_mag * 0.18, 0.0, 0.85);
+        let v_w   = clamp(u_mag * 0.14, 0.0, 0.65);
         ramp      = mix(ramp, vec3<f32>(0.26, 0.92, 1.00), v_w);
+        if (b_mag > 0.02) {
+            let b_log  = log2(1.0 + b_mag * 18.0);
+            let b_line = 0.5 + 0.5 * cos(b_log * 7.5);
+            let b_pol  = clamp(dot(mfield.mag_irr.xyz / max(b_mag, 1.0e-6), nrm), -1.0, 1.0);
+            let b_col  = mix(vec3<f32>(0.24, 0.52, 1.00), vec3<f32>(1.00, 0.20, 0.72), b_pol * 0.5 + 0.5);
+            let b_w    = clamp(b_log * 0.28, 0.0, 0.92);
+            ramp       = mix(ramp, b_col * (0.68 + 0.52 * b_line), b_w);
+        }
         let bands = 0.88 + 0.12 * sin(mfield.grav_phi.w * 4.0 + u_mag * 2.5);
         return ramp * bands * ao;
     }
@@ -1096,17 +1107,25 @@ fn tmv_shade_surface(hit: BlasHit, ro: vec3<f32>, rd: vec3<f32>, cone_tan: f32, 
 
     let hemi     = mix(vec3<f32>(0.06, 0.08, 0.15), vec3<f32>(0.24, 0.30, 0.45), nrm.y * 0.5 + 0.5);
     let half_v   = normalize(sun_l - rd);
-    let shin     = select(28.0, 72.0, is_fluid);
-    let spec     = pow(max(0.0, dot(nrm, half_v)), shin) * shadow * select(0.28, 0.65, is_fluid);
+    let is_metal = (hit.mat_id == 7u) || (hit.mat_id == 24u) || (hit.mat_id == 25u);
+    let shin     = select(select(28.0, 56.0, is_metal), 72.0, is_fluid);
+    let spec     = pow(max(0.0, dot(nrm, half_v)), shin) * shadow * select(select(0.28, 0.54, is_metal), 0.65, is_fluid);
     let face_tri = select(clamp(0.70 + 0.30 * abs(l_nrm_f.y) + 0.15 * abs(l_nrm_f.x), 0.68, 1.04), 1.0, is_fluid);
     let eff_ao   = select(ao, pow(ao, 1.45), hit.is_dag);
     let rib_tint = select(vec3<f32>(0.04), vec3<f32>(0.11, 0.09, 0.04), hit.is_dag && hit.mat_id == 8u);
     let emis_mod = (0.56 + 0.44 * eff_ao) * (0.80 + 0.20 * abs(dot(nrm, vec3<f32>(0.36, 0.82, -0.44)))) + 0.10 * edge;
 
-    // Molten Magma 3D cooling crust veins + continuous Planck blackbody thermal emission on any hot voxel!
+    // Molten Magma 3D cooling crust veins, Polarized Magnet (+X North / -X South + T_Curie fade!), & Planck blackbody glow!
     var base_albedo = mat.xyz;
     var bb_glow     = tmv_blackbody_glow(hit.temp_k);
-    if (hit.mat_id == 10u) {
+    if (hit.mat_id == 24u) {
+        let pole_raw = clamp(0.58 * l_nrm_f.x + 0.65 * clamp(p_loc.x / max(1.0e-5, 6.0 * vs), -1.0, 1.0), -1.0, 1.0);
+        let eq_band  = 1.0 - smoothstep(0.04, 0.24, abs(pole_raw));
+        let pole_col = mix(vec3<f32>(0.13, 0.38, 0.92), vec3<f32>(0.88, 0.15, 0.18), smoothstep(-0.22, 0.22, pole_raw));
+        let mag_col  = mix(pole_col, vec3<f32>(0.76, 0.79, 0.84), eq_band * 0.72);
+        let curie_w  = clamp((1043.0 - hit.temp_k) / 220.0, 0.0, 1.0);
+        base_albedo  = mix(vec3<f32>(0.28, 0.29, 0.32), mag_col, curie_w);
+    } else if (hit.mat_id == 10u) {
         let crust_n = 0.5 + 0.5 * sin(p_vox.x * 1.45 + cos(p_vox.z * 1.35)) * cos(p_vox.y * 1.25 - p_vox.x * 0.95);
         let crust_w = clamp((1580.0 - hit.temp_k) / 480.0 + 0.34 * crust_n, 0.0, 0.88);
         base_albedo = mix(vec3<f32>(0.22, 0.08, 0.05), vec3<f32>(0.07, 0.06, 0.08), crust_w);

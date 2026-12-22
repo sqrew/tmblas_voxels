@@ -30,6 +30,7 @@
 (load "scene_fracture.carp")
 (load "scene_plugs.carp")
 (load "scene_solid_stress.carp")
+(load "scene_electromag.carp")
 (load "scene_fluids.carp")
 (load "scene_atmos.carp")
 (load "scene_tools.carp")
@@ -88,14 +89,21 @@
               (let [wparams [1.48 2.20 3.20]]
                 (ignore (TmvAcousticPde.step-cfl-cpu! (GeodeScene.pde-grid sc) &wparams (* 3.2 dt-ac) 0.55 4))))))
 
+        (tick-energized-circuits! sc dt)
+
         (let [dt-orb     (if (and td-on (> max-ts 1.0)) (min 0.022 dt) dt)
               n-orb-sub  (if td-on (Int.clamp 2 4 (Double.to-int (Double.ceil (* 0.85 max-ts)))) 2)
               inv-nsub   (/ 1.0 (Double.from-int n-orb-sub))
               grav-cache (Array.replicate nd &zero3)
               uind-cache (Array.replicate nd &zero3)
-              fev-ready  (Array.replicate nd &false)]
+              fev-ready  (Array.replicate nd &false)
+              em-force   (Array.replicate nd &zero3)
+              em-torque  (Array.replicate nd &zero3)]
           (for [sub 0 n-orb-sub]
             (do
+              ;; 0.5. First-Principles 3D Electromagnetism (`Dipoles`, `Soft Iron`, `Coils`, `Lorentz JxB`, `Faraday Induction` & `Lenz Braking`)!
+              (compute-electromag-loads! sc dt-orb inv-nsub (= sub 0) &em-force &em-torque)
+
               ;; 1. Self-excluded `MLAS` / Equivalence-Principle Free-Fall Gravity + Biot-Savart Vortex Jet + 6-DOF Lie-Poisson Step!
               ;;    Caches Barnes-Hut `MlasFieldEval` across intra-frame substeps & skips hibernating pockets!
               (for [i 0 nd]
@@ -117,7 +125,12 @@
                             (let [fev (TmblasWorld.eval-total-field-excluding w pid (BlasRigidBody.com-pos body) iid)]
                               (do
                                 (Array.aset! &grav-cache i @(MlasFieldEval.grav &fev))
-                                (Array.aset! &uind-cache i @(MlasFieldEval.vel-induced &fev))
+                                (Array.aset! &uind-cache i
+                                  (if (pocket-has-magnetic-sources? pock)
+                                    (if has-v?
+                                      (eval-pocket-vortex-velocity pock (BlasRigidBody.com-pos body))
+                                      (Vector3.copy &zero3))
+                                    @(MlasFieldEval.vel-induced &fev)))
                                 (Array.aset! &fev-ready i true))))
                           (let [u-ind (Array.unsafe-nth &uind-cache i)
                                 u-mag (Vector3.mag u-ind)]
@@ -135,8 +148,9 @@
                                               (Vector3.mul &(Vector3.sub u-ind (BlasRigidBody.vel body))
                                                            (min 4.5 (* 0.34 u-mag)))
                                               (Vector3.copy &zero3))
-                                      acc   (Vector3.add &g-eff &a-flw)]
-                                  (BlasDynamics.step-body! body &acc &zero3 sdt-p)))))))))))
+                                      a-em  (Vector3.mul (Array.unsafe-nth &em-force i) @(BlasRigidBody.inv-mass body))
+                                      acc   (Vector3.add &(Vector3.add &g-eff &a-flw) &a-em)]
+                                  (BlasDynamics.step-body! body &acc (Array.unsafe-nth &em-torque i) sdt-p)))))))))))
 
               ;; 2. Dynamic vs Static Pocket Obstacles (`64m` Geode, `8m` Grotto, `16mm` Vault, `1um` Astrolabe!)
               (for [i 0 nd]
@@ -471,5 +485,6 @@
                   (GeodeScene.set-vac-rad-accum! sc 0.0)
                   (step-vacuum-radiation! sc vdt)))
               (GeodeScene.set-vac-rad-accum! sc vacc))))
+        (step-electromag-atmos! sc dt)
         (step-atmos! sc dt))))
 )

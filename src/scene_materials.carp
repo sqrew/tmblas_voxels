@@ -33,6 +33,8 @@
         (Array.aset! &lut 19 917.0f) ;; Glacial Ice (`917 kg/m^3` < `1000` Water -> real Archimedes iceberg buoyancy!)
         (Array.aset! &lut 20 4500.0f)
         (Array.aset! &lut 21 4500.0f)
+        (Array.aset! &lut 24 7400.0f) ;; Polarized Permanent Magnet (`7,400 kg/m^3` Neodymium / Lodestone, `T_Curie = 1,043 K`)
+        (Array.aset! &lut 25 7850.0f) ;; Soft Ferromagnetic Iron (`7,850 kg/m^3` high-permeability soft iron & coil core!)
         lut)))
 
   ;; Build the canonical `256`-entry melting temperature table (`Kelvin` per `mat_id`):
@@ -55,6 +57,8 @@
         (Array.aset! &lut 19 273.15f) ;; Glacial Ice melts into cold Liquid Water above `273.15 K` (`0 C`)!
         (Array.aset! &lut 20 2600.0f)
         (Array.aset! &lut 21 2600.0f)
+        (Array.aset! &lut 24 1680.0f) ;; Polarized Magnet (`T_melt = 1,680 K`, thermally demagnetizes first at `T_Curie = 1,043 K`!)
+        (Array.aset! &lut 25 1811.0f) ;; Soft Ferromagnetic Iron (`T_melt = 1,811 K`, paramagnetic above `T_Curie = 1,043 K`!)
         lut)))
 
   (defn material-tmelt-k [sc mat-id]
@@ -173,14 +177,53 @@
           mat    (if (< (CSG.dmin pin-d hub-d) (+ wheel 0.01)) 3.0f 7.0f)]
       (MatSDF.init d mat)))
 
+  ;; Starter Blueprint `#3` Part 0 (`vs = 0.05` -> half-span `1.60`): Contactless Faraday Magneto-Generator Stator
+  ;;   - Insulating Volcanic Basalt (`mat=1`, `sigma=0.0`) bedplate, rotor bearing post (`mx = -0.16`), & twin coil plinths
+  ;;   - Upright `YZ`-plane Sculpted Gold (`mat=7`, `sigma=40`) pickup coil (`mx = +0.62`) facing the rotor's sweeping poles
+  ;;   - Short 3-voxel eye-level Obsidian (`mat=4`, `sigma=0.14`, `T_melt=1340 K`) overcurrent safety fuse bridging the top arch!
+  (defn sdf-bp-magneto-stator [x y z]
+    (let [mx     (* 1.60 x)
+          my     (* 1.60 y)
+          mz     (* 1.60 z)
+          bed-d  (CSG.sd-chamfer-box (- mx 0.08) (+ my 0.56) mz 0.92 0.14 0.66 0.04)
+          post-d (CSG.sd-chamfer-box (+ mx 0.16) (+ my 0.18) mz 0.17 0.28 0.17 0.035)
+          pln-n  (CSG.sd-box (- mx 0.62) (+ my 0.35) (+ mz 0.44) 0.12 0.09 0.12)
+          pln-p  (CSG.sd-box (- mx 0.62) (+ my 0.35) (- mz 0.44) 0.12 0.09 0.12)
+          ins-d  (CSG.dmin (CSG.dmin bed-d post-d) (CSG.dmin pln-n pln-p))
+          g-bot  (CSG.sd-chamfer-box (- mx 0.62) (+ my 0.18) mz 0.085 0.085 0.54 0.025)
+          g-ln   (CSG.sd-chamfer-box (- mx 0.62) (- my 0.26) (+ mz 0.44) 0.085 0.42 0.095 0.025)
+          g-lp   (CSG.sd-chamfer-box (- mx 0.62) (- my 0.26) (- mz 0.44) 0.085 0.42 0.095 0.025)
+          g-tn   (CSG.sd-chamfer-box (- mx 0.62) (- my 0.60) (+ mz 0.29) 0.085 0.085 0.215 0.025)
+          g-tp   (CSG.sd-chamfer-box (- mx 0.62) (- my 0.60) (- mz 0.29) 0.085 0.085 0.215 0.025)
+          gold-d (CSG.dmin g-bot (CSG.dmin (CSG.dmin g-ln g-lp) (CSG.dmin g-tn g-tp)))
+          fuse-d (CSG.sd-box (- mx 0.62) (- my 0.60) mz 0.068 0.068 0.115)
+          d      (* (CSG.dmin ins-d (CSG.dmin gold-d fuse-d)) 0.625)
+          mat    (if (and (< fuse-d 0.03) (and (> my 0.48) (< (Double.abs mz) 0.078)))
+                   4.0f
+                   (if (< gold-d ins-d) 7.0f 1.0f))]
+      (MatSDF.init d mat)))
+
+  ;; Starter Blueprint `#3` Part 1 (`vs = 0.04` -> half-span `1.28`): Polarized Permanent Magnet (`mat=24`) Rotor Bar
+  ;;   - `+X` Crimson North / `-X` Cobalt South magnetic poles (`7,400 kg/m^3`, `T_Curie = 1,043 K`) + Cyan Crystal bearing hub!
+  (defn sdf-bp-magneto-rotor [x y z]
+    (let [mx    (* 1.28 x)
+          my    (* 1.28 y)
+          mz    (* 1.28 z)
+          bar-d (CSG.sd-chamfer-box mx (- my 0.04) mz 0.53 0.15 0.15 0.035)
+          hub-d (CSG.sd-chamfer-box mx (+ my 0.15) mz 0.14 0.11 0.14 0.03)
+          d     (* (CSG.dmin bar-d hub-d) 0.78125)
+          mat   (if (< bar-d (+ hub-d 0.015)) 24.0f 3.0f)]
+      (MatSDF.init d mat)))
+
   (defn- verified-bp-vox [blas pool vs aloc]
     (let [v0 (BlasJoints.anchor-local->voxel3 blas vs aloc)]
       (BlasJoints.snap-to-nearest-solid-voxel3 blas pool &v0)))
 
-  ;; Build preloaded Scale-Invariant Starter Contraption Blueprints (`#0..#2`):
+  ;; Build preloaded Scale-Invariant Starter Contraption Blueprints (`#0..#3`):
   ;;   `#0`: `"Aether Turbine Rig"` (Powered + Atmos-wind Hinge rotor)
   ;;   `#1`: `"Spring-Poppet Relief Boiler"` (Preloaded Hookean `Slider+Sprang` safety valve, `P_crack ~ 178 kPa`!)
   ;;   `#2`: `"1-Cyl 2-Stroke Crank Engine"` (Pure passive `P*dA` Piston -> `Distance` Conn-Rod -> `Hinge` Gold Flywheel!)
+  ;;   `#3`: `"Faraday Magneto-Generator & Fuse"` (Contactless `mat 24` Magnet Rotor -> Gold Pickup Loop + Blowable Obsidian Fuse!)
   ;; Uses a temporary scratch `RingPool` that frees immediately (`0` live `GeodeScene.ring-pool` slots consumed at boot!)
   (defn build-starter-blueprints []
     (let [tmp-pool (RingPool.new 64 8192)
@@ -191,6 +234,8 @@
           b-blk    (PyramidBlas64.new &tmp-pool 64 1)
           b-pis    (PyramidBlas64.new &tmp-pool 64 1)
           b-fly    (PyramidBlas64.new &tmp-pool 64 1)
+          b-mstat  (PyramidBlas64.new &tmp-pool 64 1)
+          b-mrot   (PyramidBlas64.new &tmp-pool 64 1)
           q0       (Quaternion.identity)
           ax-y     (Vector3.init 0.0 1.0 0.0)
           ax-z     (Vector3.init 0.0 0.0 1.0)]
@@ -298,7 +343,36 @@
                                0.0 0.0 l-rod
                                0.0 0.0
                                0.0)]
-                  [(BlasBlueprint.init @"Aether Turbine Rig"          [t-p0 t-p1]      [t-j0])
-                   (BlasBlueprint.init @"Spring-Poppet Relief Boiler" [v-p0 v-p1]      [v-j0])
-                   (BlasBlueprint.init @"1-Cyl 2-Stroke Crank Engine" [e-p0 e-p1 e-p2] [e-j0 e-j1 e-j2])]))))))))
+                  (do
+                    (PyramidBlas64.clear! &b-blk &tmp-pool)
+                    (PyramidBlas64.clear! &b-pis &tmp-pool)
+                    (PyramidBlas64.clear! &b-fly &tmp-pool)
+
+                    ;; `#3`: Faraday Magneto-Generator & Fuse (passive vertical `+Y` Hinge, contactless `0.14 m` air-gap!)
+                    (ignore (SdfBaker.bake-sdf-pyramid! &b-mstat &tmp-pool &sdf-bp-magneto-stator))
+                    (ignore (SdfBaker.bake-sdf-pyramid! &b-mrot  &tmp-pool &sdf-bp-magneto-rotor))
+                    (let [m-p0 (BlasBlueprints.pack-part
+                                 &b-mstat &tmp-pool &(Vector3.init  0.0  -0.10 0.0) &(Quaternion.identity) 0.05 2.75 false)
+                          m-p1 (BlasBlueprints.pack-part
+                                 &b-mrot  &tmp-pool &(Vector3.init -0.16  0.20 0.0) &(Quaternion.identity) 0.04 1.45 false)
+                          m-aa (Vector3.init -0.16  0.08 0.0)
+                          m-ab (Vector3.init  0.0  -0.22 0.0)
+                          m-j0 (BlasBlueprintJoint.init
+                                 BLAS_JOINT_HINGE 0 1
+                                 (verified-bp-vox &b-mstat &tmp-pool 0.05 &m-aa)
+                                 (verified-bp-vox &b-mrot  &tmp-pool 0.04 &m-ab)
+                                 m-aa m-ab
+                                 (Vector3.init 0.0 1.0 0.0) (Vector3.init 0.0 1.0 0.0) (Quaternion.identity)
+                                 1.0 -1.0
+                                 0.0 0.0
+                                 0.0 0.0 0.0
+                                 0.0 0.0
+                                 0.0)]
+                      (do
+                        (PyramidBlas64.clear! &b-mstat &tmp-pool)
+                        (PyramidBlas64.clear! &b-mrot  &tmp-pool)
+                        [(BlasBlueprint.init @"Aether Turbine Rig"               [t-p0 t-p1]      [t-j0])
+                         (BlasBlueprint.init @"Spring-Poppet Relief Boiler"      [v-p0 v-p1]      [v-j0])
+                         (BlasBlueprint.init @"1-Cyl 2-Stroke Crank Engine"      [e-p0 e-p1 e-p2] [e-j0 e-j1 e-j2])
+                         (BlasBlueprint.init @"Faraday Magneto-Generator & Fuse" [m-p0 m-p1]      [m-j0])])))))))))))
 )

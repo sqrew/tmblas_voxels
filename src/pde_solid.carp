@@ -193,7 +193,9 @@
       (PdeGrid.set-material! g 5  0.18 0.75 0.55 false) ;; Emerald Airlock Dome / Vault Lattice
       (PdeGrid.set-material! g 6  0.32 1.10 0.65 false) ;; Trans-Planck Violet Crystal
       (PdeGrid.set-material! g 7  1.00 3.80 1.80 false) ;; Sculpted Gold (ductile / high thermal k)
-      (PdeGrid.set-material! g 8  0.00 0.40 3.50 false))) ;; Gilded Amethyst Menger Stone
+      (PdeGrid.set-material! g 8  0.00 0.40 3.50 false) ;; Gilded Amethyst Menger Stone
+      (PdeGrid.set-material! g 24 0.28 1.45 1.90 false) ;; Polarized Magnet
+      (PdeGrid.set-material! g 25 0.55 2.10 2.80 false))) ;; Soft Ferromagnetic Iron
 
   (defn default-params []
     [140.0 120.0 3.2 2.2 18.0 28.0 0.55 0.45])

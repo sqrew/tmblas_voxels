@@ -114,6 +114,17 @@
             (when (and (= @(GeodeJoint.pocket-id gj) pid)
                        (or (= @(GeodeJoint.inst-a gj) iid) (= @(GeodeJoint.inst-b gj) iid)))
               (BlasJoint.set-active! (GeodeJoint.joint gj) false))))
+        ;; Prune any energized/ground-pinned electromagnetic circuit attached to despawned `(pid, iid)`
+        (let [ecircs (GeodeScene.em-circuits sc)]
+          (when (> (Array.length ecircs) 0)
+            (let [ekept (the (Array TmvEnergizedCircuit) [])]
+              (do
+                (for [ei 0 (Array.length ecircs)]
+                  (let [ec (Array.unsafe-nth ecircs ei)]
+                    (when (not (and (= @(TmvEnergizedCircuit.pocket-id ec) pid)
+                                    (= @(TmvEnergizedCircuit.inst-id ec) iid)))
+                      (Array.push-back! &ekept @ec))))
+                (GeodeScene.set-em-circuits! sc ekept)))))
         ;; Cascade-prune any `TelescopingPlug` whose `plug-iid` or `parent-iid` was despawned!
         (let [more? true]
           (while more?
@@ -436,7 +447,9 @@
       (PdeGrid.set-material! g 10 0.45 1.60 0.20 false) ;; Molten Magma (thermally ionized melt)
       (PdeGrid.set-material! g 19 0.002 0.65 0.32 false) ;; Glacial Ice (electrical insulator, brittle crystal!)
       (PdeGrid.set-material! g 20 1.00 3.80 2.00 true)  ;; +V Fixed-Potential Anode Terminal
-      (PdeGrid.set-material! g 21 1.00 3.80 2.00 true))) ;; 0V Ground Terminal
+      (PdeGrid.set-material! g 21 1.00 3.80 2.00 true)  ;; 0V Ground Terminal
+      (PdeGrid.set-material! g 24 0.28 1.45 1.90 false) ;; Polarized Magnet (metallic alloy, T_Curie = 1043 K)
+      (PdeGrid.set-material! g 25 0.55 2.10 2.80 false))) ;; Soft Ferromagnetic Iron (conductive iron core!)
 
   ;; Seed a localized 3D Gaussian pulse into channel `0` of `PdeGrid` `g` around voxel `(gx, gy, gz)`!
   (defn seed-pde-gaussian-pulse! [g gx gy gz rad-vox amp]
@@ -687,6 +700,7 @@
                       0.0
                       []
                       0
+                      []
                       [])]
           (do
             (ignore ihalo)

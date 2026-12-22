@@ -734,7 +734,10 @@
                             g-base (if (>= @(TmblasPocket.host-inst-id pock) 0)
                                      (Vector3.sub (MlasFieldEval.grav &fev) (TmblasPocket.host-accel pock))
                                      @(MlasFieldEval.grav &fev))
-                            u-ind  (MlasFieldEval.vel-induced &fev)
+                            vort-u (if (pocket-has-magnetic-sources? pock)
+                                     (eval-pocket-vortex-velocity pock (FluidParcel.pos fp))
+                                     @(MlasFieldEval.vel-induced &fev))
+                            u-ind  &vort-u
                             u-mag  (Vector3.mag u-ind)
                             fhd    (+ (PdeParcelGrid.occupied-half-diag (FluidParcel.grid fp) fvs) (* 3.0 fvs))]
                         (do

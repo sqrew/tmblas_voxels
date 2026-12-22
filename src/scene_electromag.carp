@@ -1,0 +1,1084 @@
+;; =============================================================================
+;; tmblas_voxels / src/scene_electromag.carp
+;; First-Principles 3D Electromagnetism, Ferromagnetism, Lorentz `J x B` &
+;; Maxwell-Faraday Electromagnetic Induction (`0` Extra WebGPU Storage Buffers!)
+;;
+;; Capabilities:
+;;   1. Permanent Magnets (`TMV_MAT_MAGNET = 24`):
+;;      - Body-local `+X` North / `-X` South dipole magnetization (`M0 = 2200`)
+;;      - Per-voxel Curie thermal demagnetization (`T_Curie = 1043 K` < `T_melt = 1680 K`!)
+;;      - Laser fracture into two magnets automatically yields two N-S dipoles (`0` monopoles!)
+;;   2. Ferromagnetic Soft Iron (`TMV_MAT_IRON = 25`):
+;;      - Zero permanent dipole in isolation; saturating Langevin/tanh induced dipole
+;;        `mu_ind || B_ext` (attracted to BOTH North & South poles; amplifies coils `3-5x`!)
+;;   3. Exact 6-DOF Regularized Dipole-Dipole Force `grad(mu_a . B_b)` & Compass Torque
+;;      `mu_a x B_b` (conserves linear & angular momentum to machine precision!)
+;;   4. 3D Current-Loop Electromagnets, Lorentz `J x B` Railgun/Motor Forces, MHD
+;;      Ionized `SS13 Plasma` / Lightning Arc Channeling, & Contactless Maxwell-Faraday
+;;      Induction (`div(sigma * (E_ind - grad(phi))) = 0`) + Reciprocal Lenz Braking +
+;;      `I^2 R` Blowable `Obsidian` Overcurrent Fuses!
+;; =============================================================================
+
+(load-once "pde_atmos.carp")
+(relative-include "tmv_electromag.h")
+
+(deftemplate tmv-em-scan-blas-ferro-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int Double (Ptr Double)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, uint32_t* pool, int dm, int bdm, double vs, double* out10)"
+  "$DECL { tmv_em_scan_blas_ferro_c(dir, hdr, pool, dm, bdm, vs, out10); }")
+
+(deftemplate tmv-em-solve-conductor-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int Int
+       Int (Ptr Double)
+       Int Int Int Int Int Int Int Double
+       (Ptr Double) Int Double Double
+       (Ptr Uint32) (Ptr Byte)
+       (Ptr Int) Int (Ptr Int) Int (Ptr Int)
+       (Ptr Double) (Ptr Double)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, uint32_t* pool, int dm, int bdm, int cap,
+              int siid, double* pk17,
+              int hpin, int ax, int ay, int az, int gx, int gy, int gz, double vv,
+              double* dip14, int ndip, double dt, double jg,
+              uint32_t* ghdr, uint8_t* dmsk,
+              int* dpids, int maxd, int* fed4, int maxf, int* cnt3,
+              double* dreact6, double* res13)"
+  "$DECL { tmv_em_solve_conductor_c(dir, hdr, pool, dm, bdm, cap, siid, pk17, hpin, ax, ay, az, gx, gy, gz, vv, dip14, ndip, dt, jg, ghdr, dmsk, dpids, maxd, fed4, maxf, cnt3, dreact6, res13); }")
+
+(deftemplate tmv-em-step-mhd-atmos-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       (Ptr Float) Double
+       (Ptr Double) (Ptr Double) Int Double (Ptr Uint32)] Int)
+  "int $NAME(uint32_t* pdir, uint32_t* phdr, float* pbuf, uint8_t* psol,
+             uint32_t* edir, uint32_t* ehdr, float* ebuf,
+             float* arc, double parc,
+             double* vp8, double* dip14, int ndip, double dt, uint32_t* bmap16)"
+  "$DECL { return tmv_em_step_mhd_atmos_c(pdir, phdr, pbuf, psol, edir, ehdr, ebuf, arc, parc, vp8, dip14, ndip, dt, bmap16); }")
+
+(def TMV_EM_PERM_M0   2200.0)
+(def TMV_EM_IRON_SAT  2500.0)
+(def TMV_EM_IRON_CHI  115.0)
+(def TMV_EM_JOULE_K   0.0052)
+(def TMV_EM_INV_4PI   0.07957747154594767)
+
+;; Internal per-substep magnetic dipole descriptor (`perm = 0`, `coil = 1`, `iron = 2`)
+(deftype TmvMagDipole [
+  kind      Int              ;; `0` = Permanent (`mat 24`), `1` = Current-Loop Coil, `2` = Induced Soft Iron (`mat 25`)
+  owner-iid Int              ;; `TlasEntry` `inst-id` in pocket
+  dyn-idx   Int              ;; Index into `sc.shards` (`-1` if static body)
+  pos       (Vector3 Double) ;; Dipole center in pocket-local space
+  mu        (Vector3 Double) ;; Magnetic dipole moment `mu`
+  vel       (Vector3 Double) ;; Linear velocity at `pos`
+  omega     (Vector3 Double) ;; Body angular velocity `omega`
+  eps       Double           ;; Core regularization radius
+])
+
+(defmodule GeodeScene
+
+  ;; True when `pock.explicit-sources` currently carries any `[9100..9199]` magnetic dipole moments
+  (defn pocket-has-magnetic-sources? [pock]
+    (let [esrc (TmblasPocket.explicit-sources pock)
+          has? false]
+      (do
+        (for [i 0 (Array.length esrc)]
+          (let [oid @(MlasMoment.owner-id (Array.unsafe-nth esrc i))]
+            (when (and (>= oid TMV_MAG_OWNER_BASE) (< oid (+ TMV_MAG_OWNER_BASE 100)))
+              (set! has? true))))
+        has?)))
+
+  ;; Pure fluid-vorticity + acoustic blast Biot-Savart evaluator strictly over `pock.vortex-cloud`
+  ;; (`0` ops when `vortex-cloud` is empty; isolates fluid wind `100%` from magnetic dipoles in `explicit-sources`!)
+  (defn eval-pocket-vortex-velocity [pock pt]
+    (let [vc (TmblasPocket.vortex-cloud pock)
+          ps (MlasVortexCloud.particles vc)
+          n  (Array.length ps)]
+      (if (<= n 0)
+        (Vector3.init 0.0 0.0 0.0)
+        (let [px @(Vector3.x pt) py @(Vector3.y pt) pz @(Vector3.z pt)
+              ux 0.0 uy 0.0 uz 0.0]
+          (do
+            (for [i 0 n]
+              (let [vp    (Array.unsafe-nth ps i)
+                    max-a @(MlasVortexParticle.max-age vp)
+                    ag    @(MlasVortexParticle.age vp)
+                    fade  (if (<= max-a 0.0) 1.0 (max 0.0 (- 1.0 (/ ag max-a))))]
+                (when (> fade 0.0)
+                  (let [spos (MlasVortexParticle.pos vp)
+                        rx   (- px @(Vector3.x spos))
+                        ry   (- py @(Vector3.y spos))
+                        rz   (- pz @(Vector3.z spos))
+                        sig  (max 0.0001 @(MlasVortexParticle.core-radius vp))
+                        r2   (+ (+ (* rx rx) (+ (* ry ry) (* rz rz))) (* sig sig))
+                        invr (/ 1.0 (Double.sqrt r2))
+                        ir3  (* (* invr invr) invr)
+                        str  (MlasVortexParticle.strength vp)
+                        mx   (* @(Vector3.x str) fade)
+                        my   (* @(Vector3.y str) fade)
+                        mz   (* @(Vector3.z str) fade)
+                        vd   (* @(MlasVortexParticle.vol-source vp) fade)
+                        bs   (* TMV_EM_INV_4PI ir3)]
+                    (do
+                      (set! ux (+ ux (* bs (- (* my rz) (* mz ry)))))
+                      (set! uy (+ uy (* bs (- (* mz rx) (* mx rz)))))
+                      (set! uz (+ uz (* bs (- (* mx ry) (* my rx)))))
+                      (when (/= vd 0.0)
+                        (let [vs (* vd bs)]
+                          (do
+                            (set! ux (+ ux (* vs rx)))
+                            (set! uy (+ uy (* vs ry)))
+                            (set! uz (+ uz (* vs rz)))))))))))
+            (Vector3.init ux uy uz))))))
+
+  ;; Record or update an explicit `0V` return ground pin voxel `(gx, gy, gz)` on BLAS `(pid, iid)` (`Shift+L` / Tool 5 `RMB`)!
+  (defn set-blas-ground-pin! [sc pid iid gx gy gz]
+    (let [ecircs (GeodeScene.em-circuits sc)
+          found  -1]
+      (do
+        (for [i 0 (Array.length ecircs)]
+          (let [ec (Array.unsafe-nth ecircs i)]
+            (when (and (< found 0)
+                       (and (= @(TmvEnergizedCircuit.pocket-id ec) pid)
+                            (= @(TmvEnergizedCircuit.inst-id ec) iid)))
+              (set! found i))))
+        (if (>= found 0)
+          (let [ec (Array.unsafe-nth ecircs found)]
+            (do
+              (TmvEnergizedCircuit.set-gx! ec gx)
+              (TmvEnergizedCircuit.set-gy! ec gy)
+              (TmvEnergizedCircuit.set-gz! ec gz)
+              (TmvEnergizedCircuit.set-has-ground! ec true)))
+          (Array.push-back! ecircs
+            (TmvEnergizedCircuit.init pid iid -1 -1 -1 gx gy gz true false 0.0 0.0))))))
+
+  ;; Look up any saved ground pin `(gx, gy, gz)` on `(pid, iid)` (`returns false if none`)
+  (defn get-blas-ground-pin! [sc pid iid out-g3]
+    (let [ecircs (GeodeScene.em-circuits sc)
+          ok?    false]
+      (do
+        (while (< (Array.length out-g3) 3) (Array.push-back! out-g3 -1))
+        (Array.aset! out-g3 0 -1)
+        (Array.aset! out-g3 1 -1)
+        (Array.aset! out-g3 2 -1)
+        (for [i 0 (Array.length ecircs)]
+          (let [ec (Array.unsafe-nth ecircs i)]
+            (when (and (not ok?)
+                       (and (= @(TmvEnergizedCircuit.pocket-id ec) pid)
+                            (and (= @(TmvEnergizedCircuit.inst-id ec) iid)
+                                 @(TmvEnergizedCircuit.has-ground ec))))
+              (do
+                (Array.aset! out-g3 0 @(TmvEnergizedCircuit.gx ec))
+                (Array.aset! out-g3 1 @(TmvEnergizedCircuit.gy ec))
+                (Array.aset! out-g3 2 @(TmvEnergizedCircuit.gz ec))
+                (set! ok? true)))))
+        ok?)))
+
+  ;; Energize or refresh a 3D voxel conductor circuit on `(pid, iid)` (`Electromagnet Coil` / `Lorentz Armature`)!
+  ;; Pass `gx < 0` to automatically use any saved ground pin on `(pid, iid)` (or BFS-farthest conductive lead).
+  (defn energize-blas-circuit! [sc pid iid ax ay az gx gy gz voltage-v duration-s]
+    (let [ecircs (GeodeScene.em-circuits sc)
+          found  -1]
+      (do
+        (for [i 0 (Array.length ecircs)]
+          (let [ec (Array.unsafe-nth ecircs i)]
+            (when (and (< found 0)
+                       (and (= @(TmvEnergizedCircuit.pocket-id ec) pid)
+                            (= @(TmvEnergizedCircuit.inst-id ec) iid)))
+              (set! found i))))
+        (if (>= found 0)
+          (let [ec (Array.unsafe-nth ecircs found)]
+            (do
+              (TmvEnergizedCircuit.set-ax! ec ax)
+              (TmvEnergizedCircuit.set-ay! ec ay)
+              (TmvEnergizedCircuit.set-az! ec az)
+              (when (>= gx 0)
+                (do
+                  (TmvEnergizedCircuit.set-gx! ec gx)
+                  (TmvEnergizedCircuit.set-gy! ec gy)
+                  (TmvEnergizedCircuit.set-gz! ec gz)
+                  (TmvEnergizedCircuit.set-has-ground! ec true)))
+              (TmvEnergizedCircuit.set-active! ec (> duration-s 0.0))
+              (TmvEnergizedCircuit.set-voltage-v! ec voltage-v)
+              (TmvEnergizedCircuit.set-timer-s! ec (max 0.0 duration-s))))
+          (Array.push-back! ecircs
+            (TmvEnergizedCircuit.init
+              pid iid ax ay az gx gy gz (>= gx 0) (> duration-s 0.0) voltage-v (max 0.0 duration-s))))
+        ;; Wake target if it's a sleeping `DynBody`!
+        (let [di (find-dyn-body-idx sc pid iid)]
+          (when (>= di 0)
+            (let [db (Array.unsafe-nth (GeodeScene.shards sc) di)]
+              (do
+                (DynBody.set-awake! db true)
+                (DynBody.set-calm-ticks! db 0))))))))
+
+  (defn deenergize-blas-circuit! [sc pid iid]
+    (let [ecircs (GeodeScene.em-circuits sc)]
+      (for [i 0 (Array.length ecircs)]
+        (let [ec (Array.unsafe-nth ecircs i)]
+          (when (and (= @(TmvEnergizedCircuit.pocket-id ec) pid)
+                     (= @(TmvEnergizedCircuit.inst-id ec) iid))
+            (do
+              (TmvEnergizedCircuit.set-active! ec false)
+              (TmvEnergizedCircuit.set-timer-s! ec 0.0)))))))
+
+  (defn tick-energized-circuits! [sc dt]
+    (when (> dt 0.0)
+      (let [ecircs (GeodeScene.em-circuits sc)]
+        (for [i 0 (Array.length ecircs)]
+          (let [ec (Array.unsafe-nth ecircs i)]
+            (when @(TmvEnergizedCircuit.active ec)
+              (let [pid @(TmvEnergizedCircuit.pocket-id ec)
+                    dtp (* dt (pocket-time-scale sc pid))
+                    rem (- @(TmvEnergizedCircuit.timer-s ec) dtp)]
+                (if (<= rem 0.0)
+                  (do
+                    (TmvEnergizedCircuit.set-active! ec false)
+                    (TmvEnergizedCircuit.set-timer-s! ec 0.0))
+                  (TmvEnergizedCircuit.set-timer-s! ec rem)))))))))
+
+  (defn- find-active-em-circuit-idx [sc pid iid]
+    (let [ecircs (GeodeScene.em-circuits sc)
+          found  -1]
+      (do
+        (for [i 0 (Array.length ecircs)]
+          (let [ec (Array.unsafe-nth ecircs i)]
+            (when (and (< found 0)
+                       (and @(TmvEnergizedCircuit.active ec)
+                            (and (= @(TmvEnergizedCircuit.pocket-id ec) pid)
+                                 (= @(TmvEnergizedCircuit.inst-id ec) iid))))
+              (set! found i))))
+        found)))
+
+  ;; Evaluate magnetic field `B(pt)` from an array of `TmvMagDipole`s
+  ;; (`include-self-coils?` allows a Soft Iron core on `self-iid` to be magnetized by a Gold coil on the same BLAS!)
+  (defn- eval-dipoles-b-at [dips pt self-iid include-self-coils?]
+    (let [px @(Vector3.x pt) py @(Vector3.y pt) pz @(Vector3.z pt)
+          bx 0.0 by 0.0 bz 0.0
+          nd (Array.length dips)]
+      (do
+        (for [m 0 nd]
+          (let [dp   (Array.unsafe-nth dips m)
+                miid @(TmvMagDipole.owner-iid dp)
+                mknd @(TmvMagDipole.kind dp)]
+            (when (or (/= miid self-iid) (and include-self-coils? (= mknd 1)))
+              (let [mp   (TmvMagDipole.pos dp)
+                    rx   (- px @(Vector3.x mp))
+                    ry   (- py @(Vector3.y mp))
+                    rz   (- pz @(Vector3.z mp))
+                    eps  @(TmvMagDipole.eps dp)
+                    r2   (+ (+ (* rx rx) (+ (* ry ry) (* rz rz))) (* eps eps))]
+                (when (> r2 (Double.pow 10.0 -300.0))
+                  (let [invr (/ 1.0 (Double.sqrt r2))
+                        ir2  (* invr invr)
+                        ir3  (* ir2 invr)
+                        ir5  (* ir3 ir2)
+                        mu   (TmvMagDipole.mu dp)
+                        mux  @(Vector3.x mu)
+                        muy  @(Vector3.y mu)
+                        muz  @(Vector3.z mu)
+                        Same? (and (= miid self-iid) (= mknd 1))]
+                    (if Same?
+                      ;; Internal solenoid core field at center of coaxial enclosing coil (`B_core = mu / (2*pi*eps^3)`)!
+                      (let [k-sol (* 2.0 (* TMV_EM_INV_4PI ir3))]
+                        (do
+                          (set! bx (+ bx (* mux k-sol)))
+                          (set! by (+ by (* muy k-sol)))
+                          (set! bz (+ bz (* muz k-sol)))))
+                      (let [mr  (+ (* mux rx) (+ (* muy ry) (* muz rz)))
+                            c35 (* 3.0 (* mr ir5))]
+                        (do
+                          (set! bx (+ bx (* TMV_EM_INV_4PI (- (* c35 rx) (* mux ir3)))))
+                          (set! by (+ by (* TMV_EM_INV_4PI (- (* c35 ry) (* muy ir3)))))
+                          (set! bz (+ bz (* TMV_EM_INV_4PI (- (* c35 rz) (* muz ir3))))))))))))))
+        (Vector3.init bx by bz))))
+
+  ;; Sync active magnetic dipoles in `pid` into `TmblasPocket.explicit-sources` (`owner_id in [9100 .. 9198]`)
+  ;; so WebGPU `View Mode 2` (`mfield.mag_irr.xyz`) & cross-octave `M2M`/`M2L` evaluate `B` with `0` new GPU buffers!
+  (defn- sync-pocket-magnetic-mlas! [pock dips]
+    (let [esrc  (TmblasPocket.explicit-sources pock)
+          nd    (Array.length dips)
+          had91 false]
+      (do
+        (for [i 0 (Array.length esrc)]
+          (let [oid @(MlasMoment.owner-id (Array.unsafe-nth esrc i))]
+            (when (and (>= oid TMV_MAG_OWNER_BASE) (< oid (+ TMV_MAG_OWNER_BASE 100)))
+              (set! had91 true))))
+        (when (or had91 (> nd 0))
+          (let [kept (the (Array MlasMoment) [])
+                z3   (Vector3.init 0.0 0.0 0.0)
+                cap  (min 98 nd)]
+            (do
+              (for [i 0 (Array.length esrc)]
+                (let [m   (Array.unsafe-nth esrc i)
+                      oid @(MlasMoment.owner-id m)]
+                  (when (or (< oid TMV_MAG_OWNER_BASE) (>= oid (+ TMV_MAG_OWNER_BASE 100)))
+                    (Array.push-back! &kept @m))))
+              (for [k 0 cap]
+                (let [dp   (Array.unsafe-nth dips k)
+                      base (MlasMoment.point-source
+                             (TmvMagDipole.pos dp)
+                             @(TmvMagDipole.eps dp)
+                             0.0 0.0 0.0 0.0
+                             (+ TMV_MAG_OWNER_BASE k))
+                      ;; `mlas_bits.h` evaluates `B = 3(M.r)r/r^5 - M/r^3`, so `M_mlas = mu / (4*pi)`!
+                      mu-g (Vector3.mul (TmvMagDipole.mu dp) TMV_EM_INV_4PI)]
+                  (Array.push-back! &kept (MlasMoment.with-dipoles &base &z3 &mu-g))))
+              (TmblasPocket.set-explicit-sources! pock kept)))))))
+
+  ;; Public magnetic field query `B(pt)` in `pocket-id` (excludes `exclude-iid` if `>= 0`)!
+  (defn eval-magnetic-field-at [sc pid pt exclude-iid]
+    (let [pocks (TmblasWorld.pockets (GeodeScene.world sc))]
+      (if (or (< pid 0) (>= pid (Array.length pocks)))
+        (Vector3.init 0.0 0.0 0.0)
+        (let [pock  (Array.unsafe-nth pocks pid)
+              blst  (GeodeScene.blas-list sc)
+              pool  (GeodeScene.ring-pool sc)
+              slist (GeodeScene.static-bodies sc)
+              dlist (GeodeScene.shards sc)
+              f10   (Array.replicate 10 &0.0)
+              dips  (the (Array TmvMagDipole) [])
+              z3    (Vector3.init 0.0 0.0 0.0)
+              pk17  (Array.replicate 17 &0.0)
+              cnt3  [0 0 0]
+              res13 (Array.replicate 13 &0.0)
+              empty-d [0.0]
+              empty-i [0]]
+          (do
+            ;; 1. Collect permanent magnets + active energized coils, then induced Soft Iron
+            (for [s 0 (Array.length slist)]
+              (let [sb (Array.unsafe-nth slist s)]
+                (when (= @(StaticBody.pocket-id sb) pid)
+                  (let [body (StaticBody.body sb)
+                        iid  @(BlasRigidBody.inst-id body)
+                        bid  @(BlasRigidBody.blas-id body)
+                        vs   @(BlasRigidBody.voxel-size body)
+                        blas (Array.unsafe-nth blst bid)]
+                    (do
+                      (tmv-em-scan-blas-ferro-c
+                        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                        (RingPool.raw-ptr pool) @(PyramidBlas64.dim blas) @(PyramidBlas64.bdim blas) vs
+                        (cinterop-f64-arr-ptr &f10))
+                      (let [mvol @(Array.unsafe-nth &f10 0)]
+                        (when (> mvol 0.0)
+                          (let [gpos (BlasDynamics.geometric-center body)
+                                rot  (BlasRigidBody.rot body)
+                                lctr (Vector3.init @(Array.unsafe-nth &f10 1) @(Array.unsafe-nth &f10 2) @(Array.unsafe-nth &f10 3))
+                                mpos (Vector3.add &gpos &(Quaternion.rotate rot &lctr))
+                                mu   (Quaternion.rotate rot &(Vector3.init (* TMV_EM_PERM_M0 mvol) 0.0 0.0))
+                                eps  (max (* 2.0 vs) (* 0.72 (Double.pow mvol 0.3333333333333333)))]
+                            (Array.push-back! &dips (TmvMagDipole.init 0 iid -1 mpos mu (Vector3.copy &z3) (Vector3.copy &z3) eps))))))))))
+            (for [i 0 (Array.length dlist)]
+              (let [db (Array.unsafe-nth dlist i)]
+                (when (= @(DynBody.pocket-id db) pid)
+                  (let [body (DynBody.body db)
+                        iid  @(BlasRigidBody.inst-id body)
+                        bid  @(BlasRigidBody.blas-id body)
+                        vs   @(BlasRigidBody.voxel-size body)
+                        blas (Array.unsafe-nth blst bid)]
+                    (do
+                      (tmv-em-scan-blas-ferro-c
+                        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                        (RingPool.raw-ptr pool) @(PyramidBlas64.dim blas) @(PyramidBlas64.bdim blas) vs
+                        (cinterop-f64-arr-ptr &f10))
+                      (let [mvol @(Array.unsafe-nth &f10 0)
+                            c-id (find-active-em-circuit-idx sc pid iid)]
+                        (do
+                          (when (> mvol 0.0)
+                            (let [gpos (BlasDynamics.geometric-center body)
+                                  rot  (BlasRigidBody.rot body)
+                                  lctr (Vector3.init @(Array.unsafe-nth &f10 1) @(Array.unsafe-nth &f10 2) @(Array.unsafe-nth &f10 3))
+                                  mpos (Vector3.add &gpos &(Quaternion.rotate rot &lctr))
+                                  mu   (Quaternion.rotate rot &(Vector3.init (* TMV_EM_PERM_M0 mvol) 0.0 0.0))
+                                  eps  (max (* 2.0 vs) (* 0.72 (Double.pow mvol 0.3333333333333333)))]
+                              (Array.push-back! &dips (TmvMagDipole.init 0 iid i mpos mu @(BlasRigidBody.vel body) @(BlasRigidBody.omega body) eps))))
+                          (when (and (>= c-id 0) (>= @(Array.unsafe-nth &f10 8) 2.0))
+                            (let [ec   (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)
+                                  gpos (BlasDynamics.geometric-center body)
+                                  rot  (BlasRigidBody.rot body)
+                                  cpos (BlasRigidBody.com-pos body)]
+                              (do
+                                (Array.aset! &pk17 0 @(Vector3.x &gpos)) (Array.aset! &pk17 1 @(Vector3.y &gpos)) (Array.aset! &pk17 2 @(Vector3.z &gpos))
+                                (Array.aset! &pk17 3 @(Quaternion.x rot)) (Array.aset! &pk17 4 @(Quaternion.y rot)) (Array.aset! &pk17 5 @(Quaternion.z rot)) (Array.aset! &pk17 6 @(Quaternion.w rot))
+                                (Array.aset! &pk17 7 vs)
+                                (Array.aset! &pk17 8 @(Vector3.x cpos)) (Array.aset! &pk17 9 @(Vector3.y cpos)) (Array.aset! &pk17 10 @(Vector3.z cpos))
+                                (tmv-em-solve-conductor-c
+                                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                                  (RingPool.raw-ptr pool) @(PyramidBlas64.dim blas) @(PyramidBlas64.bdim blas) @(RingPool.cap-pow2 pool)
+                                  iid (cinterop-f64-arr-ptr &pk17)
+                                  1 @(TmvEnergizedCircuit.ax ec) @(TmvEnergizedCircuit.ay ec) @(TmvEnergizedCircuit.az ec)
+                                  (if @(TmvEnergizedCircuit.has-ground ec) @(TmvEnergizedCircuit.gx ec) -1)
+                                  @(TmvEnergizedCircuit.gy ec) @(TmvEnergizedCircuit.gz ec)
+                                  @(TmvEnergizedCircuit.voltage-v ec)
+                                  (cinterop-f64-arr-ptr &empty-d) 0 0.0 0.0
+                                  (cinterop-u32-arr-ptr (GeodeScene.gpu-headers sc))
+                                  (cinterop-u8-arr-ptr (GeodeScene.dirty-slot-mask sc))
+                                  (cinterop-i32-arr-ptr &empty-i) 0 (cinterop-i32-arr-ptr &empty-i) 0 (cinterop-i32-arr-ptr &cnt3)
+                                  (cinterop-f64-arr-ptr &empty-d) (cinterop-f64-arr-ptr &res13))
+                                (let [cmu (Vector3.init @(Array.unsafe-nth &res13 6) @(Array.unsafe-nth &res13 7) @(Array.unsafe-nth &res13 8))]
+                                  (when (> (Vector3.mag &cmu) 0.0)
+                                    (let [cc (Vector3.init @(Array.unsafe-nth &res13 9) @(Array.unsafe-nth &res13 10) @(Array.unsafe-nth &res13 11))
+                                          ep (max (* 2.2 vs) (* 0.45 @(Array.unsafe-nth &f10 9)))]
+                                      (Array.push-back! &dips (TmvMagDipole.init 1 iid i cc cmu (Vector3.copy &z3) (Vector3.copy &z3) ep)))))))))))))))
+            ;; 2. Induced Soft Iron dipoles
+            (let [n-prim (Array.length &dips)]
+              (when (> n-prim 0)
+                (for [i 0 (Array.length dlist)]
+                  (let [db (Array.unsafe-nth dlist i)]
+                    (when (= @(DynBody.pocket-id db) pid)
+                      (let [body (DynBody.body db)
+                            iid  @(BlasRigidBody.inst-id body)
+                            bid  @(BlasRigidBody.blas-id body)
+                            vs   @(BlasRigidBody.voxel-size body)
+                            blas (Array.unsafe-nth blst bid)]
+                        (do
+                          (tmv-em-scan-blas-ferro-c
+                            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                            (RingPool.raw-ptr pool) @(PyramidBlas64.dim blas) @(PyramidBlas64.bdim blas) vs
+                            (cinterop-f64-arr-ptr &f10))
+                          (let [ivol @(Array.unsafe-nth &f10 4)]
+                            (when (> ivol 0.0)
+                              (let [gpos (BlasDynamics.geometric-center body)
+                                    rot  (BlasRigidBody.rot body)
+                                    lctr (Vector3.init @(Array.unsafe-nth &f10 5) @(Array.unsafe-nth &f10 6) @(Array.unsafe-nth &f10 7))
+                                    ipos (Vector3.add &gpos &(Quaternion.rotate rot &lctr))
+                                    bext (eval-dipoles-b-at &dips &ipos iid true)
+                                    bmag (Vector3.mag &bext)]
+                                (when (> bmag (Double.pow 10.0 -15.0))
+                                  (let [m-amp (* TMV_EM_IRON_SAT (Double.tanh (/ (* TMV_EM_IRON_CHI bmag) TMV_EM_IRON_SAT)))
+                                        imu   (Vector3.mul &bext (/ (* ivol m-amp) bmag))
+                                        eps   (max (* 2.0 vs) (* 0.72 (Double.pow ivol 0.3333333333333333)))]
+                                    (Array.push-back! &dips (TmvMagDipole.init 2 iid i ipos imu (Vector3.copy &z3) (Vector3.copy &z3) eps))))))))))))))
+            (ignore pock)
+            (eval-dipoles-b-at &dips pt exclude-iid false))))))
+
+  ;; Compute all 3D electromagnetic forces & CoM torques (`out-f[0..nd-1]`, `out-tau[0..nd-1]`) across active pockets,
+  ;; wake sleeping magnetic/iron/armature `DynBody`s, sync `MLAS` dipoles (`sync-mlas?`), and deposit `I^2 R` Joule heating!
+  (defn compute-electromag-loads! [sc dt-orb inv-nsub sync-mlas? out-f out-tau]
+    (let [w     (GeodeScene.world sc)
+          pocks (TmblasWorld.pockets w)
+          np    (Array.length pocks)
+          dlist (GeodeScene.shards sc)
+          slist (GeodeScene.static-bodies sc)
+          blst  (GeodeScene.blas-list sc)
+          pool  (GeodeScene.ring-pool sc)
+          nd    (Array.length dlist)
+          ns    (Array.length slist)
+          zero3 (Vector3.init 0.0 0.0 0.0)
+          f10   (Array.replicate 10 &0.0)]
+      (do
+        (for [i 0 nd]
+          (do
+            (Array.aset! out-f   i (Vector3.copy &zero3))
+            (Array.aset! out-tau i (Vector3.copy &zero3))))
+
+        (for [pid 0 np]
+          (let [pock (Array.unsafe-nth pocks pid)]
+            (when (and @(TmblasPocket.active pock) (not (pocket-hibernating? sc pid)))
+              (let [pts   (pocket-time-scale sc pid)
+                    sdt-p (* (* dt-orb pts) inv-nsub)]
+                (when (> sdt-p 0.0)
+                  (let [;; Pre-scan pocket static + dynamic bodies once (`~3 us` per BLAS)
+                        s-idx   (the (Array Int) [])
+                        s-fer10 (the (Array Double) [])
+                        d-idx   (the (Array Int) [])
+                        d-fer10 (the (Array Double) [])
+                        any-src false]
+                    (do
+                      (for [s 0 ns]
+                        (let [sb (Array.unsafe-nth slist s)]
+                          (when (= @(StaticBody.pocket-id sb) pid)
+                            (let [body (StaticBody.body sb)
+                                  iid  @(BlasRigidBody.inst-id body)
+                                  bid  @(BlasRigidBody.blas-id body)
+                                  vs   @(BlasRigidBody.voxel-size body)
+                                  blas (Array.unsafe-nth blst bid)]
+                              (do
+                                (tmv-em-scan-blas-ferro-c
+                                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                                  (RingPool.raw-ptr pool) @(PyramidBlas64.dim blas) @(PyramidBlas64.bdim blas) vs
+                                  (cinterop-f64-arr-ptr &f10))
+                                (when (or (> @(Array.unsafe-nth &f10 0) 0.0)
+                                          (>= (find-active-em-circuit-idx sc pid iid) 0))
+                                  (set! any-src true))
+                                (when (or (> @(Array.unsafe-nth &f10 0) 0.0)
+                                          (or (> @(Array.unsafe-nth &f10 4) 0.0)
+                                              (>= @(Array.unsafe-nth &f10 8) 2.0)))
+                                  (do
+                                    (Array.push-back! &s-idx s)
+                                    (for [q 0 10] (Array.push-back! &s-fer10 @(Array.unsafe-nth &f10 q))))))))))
+
+                      (for [i 0 nd]
+                        (let [db (Array.unsafe-nth dlist i)]
+                          (when (= @(DynBody.pocket-id db) pid)
+                            (let [body (DynBody.body db)
+                                  iid  @(BlasRigidBody.inst-id body)
+                                  bid  @(BlasRigidBody.blas-id body)
+                                  vs   @(BlasRigidBody.voxel-size body)
+                                  blas (Array.unsafe-nth blst bid)]
+                              (do
+                                (tmv-em-scan-blas-ferro-c
+                                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                                  (RingPool.raw-ptr pool) @(PyramidBlas64.dim blas) @(PyramidBlas64.bdim blas) vs
+                                  (cinterop-f64-arr-ptr &f10))
+                                (when (or (> @(Array.unsafe-nth &f10 0) 0.0)
+                                          (>= (find-active-em-circuit-idx sc pid iid) 0))
+                                  (set! any-src true))
+                                (when (or (> @(Array.unsafe-nth &f10 0) 0.0)
+                                          (or (> @(Array.unsafe-nth &f10 4) 0.0)
+                                              (>= @(Array.unsafe-nth &f10 8) 2.0)))
+                                  (do
+                                    (Array.push-back! &d-idx i)
+                                    (for [q 0 10] (Array.push-back! &d-fer10 @(Array.unsafe-nth &f10 q))))))))))
+
+                      (if (not any-src)
+                        (when sync-mlas?
+                          (let [no-dips (the (Array TmvMagDipole) [])]
+                            (sync-pocket-magnetic-mlas! pock &no-dips)))
+                        (let [dips    (the (Array TmvMagDipole) [])
+                              pk17    (Array.replicate 17 &0.0)
+                              cnt3    [0 0 0]
+                              res13   (Array.replicate 13 &0.0)
+                              empty-d [0.0]
+                              empty-i [0]]
+                          (do
+                            ;; ---------------------------------------------------------------
+                            ;; Stage 1: Permanent Magnets (`mat 24`) + Primary Energized Coils
+                            ;; ---------------------------------------------------------------
+                            (for [ks 0 (Array.length &s-idx)]
+                              (let [s    @(Array.unsafe-nth &s-idx ks)
+                                    fb   (* ks 10)
+                                    body (StaticBody.body (Array.unsafe-nth slist s))
+                                    iid  @(BlasRigidBody.inst-id body)
+                                    bid  @(BlasRigidBody.blas-id body)
+                                    vs   @(BlasRigidBody.voxel-size body)
+                                    gpos (BlasDynamics.geometric-center body)
+                                    rot  (BlasRigidBody.rot body)
+                                    mvol @(Array.unsafe-nth &s-fer10 (+ fb 0))
+                                    c-id (find-active-em-circuit-idx sc pid iid)]
+                                (do
+                                  (when (> mvol 0.0)
+                                    (let [lctr (Vector3.init @(Array.unsafe-nth &s-fer10 (+ fb 1))
+                                                             @(Array.unsafe-nth &s-fer10 (+ fb 2))
+                                                             @(Array.unsafe-nth &s-fer10 (+ fb 3)))
+                                          mpos (Vector3.add &gpos &(Quaternion.rotate rot &lctr))
+                                          mu   (Quaternion.rotate rot &(Vector3.init (* TMV_EM_PERM_M0 mvol) 0.0 0.0))
+                                          eps  (max (* 2.0 vs) (* 0.72 (Double.pow mvol 0.3333333333333333)))]
+                                      (Array.push-back! &dips (TmvMagDipole.init 0 iid -1 mpos mu (Vector3.copy &zero3) (Vector3.copy &zero3) eps))))
+                                  (when (and (>= c-id 0) (>= @(Array.unsafe-nth &s-fer10 (+ fb 8)) 2.0))
+                                    (let [ec   (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)
+                                          blas (Array.unsafe-nth blst bid)
+                                          cpos (BlasRigidBody.com-pos body)]
+                                      (do
+                                        (Array.aset! &pk17 0 @(Vector3.x &gpos)) (Array.aset! &pk17 1 @(Vector3.y &gpos)) (Array.aset! &pk17 2 @(Vector3.z &gpos))
+                                        (Array.aset! &pk17 3 @(Quaternion.x rot)) (Array.aset! &pk17 4 @(Quaternion.y rot)) (Array.aset! &pk17 5 @(Quaternion.z rot)) (Array.aset! &pk17 6 @(Quaternion.w rot))
+                                        (Array.aset! &pk17 7 vs)
+                                        (Array.aset! &pk17 8 @(Vector3.x cpos)) (Array.aset! &pk17 9 @(Vector3.y cpos)) (Array.aset! &pk17 10 @(Vector3.z cpos))
+                                        (for [z 11 17] (Array.aset! &pk17 z 0.0))
+                                        (tmv-em-solve-conductor-c
+                                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                                          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                                          (RingPool.raw-ptr pool) @(PyramidBlas64.dim blas) @(PyramidBlas64.bdim blas) @(RingPool.cap-pow2 pool)
+                                          iid (cinterop-f64-arr-ptr &pk17)
+                                          1 @(TmvEnergizedCircuit.ax ec) @(TmvEnergizedCircuit.ay ec) @(TmvEnergizedCircuit.az ec)
+                                          (if @(TmvEnergizedCircuit.has-ground ec) @(TmvEnergizedCircuit.gx ec) -1)
+                                          @(TmvEnergizedCircuit.gy ec) @(TmvEnergizedCircuit.gz ec)
+                                          @(TmvEnergizedCircuit.voltage-v ec)
+                                          (cinterop-f64-arr-ptr &empty-d) 0 0.0 0.0
+                                          (cinterop-u32-arr-ptr (GeodeScene.gpu-headers sc))
+                                          (cinterop-u8-arr-ptr (GeodeScene.dirty-slot-mask sc))
+                                          (cinterop-i32-arr-ptr &empty-i) 0 (cinterop-i32-arr-ptr &empty-i) 0 (cinterop-i32-arr-ptr &cnt3)
+                                          (cinterop-f64-arr-ptr &empty-d) (cinterop-f64-arr-ptr &res13))
+                                        (let [cmu (Vector3.init @(Array.unsafe-nth &res13 6) @(Array.unsafe-nth &res13 7) @(Array.unsafe-nth &res13 8))]
+                                          (when (> (Vector3.mag &cmu) 0.0)
+                                            (let [cc (Vector3.init @(Array.unsafe-nth &res13 9) @(Array.unsafe-nth &res13 10) @(Array.unsafe-nth &res13 11))
+                                                  ep (max (* 2.2 vs) (* 0.45 @(Array.unsafe-nth &s-fer10 (+ fb 9))))]
+                                              (Array.push-back! &dips (TmvMagDipole.init 1 iid -1 cc cmu (Vector3.copy &zero3) (Vector3.copy &zero3) ep)))))))))))
+
+                            (for [kd 0 (Array.length &d-idx)]
+                              (let [di   @(Array.unsafe-nth &d-idx kd)
+                                    fb   (* kd 10)
+                                    db   (Array.unsafe-nth dlist di)
+                                    body (DynBody.body db)
+                                    iid  @(BlasRigidBody.inst-id body)
+                                    bid  @(BlasRigidBody.blas-id body)
+                                    vs   @(BlasRigidBody.voxel-size body)
+                                    gpos (BlasDynamics.geometric-center body)
+                                    rot  (BlasRigidBody.rot body)
+                                    cpos (BlasRigidBody.com-pos body)
+                                    vel  (BlasRigidBody.vel body)
+                                    omg  (BlasRigidBody.omega body)
+                                    mvol @(Array.unsafe-nth &d-fer10 (+ fb 0))
+                                    c-id (find-active-em-circuit-idx sc pid iid)]
+                                (do
+                                  (when (> mvol 0.0)
+                                    (let [lctr (Vector3.init @(Array.unsafe-nth &d-fer10 (+ fb 1))
+                                                             @(Array.unsafe-nth &d-fer10 (+ fb 2))
+                                                             @(Array.unsafe-nth &d-fer10 (+ fb 3)))
+                                          mpos (Vector3.add &gpos &(Quaternion.rotate rot &lctr))
+                                          mvel (Vector3.add vel &(Vector3.cross omg &(Vector3.sub &mpos cpos)))
+                                          mu   (Quaternion.rotate rot &(Vector3.init (* TMV_EM_PERM_M0 mvol) 0.0 0.0))
+                                          eps  (max (* 2.0 vs) (* 0.72 (Double.pow mvol 0.3333333333333333)))]
+                                      (Array.push-back! &dips (TmvMagDipole.init 0 iid di mpos mu mvel @omg eps))))
+                                  (when (and (>= c-id 0) (>= @(Array.unsafe-nth &d-fer10 (+ fb 8)) 2.0))
+                                    (let [ec   (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)
+                                          blas (Array.unsafe-nth blst bid)]
+                                      (do
+                                        (Array.aset! &pk17 0 @(Vector3.x &gpos)) (Array.aset! &pk17 1 @(Vector3.y &gpos)) (Array.aset! &pk17 2 @(Vector3.z &gpos))
+                                        (Array.aset! &pk17 3 @(Quaternion.x rot)) (Array.aset! &pk17 4 @(Quaternion.y rot)) (Array.aset! &pk17 5 @(Quaternion.z rot)) (Array.aset! &pk17 6 @(Quaternion.w rot))
+                                        (Array.aset! &pk17 7 vs)
+                                        (Array.aset! &pk17 8 @(Vector3.x cpos)) (Array.aset! &pk17 9 @(Vector3.y cpos)) (Array.aset! &pk17 10 @(Vector3.z cpos))
+                                        (Array.aset! &pk17 11 @(Vector3.x vel)) (Array.aset! &pk17 12 @(Vector3.y vel)) (Array.aset! &pk17 13 @(Vector3.z vel))
+                                        (Array.aset! &pk17 14 @(Vector3.x omg)) (Array.aset! &pk17 15 @(Vector3.y omg)) (Array.aset! &pk17 16 @(Vector3.z omg))
+                                        (tmv-em-solve-conductor-c
+                                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                                          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                                          (RingPool.raw-ptr pool) @(PyramidBlas64.dim blas) @(PyramidBlas64.bdim blas) @(RingPool.cap-pow2 pool)
+                                          iid (cinterop-f64-arr-ptr &pk17)
+                                          1 @(TmvEnergizedCircuit.ax ec) @(TmvEnergizedCircuit.ay ec) @(TmvEnergizedCircuit.az ec)
+                                          (if @(TmvEnergizedCircuit.has-ground ec) @(TmvEnergizedCircuit.gx ec) -1)
+                                          @(TmvEnergizedCircuit.gy ec) @(TmvEnergizedCircuit.gz ec)
+                                          @(TmvEnergizedCircuit.voltage-v ec)
+                                          (cinterop-f64-arr-ptr &empty-d) 0 0.0 0.0
+                                          (cinterop-u32-arr-ptr (GeodeScene.gpu-headers sc))
+                                          (cinterop-u8-arr-ptr (GeodeScene.dirty-slot-mask sc))
+                                          (cinterop-i32-arr-ptr &empty-i) 0 (cinterop-i32-arr-ptr &empty-i) 0 (cinterop-i32-arr-ptr &cnt3)
+                                          (cinterop-f64-arr-ptr &empty-d) (cinterop-f64-arr-ptr &res13))
+                                        (let [cmu (Vector3.init @(Array.unsafe-nth &res13 6) @(Array.unsafe-nth &res13 7) @(Array.unsafe-nth &res13 8))]
+                                          (when (> (Vector3.mag &cmu) 0.0)
+                                            (let [cc   (Vector3.init @(Array.unsafe-nth &res13 9) @(Array.unsafe-nth &res13 10) @(Array.unsafe-nth &res13 11))
+                                                  cvel (Vector3.add vel &(Vector3.cross omg &(Vector3.sub &cc cpos)))
+                                                  ep   (max (* 2.2 vs) (* 0.45 @(Array.unsafe-nth &d-fer10 (+ fb 9))))]
+                                              (Array.push-back! &dips (TmvMagDipole.init 1 iid di cc cmu cvel @omg ep)))))))))))
+
+                            ;; ---------------------------------------------------------------
+                            ;; Stage 2: Induced Soft Ferromagnetic Iron Dipoles (`mat 25`)
+                            ;; ---------------------------------------------------------------
+                            (let [n-prim (Array.length &dips)]
+                              (when (> n-prim 0)
+                                (do
+                                  (for [ks 0 (Array.length &s-idx)]
+                                    (let [fb   (* ks 10)
+                                          ivol @(Array.unsafe-nth &s-fer10 (+ fb 4))]
+                                      (when (> ivol 0.0)
+                                        (let [s    @(Array.unsafe-nth &s-idx ks)
+                                              body (StaticBody.body (Array.unsafe-nth slist s))
+                                              iid  @(BlasRigidBody.inst-id body)
+                                              vs   @(BlasRigidBody.voxel-size body)
+                                              gpos (BlasDynamics.geometric-center body)
+                                              rot  (BlasRigidBody.rot body)
+                                              lctr (Vector3.init @(Array.unsafe-nth &s-fer10 (+ fb 5))
+                                                                       @(Array.unsafe-nth &s-fer10 (+ fb 6))
+                                                                       @(Array.unsafe-nth &s-fer10 (+ fb 7)))
+                                              ipos (Vector3.add &gpos &(Quaternion.rotate rot &lctr))
+                                              bext (eval-dipoles-b-at &dips &ipos iid true)
+                                              bmag (Vector3.mag &bext)]
+                                          (when (> bmag (Double.pow 10.0 -15.0))
+                                            (let [m-amp (* TMV_EM_IRON_SAT (Double.tanh (/ (* TMV_EM_IRON_CHI bmag) TMV_EM_IRON_SAT)))
+                                                  imu   (Vector3.mul &bext (/ (* ivol m-amp) bmag))
+                                                  eps   (max (* 2.0 vs) (* 0.72 (Double.pow ivol 0.3333333333333333)))]
+                                              (Array.push-back! &dips (TmvMagDipole.init 2 iid -1 ipos imu (Vector3.copy &zero3) (Vector3.copy &zero3) eps))))))))
+
+                                  (for [kd 0 (Array.length &d-idx)]
+                                    (let [fb   (* kd 10)
+                                          ivol @(Array.unsafe-nth &d-fer10 (+ fb 4))]
+                                      (when (> ivol 0.0)
+                                        (let [di   @(Array.unsafe-nth &d-idx kd)
+                                              body (DynBody.body (Array.unsafe-nth dlist di))
+                                              iid  @(BlasRigidBody.inst-id body)
+                                              vs   @(BlasRigidBody.voxel-size body)
+                                              gpos (BlasDynamics.geometric-center body)
+                                              rot  (BlasRigidBody.rot body)
+                                              cpos (BlasRigidBody.com-pos body)
+                                              vel  (BlasRigidBody.vel body)
+                                              omg  (BlasRigidBody.omega body)
+                                              lctr (Vector3.init @(Array.unsafe-nth &d-fer10 (+ fb 5))
+                                                                       @(Array.unsafe-nth &d-fer10 (+ fb 6))
+                                                                       @(Array.unsafe-nth &d-fer10 (+ fb 7)))
+                                              ipos (Vector3.add &gpos &(Quaternion.rotate rot &lctr))
+                                              ivel (Vector3.add vel &(Vector3.cross omg &(Vector3.sub &ipos cpos)))
+                                              bext (eval-dipoles-b-at &dips &ipos iid true)
+                                              bmag (Vector3.mag &bext)]
+                                          (when (> bmag (Double.pow 10.0 -15.0))
+                                            (let [m-amp (* TMV_EM_IRON_SAT (Double.tanh (/ (* TMV_EM_IRON_CHI bmag) TMV_EM_IRON_SAT)))
+                                                  imu   (Vector3.mul &bext (/ (* ivol m-amp) bmag))
+                                                  eps   (max (* 2.0 vs) (* 0.72 (Double.pow ivol 0.3333333333333333)))]
+                                              (Array.push-back! &dips (TmvMagDipole.init 2 iid di ipos imu ivel @omg eps)))))))))))
+
+                            (when sync-mlas?
+                              (sync-pocket-magnetic-mlas! pock &dips))
+
+                            ;; ---------------------------------------------------------------
+                            ;; Stage 3: Exact 6-DOF Pairwise Dipole-Dipole Force & Compass Torque
+                            ;;          (`perm` & `iron` dipoles; `coil` forces integrated voxel-exact in Stage 4!)
+                            ;; ---------------------------------------------------------------
+                            (let [ndip (Array.length &dips)]
+                              (do
+                              (for [a 0 ndip]
+                                (let [da (Array.unsafe-nth &dips a)]
+                                  (when (/= @(TmvMagDipole.kind da) 1)
+                                    (for [b (+ a 1) ndip]
+                                      (let [dbp (Array.unsafe-nth &dips b)]
+                                        (when (and (/= @(TmvMagDipole.kind dbp) 1)
+                                                   (/= @(TmvMagDipole.owner-iid da) @(TmvMagDipole.owner-iid dbp)))
+                                          (let [pa   (TmvMagDipole.pos da)
+                                                pb   (TmvMagDipole.pos dbp)
+                                                r    (Vector3.sub pa pb)
+                                                rx   @(Vector3.x &r) ry @(Vector3.y &r) rz @(Vector3.z &r)
+                                                ea   @(TmvMagDipole.eps da) eb @(TmvMagDipole.eps dbp)
+                                                rs2  (+ (+ (* rx rx) (+ (* ry ry) (* rz rz))) (+ (* ea ea) (* eb eb)))]
+                                            (when (> rs2 (Double.pow 10.0 -300.0))
+                                              (let [invr (/ 1.0 (Double.sqrt rs2))
+                                                    ir2  (* invr invr)
+                                                    ir3  (* ir2 invr)
+                                                    ir5  (* ir3 ir2)
+                                                    mua  (TmvMagDipole.mu da)
+                                                    mub  (TmvMagDipole.mu dbp)
+                                                    ar   (Vector3.dot mua &r)
+                                                    br   (Vector3.dot mub &r)
+                                                    ab   (Vector3.dot mua mub)
+                                                    k3   (* 3.0 (* TMV_EM_INV_4PI ir5))
+                                                    ;; `F_{b -> a} = (3 / (4*pi*r_s^5)) * [(mub.r)mua + (mua.r)mub + (mua.mub - 5(mua.r)(mub.r)/r_s^2) r]`
+                                                    cr   (- ab (* 5.0 (* (* ar br) ir2)))
+                                                    f-ba (Vector3.mul
+                                                           &(Vector3.add &(Vector3.add &(Vector3.mul mua br) &(Vector3.mul mub ar))
+                                                                         &(Vector3.mul &r cr))
+                                                           k3)
+                                                    ;; `B_b(pa)` & `B_a(pb)` (`r_{a->b} = -r`, so `(mua . -r)(-r) = +(mua.r)r`!)
+                                                    bb-a (Vector3.mul &(Vector3.sub &(Vector3.mul &r (* (* 3.0 ar) 0.0)) &zero3) 0.0)
+                                                    b-at-a (Vector3.mul &(Vector3.sub &(Vector3.mul &r (* (* 3.0 br) ir5)) &(Vector3.mul mub ir3)) TMV_EM_INV_4PI)
+                                                    b-at-b (Vector3.mul &(Vector3.sub &(Vector3.mul &r (* (* 3.0 ar) ir5)) &(Vector3.mul mua ir3)) TMV_EM_INV_4PI)
+                                                    tau-a  (Vector3.cross mua &b-at-a)
+                                                    tau-b  (Vector3.cross mub &b-at-b)
+                                                    dia    @(TmvMagDipole.dyn-idx da)
+                                                    dib    @(TmvMagDipole.dyn-idx dbp)]
+                                                (do
+                                                  (ignore bb-a)
+                                                  (when (>= dia 0)
+                                                    (let [body-a (DynBody.body (Array.unsafe-nth dlist dia))
+                                                          lev-a  (Vector3.sub pa (BlasRigidBody.com-pos body-a))
+                                                          ttot-a (Vector3.add &tau-a &(Vector3.cross &lev-a &f-ba))]
+                                                      (do
+                                                        (Array.aset! out-f   dia (Vector3.add (Array.unsafe-nth out-f   dia) &f-ba))
+                                                        (Array.aset! out-tau dia (Vector3.add (Array.unsafe-nth out-tau dia) &ttot-a)))))
+                                                  (when (>= dib 0)
+                                                    (let [body-b (DynBody.body (Array.unsafe-nth dlist dib))
+                                                          f-ab   (Vector3.mul &f-ba -1.0)
+                                                          lev-b  (Vector3.sub pb (BlasRigidBody.com-pos body-b))
+                                                          ttot-b (Vector3.add &tau-b &(Vector3.cross &lev-b &f-ab))]
+                                                      (do
+                                                        (Array.aset! out-f   dib (Vector3.add (Array.unsafe-nth out-f   dib) &f-ab))
+                                                        (Array.aset! out-tau dib (Vector3.add (Array.unsafe-nth out-tau dib) &ttot-b)))))))))))))))
+
+                              ;; ---------------------------------------------------------------
+                              ;; Stage 4: Maxwell-Faraday Induction + Lorentz `J x B` + Lenz
+                              ;;          Reaction + `I^2 R` Voxel Joule Writeback!
+                              ;; ---------------------------------------------------------------
+                              (when (> ndip 0)
+                                (let [dip14   (Array.replicate (* ndip 14) &0.0)
+                                      dreact6 (Array.replicate (* ndip 6)  &0.0)
+                                      dpids   (Array.replicate 2048 &0)
+                                      fed4    (Array.replicate 1024 &0)]
+                                  (do
+                                    (for [m 0 ndip]
+                                      (let [dp (Array.unsafe-nth &dips m)
+                                            b  (* m 14)
+                                            mp (TmvMagDipole.pos dp)
+                                            mu (TmvMagDipole.mu dp)
+                                            mv (TmvMagDipole.vel dp)
+                                            mw (TmvMagDipole.omega dp)]
+                                        (do
+                                          (Array.aset! &dip14 (+ b 0)  (Double.from-int @(TmvMagDipole.owner-iid dp)))
+                                          (Array.aset! &dip14 (+ b 1)  @(Vector3.x mp))
+                                          (Array.aset! &dip14 (+ b 2)  @(Vector3.y mp))
+                                          (Array.aset! &dip14 (+ b 3)  @(Vector3.z mp))
+                                          (Array.aset! &dip14 (+ b 4)  @(Vector3.x mu))
+                                          (Array.aset! &dip14 (+ b 5)  @(Vector3.y mu))
+                                          (Array.aset! &dip14 (+ b 6)  @(Vector3.z mu))
+                                          (Array.aset! &dip14 (+ b 7)  @(Vector3.x mv))
+                                          (Array.aset! &dip14 (+ b 8)  @(Vector3.y mv))
+                                          (Array.aset! &dip14 (+ b 9)  @(Vector3.z mv))
+                                          (Array.aset! &dip14 (+ b 10) @(Vector3.x mw))
+                                          (Array.aset! &dip14 (+ b 11) @(Vector3.y mw))
+                                          (Array.aset! &dip14 (+ b 12) @(Vector3.z mw))
+                                          (Array.aset! &dip14 (+ b 13) @(TmvMagDipole.eps dp)))))
+
+                                    ;; 4A. Static conductive bodies (e.g. stationary stator coil near spinning rotor!)
+                                    (for [ks 0 (Array.length &s-idx)]
+                                      (let [fb (* ks 10)]
+                                        (when (>= @(Array.unsafe-nth &s-fer10 (+ fb 8)) 2.0)
+                                          (let [s      @(Array.unsafe-nth &s-idx ks)
+                                                body   (StaticBody.body (Array.unsafe-nth slist s))
+                                                iid    @(BlasRigidBody.inst-id body)
+                                                raw-b  @(BlasRigidBody.blas-id body)
+                                                vs     @(BlasRigidBody.voxel-size body)
+                                                gpos   (BlasDynamics.geometric-center body)
+                                                rot    (BlasRigidBody.rot body)
+                                                cpos   (BlasRigidBody.com-pos body)
+                                                crad   @(Array.unsafe-nth &s-fer10 (+ fb 9))
+                                                c-id   (find-active-em-circuit-idx sc pid iid)
+                                                near?  (>= c-id 0)]
+                                            (do
+                                              (when (not near?)
+                                                (for [m 0 ndip]
+                                                  (when (not near?)
+                                                    (let [dp (Array.unsafe-nth &dips m)]
+                                                      (when (/= @(TmvMagDipole.owner-iid dp) iid)
+                                                        (let [d   (Vector3.mag &(Vector3.sub &gpos (TmvMagDipole.pos dp)))
+                                                              lim (+ (* 5.5 @(TmvMagDipole.eps dp)) (* 1.35 crad))
+                                                              mot (+ (Vector3.mag (TmvMagDipole.vel dp))
+                                                                     (* (Vector3.mag (TmvMagDipole.omega dp)) (max vs d)))]
+                                                          (when (and (< d lim) (> mot (* 0.02 vs)))
+                                                            (set! near? true))))))))
+                                              (when near?
+                                                (let [bid  (ensure-unique-blas! sc pid iid raw-b)
+                                                      blas (Array.unsafe-nth blst bid)
+                                                      hpin (if (>= c-id 0) 1 0)
+                                                      ax   (if (>= c-id 0) @(TmvEnergizedCircuit.ax (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) -1)
+                                                      ay   (if (>= c-id 0) @(TmvEnergizedCircuit.ay (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) -1)
+                                                      az   (if (>= c-id 0) @(TmvEnergizedCircuit.az (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) -1)
+                                                      gx   (if (and (>= c-id 0) @(TmvEnergizedCircuit.has-ground (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)))
+                                                             @(TmvEnergizedCircuit.gx (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) -1)
+                                                      gy   (if (>= c-id 0) @(TmvEnergizedCircuit.gy (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) -1)
+                                                      gz   (if (>= c-id 0) @(TmvEnergizedCircuit.gz (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) -1)
+                                                      vv   (if (>= c-id 0) @(TmvEnergizedCircuit.voltage-v (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) 0.0)]
+                                                  (do
+                                                    (Array.aset! &pk17 0 @(Vector3.x &gpos)) (Array.aset! &pk17 1 @(Vector3.y &gpos)) (Array.aset! &pk17 2 @(Vector3.z &gpos))
+                                                    (Array.aset! &pk17 3 @(Quaternion.x rot)) (Array.aset! &pk17 4 @(Quaternion.y rot)) (Array.aset! &pk17 5 @(Quaternion.z rot)) (Array.aset! &pk17 6 @(Quaternion.w rot))
+                                                    (Array.aset! &pk17 7 vs)
+                                                    (Array.aset! &pk17 8 @(Vector3.x cpos)) (Array.aset! &pk17 9 @(Vector3.y cpos)) (Array.aset! &pk17 10 @(Vector3.z cpos))
+                                                    (for [z 11 17] (Array.aset! &pk17 z 0.0))
+                                                    (tmv-em-solve-conductor-c
+                                                      (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                                                      (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                                                      (RingPool.raw-ptr pool) @(PyramidBlas64.dim blas) @(PyramidBlas64.bdim blas) @(RingPool.cap-pow2 pool)
+                                                      iid (cinterop-f64-arr-ptr &pk17)
+                                                      hpin ax ay az gx gy gz vv
+                                                      (cinterop-f64-arr-ptr &dip14) ndip sdt-p TMV_EM_JOULE_K
+                                                      (cinterop-u32-arr-ptr (GeodeScene.gpu-headers sc))
+                                                      (cinterop-u8-arr-ptr (GeodeScene.dirty-slot-mask sc))
+                                                      (cinterop-i32-arr-ptr &dpids) 2048
+                                                      (cinterop-i32-arr-ptr &fed4) 256
+                                                      (cinterop-i32-arr-ptr &cnt3)
+                                                      (cinterop-f64-arr-ptr &dreact6)
+                                                      (cinterop-f64-arr-ptr &res13))
+                                                    (let [ndrt @(Array.unsafe-nth &cnt3 1)
+                                                          nfld @(Array.unsafe-nth &cnt3 2)]
+                                                      (do
+                                                        (for [di0 0 ndrt]
+                                                          (Array.push-back! (GeodeScene.dirty-pool-slots sc) @(Array.unsafe-nth &dpids di0)))
+                                                        (for [fi0 0 nfld]
+                                                          (let [fb4 (* fi0 4)]
+                                                            (set-thermal-voxel-word!
+                                                              sc (Array.unsafe-nth blst bid) bid pool
+                                                              @(Array.unsafe-nth &fed4 (+ fb4 0))
+                                                              @(Array.unsafe-nth &fed4 (+ fb4 1))
+                                                              @(Array.unsafe-nth &fed4 (+ fb4 2))
+                                                              (cinterop-i2u @(Array.unsafe-nth &fed4 (+ fb4 3))))))
+                                                        (when (or (> @(Array.unsafe-nth &cnt3 0) 0) (> nfld 0))
+                                                          (Array.aset! (GeodeScene.blas-therm sc) bid true))))))))))))
+
+                                    ;; 4B. Dynamic conductive bodies (stator coils, railgun armatures, DC motor rotors, eddy plates!)
+                                    (for [kd 0 (Array.length &d-idx)]
+                                      (let [fb (* kd 10)]
+                                        (when (>= @(Array.unsafe-nth &d-fer10 (+ fb 8)) 2.0)
+                                          (let [di     @(Array.unsafe-nth &d-idx kd)
+                                                db     (Array.unsafe-nth dlist di)
+                                                body   (DynBody.body db)
+                                                iid    @(BlasRigidBody.inst-id body)
+                                                raw-b  @(BlasRigidBody.blas-id body)
+                                                vs     @(BlasRigidBody.voxel-size body)
+                                                gpos   (BlasDynamics.geometric-center body)
+                                                rot    (BlasRigidBody.rot body)
+                                                cpos   (BlasRigidBody.com-pos body)
+                                                vel    (BlasRigidBody.vel body)
+                                                omg    (BlasRigidBody.omega body)
+                                                crad   @(Array.unsafe-nth &d-fer10 (+ fb 9))
+                                                c-id   (find-active-em-circuit-idx sc pid iid)
+                                                near?  (>= c-id 0)]
+                                            (do
+                                              (when (not near?)
+                                                (for [m 0 ndip]
+                                                  (when (not near?)
+                                                    (let [dp (Array.unsafe-nth &dips m)]
+                                                      (when (/= @(TmvMagDipole.owner-iid dp) iid)
+                                                        (let [d    (Vector3.mag &(Vector3.sub &gpos (TmvMagDipole.pos dp)))
+                                                              lim  (+ (* 5.5 @(TmvMagDipole.eps dp)) (* 1.35 crad))
+                                                              rvel (Vector3.mag &(Vector3.sub vel (TmvMagDipole.vel dp)))
+                                                              mot  (+ rvel (* (+ (Vector3.mag omg) (Vector3.mag (TmvMagDipole.omega dp))) (max vs d)))]
+                                                          (when (and (< d lim) (> mot (* 0.02 vs)))
+                                                            (set! near? true))))))))
+                                              (when near?
+                                                (let [bid  (ensure-unique-blas! sc pid iid raw-b)
+                                                      blas (Array.unsafe-nth blst bid)
+                                                      hpin (if (>= c-id 0) 1 0)
+                                                      ax   (if (>= c-id 0) @(TmvEnergizedCircuit.ax (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) -1)
+                                                      ay   (if (>= c-id 0) @(TmvEnergizedCircuit.ay (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) -1)
+                                                      az   (if (>= c-id 0) @(TmvEnergizedCircuit.az (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) -1)
+                                                      gx   (if (and (>= c-id 0) @(TmvEnergizedCircuit.has-ground (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)))
+                                                             @(TmvEnergizedCircuit.gx (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) -1)
+                                                      gy   (if (>= c-id 0) @(TmvEnergizedCircuit.gy (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) -1)
+                                                      gz   (if (>= c-id 0) @(TmvEnergizedCircuit.gz (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) -1)
+                                                      vv   (if (>= c-id 0) @(TmvEnergizedCircuit.voltage-v (Array.unsafe-nth (GeodeScene.em-circuits sc) c-id)) 0.0)]
+                                                  (do
+                                                    (Array.aset! &pk17 0 @(Vector3.x &gpos)) (Array.aset! &pk17 1 @(Vector3.y &gpos)) (Array.aset! &pk17 2 @(Vector3.z &gpos))
+                                                    (Array.aset! &pk17 3 @(Quaternion.x rot)) (Array.aset! &pk17 4 @(Quaternion.y rot)) (Array.aset! &pk17 5 @(Quaternion.z rot)) (Array.aset! &pk17 6 @(Quaternion.w rot))
+                                                    (Array.aset! &pk17 7 vs)
+                                                    (Array.aset! &pk17 8 @(Vector3.x cpos)) (Array.aset! &pk17 9 @(Vector3.y cpos)) (Array.aset! &pk17 10 @(Vector3.z cpos))
+                                                    (Array.aset! &pk17 11 @(Vector3.x vel)) (Array.aset! &pk17 12 @(Vector3.y vel)) (Array.aset! &pk17 13 @(Vector3.z vel))
+                                                    (Array.aset! &pk17 14 @(Vector3.x omg)) (Array.aset! &pk17 15 @(Vector3.y omg)) (Array.aset! &pk17 16 @(Vector3.z omg))
+                                                    (tmv-em-solve-conductor-c
+                                                      (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                                                      (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                                                      (RingPool.raw-ptr pool) @(PyramidBlas64.dim blas) @(PyramidBlas64.bdim blas) @(RingPool.cap-pow2 pool)
+                                                      iid (cinterop-f64-arr-ptr &pk17)
+                                                      hpin ax ay az gx gy gz vv
+                                                      (cinterop-f64-arr-ptr &dip14) ndip sdt-p TMV_EM_JOULE_K
+                                                      (cinterop-u32-arr-ptr (GeodeScene.gpu-headers sc))
+                                                      (cinterop-u8-arr-ptr (GeodeScene.dirty-slot-mask sc))
+                                                      (cinterop-i32-arr-ptr &dpids) 2048
+                                                      (cinterop-i32-arr-ptr &fed4) 256
+                                                      (cinterop-i32-arr-ptr &cnt3)
+                                                      (cinterop-f64-arr-ptr &dreact6)
+                                                      (cinterop-f64-arr-ptr &res13))
+                                                    ;; Apply Lorentz `J x B` force & torque to dynamic conductor `di`!
+                                                    (let [fl   (Vector3.init @(Array.unsafe-nth &res13 0) @(Array.unsafe-nth &res13 1) @(Array.unsafe-nth &res13 2))
+                                                          tl   (Vector3.init @(Array.unsafe-nth &res13 3) @(Array.unsafe-nth &res13 4) @(Array.unsafe-nth &res13 5))
+                                                          ndrt @(Array.unsafe-nth &cnt3 1)
+                                                          nfld @(Array.unsafe-nth &cnt3 2)]
+                                                      (do
+                                                        (Array.aset! out-f   di (Vector3.add (Array.unsafe-nth out-f   di) &fl))
+                                                        (Array.aset! out-tau di (Vector3.add (Array.unsafe-nth out-tau di) &tl))
+                                                        (for [di0 0 ndrt]
+                                                          (Array.push-back! (GeodeScene.dirty-pool-slots sc) @(Array.unsafe-nth &dpids di0)))
+                                                        (for [fi0 0 nfld]
+                                                          (let [fb4 (* fi0 4)]
+                                                            (set-thermal-voxel-word!
+                                                              sc (Array.unsafe-nth blst bid) bid pool
+                                                              @(Array.unsafe-nth &fed4 (+ fb4 0))
+                                                              @(Array.unsafe-nth &fed4 (+ fb4 1))
+                                                              @(Array.unsafe-nth &fed4 (+ fb4 2))
+                                                              (cinterop-i2u @(Array.unsafe-nth &fed4 (+ fb4 3))))))
+                                                        (when (or (> @(Array.unsafe-nth &cnt3 0) 0) (> nfld 0))
+                                                          (Array.aset! (GeodeScene.blas-therm sc) bid true))))))))))))
+
+                                    ;; 4C. Apply accumulated reciprocal Biot-Savart Lenz reaction (`F_react`, `tau_react`) onto dynamic dipoles!
+                                    (for [m 0 ndip]
+                                      (let [dp  (Array.unsafe-nth &dips m)
+                                            dim @(TmvMagDipole.dyn-idx dp)]
+                                        (when (>= dim 0)
+                                          (let [rb  (* m 6)
+                                                fr  (Vector3.init @(Array.unsafe-nth &dreact6 (+ rb 0))
+                                                                  @(Array.unsafe-nth &dreact6 (+ rb 1))
+                                                                  @(Array.unsafe-nth &dreact6 (+ rb 2)))
+                                                tr0 (Vector3.init @(Array.unsafe-nth &dreact6 (+ rb 3))
+                                                                  @(Array.unsafe-nth &dreact6 (+ rb 4))
+                                                                  @(Array.unsafe-nth &dreact6 (+ rb 5)))]
+                                            (when (or (> (Vector3.mag &fr) 0.0) (> (Vector3.mag &tr0) 0.0))
+                                              (let [mbody (DynBody.body (Array.unsafe-nth dlist dim))
+                                                    lev   (Vector3.sub (TmvMagDipole.pos dp) (BlasRigidBody.com-pos mbody))
+                                                    tr    (Vector3.add &tr0 &(Vector3.cross &lev &fr))]
+                                                (do
+                                                  (Array.aset! out-f   dim (Vector3.add (Array.unsafe-nth out-f   dim) &fr))
+                                                  (Array.aset! out-tau dim (Vector3.add (Array.unsafe-nth out-tau dim) &tr))))))))))))
+
+                              ;; Wake any sleeping `DynBody` experiencing appreciable magnetic acceleration or compass/Lorentz torque!
+                              (for [kd 0 (Array.length &d-idx)]
+                                (let [di @(Array.unsafe-nth &d-idx kd)
+                                      db (Array.unsafe-nth dlist di)]
+                                  (when (not @(DynBody.awake db))
+                                    (let [body (DynBody.body db)
+                                          invm @(BlasRigidBody.inv-mass body)
+                                          vs   @(BlasRigidBody.voxel-size body)
+                                          hd   (max vs @(DynBody.half-diag db))
+                                          a-em (* (Vector3.mag (Array.unsafe-nth out-f di)) invm)
+                                          ;; Approximate angular accel `|tau| / (0.25 * m * hd^2)`
+                                          w-em (/ (* 4.0 (* (Vector3.mag (Array.unsafe-nth out-tau di)) invm)) (* hd hd))]
+                                      (when (or (> a-em (* 0.28 vs)) (> w-em 0.50))
+                                        (do
+                                          (DynBody.set-awake! db true)
+                                          (DynBody.set-calm-ticks! db 0))))))))))))))))))))))
+
+  ;; 3D MHD Lorentz Plasma Channeling & Arc Blowout on Awake Ionized `AtmosVolume`s!
+  ;; Reads active magnetic dipoles `[9100 .. 9198]` directly from `pock.explicit-sources` (`0` re-scans!).
+  (defn step-electromag-atmos! [sc dt]
+    (when (> dt 0.0)
+      (let [avols (GeodeScene.atmos-vols sc)
+            na    (Array.length avols)]
+        (when (> na 0)
+          (let [w     (GeodeScene.world sc)
+                pocks (TmblasWorld.pockets w)
+                z     (Uint32.from-long 0l)]
+            (for [vi 0 na]
+              (let [av  (Array.unsafe-nth avols vi)
+                    pid @(AtmosVolume.pocket-id av)
+                    atm (AtmosVolume.grid av)]
+                (when (and (not (pocket-hibernating? sc pid))
+                           (and (not @(AtmosVolume.gpu-in-flight av))
+                                (and @(PdeAtmosGrid.awake atm)
+                                     (or (> @(PdeAtmosGrid.peak-temp atm) 520.0)
+                                         (> @(PdeAtmosGrid.peak-arc atm) 0.02)))))
+                  (let [pock  (Array.unsafe-nth pocks pid)
+                        esrc  (TmblasPocket.explicit-sources pock)
+                        dip14 (the (Array Double) [])
+                        ndip  0]
+                    (do
+                      (for [i 0 (Array.length esrc)]
+                        (let [m   (Array.unsafe-nth esrc i)
+                              oid @(MlasMoment.owner-id m)]
+                          (when (and (>= oid TMV_MAG_OWNER_BASE) (< oid (+ TMV_MAG_OWNER_BASE 100)))
+                            (let [mp (MlasMoment.center m)
+                                  ;; Undo `1/(4*pi)` MLAS scaling back to physical `mu`
+                                  mg (Vector3.mul &(MlasMoment.mag-dipole m) 12.566370614359172)
+                                  ep (max 0.0001 (MlasMoment.half-ext m))]
+                              (do
+                                (Array.push-back! &dip14 -1.0)
+                                (Array.push-back! &dip14 @(Vector3.x &mp))
+                                (Array.push-back! &dip14 @(Vector3.y &mp))
+                                (Array.push-back! &dip14 @(Vector3.z &mp))
+                                (Array.push-back! &dip14 @(Vector3.x &mg))
+                                (Array.push-back! &dip14 @(Vector3.y &mg))
+                                (Array.push-back! &dip14 @(Vector3.z &mg))
+                                (for [zz 0 6] (Array.push-back! &dip14 0.0))
+                                (Array.push-back! &dip14 ep)
+                                (set! ndip (+ ndip 1)))))))
+                      (when (> ndip 0)
+                        (let [dt-p   (min 0.05 (* dt (pocket-time-scale sc pid)))
+                              pg     (PdeAtmosGrid.pgrid atm)
+                              eg     (PdeAtmosGrid.egrid atm)
+                              pblas  (PdeGrid.blas pg)
+                              eblas  (PdeGrid.blas eg)
+                              apos   (AtmosVolume.local-pos av)
+                              arot   (AtmosVolume.local-rot av)
+                              vp8    [@(Vector3.x apos) @(Vector3.y apos) @(Vector3.z apos)
+                                      @(Quaternion.x arot) @(Quaternion.y arot) @(Quaternion.z arot) @(Quaternion.w arot)
+                                      @(PdeAtmosGrid.cs atm)]
+                              bmap16 (Array.replicate 16 &z)
+                              n-mhd  (tmv-em-step-mhd-atmos-c
+                                       (cinterop-u32-arr-ptr (PyramidBlas64.dir pblas))
+                                       (cinterop-u32-arr-ptr (PyramidBlas64.headers pblas))
+                                       (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                                       (cinterop-u8-arr-ptr (PdeAtmosGrid.prev-solid atm))
+                                       (cinterop-u32-arr-ptr (PyramidBlas64.dir eblas))
+                                       (cinterop-u32-arr-ptr (PyramidBlas64.headers eblas))
+                                       (cinterop-f32-arr-ptr (PdeGrid.src-buf eg))
+                                       (cinterop-f32-arr-ptr (PdeAtmosGrid.arc-glow atm))
+                                       @(PdeAtmosGrid.peak-arc atm)
+                                       (cinterop-f64-arr-ptr &vp8)
+                                       (cinterop-f64-arr-ptr &dip14) ndip dt-p
+                                       (cinterop-u32-arr-ptr &bmap16))]
+                          (when (> n-mhd 0)
+                            (do
+                              (for [bw 0 16]
+                                (let [mw @(Array.unsafe-nth &bmap16 bw)]
+                                  (when (not (Uint32.= mw z))
+                                    (for [b 0 32]
+                                      (when (cblas-bit? mw z b)
+                                        (PdeGrid.mark-slot-dirty! pg (+ (* bw 32) b)))))))
+                              (PdeAtmosGrid.set-gpu-dirty! atm true)
+                              (PdeAtmosGrid.set-cpu-dirty! atm true)))))))))))))))
+)

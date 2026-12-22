@@ -42,6 +42,8 @@
 ;;     7 = Sculpted Gold          (warm metallic gold)
 ;;     8 = Gilded Amethyst Stone  (low-emission architectural Menger fractal stone)
 ;;    19 = Glacial Ice            (917 kg/m^3 buoyant refractive ice, T_melt = 273.15 K!)
+;;    24 = Polarized Magnet       (7400 kg/m^3 permanent dipole magnet, +X North / -X South, T_Curie = 1043 K!)
+;;    25 = Soft Ferromagnetic Iron (7850 kg/m^3 high-permeability soft iron, induced dipole & coil core!)
 ;;   Phase 1 (Liquid):
 ;;     9 = Liquid Water           (refractive Beer-Lambert cyan liquid)
 ;;    10 = Molten Magma           (incandescent crusted lava)
@@ -57,6 +59,10 @@
 ;;    23 = SS13 Frezon Cryo Mist  (sub-zero endothermic cryo gas & glittering 3D snowfall!)
 
 (def TMV_MAT_ICE           19)
+(def TMV_MAT_MAGNET        24)
+(def TMV_MAT_IRON          25)
+(def TMV_CURIE_TEMP_K      1043.0)
+(def TMV_MAG_OWNER_BASE    9100)
 
 (def TMV_POOL_CAP          32768)
 (def TMV_BASE_NUM_BLAS     7)
@@ -172,6 +178,22 @@
   temp-k      Double
   soot-val    Double
   plasma-frac Double
+])
+
+;; Sustained or ground-pinned 3D voxel conductor circuit (`Electromagnet Coil` / `Lorentz JxB Armature`!)
+(deftype TmvEnergizedCircuit [
+  pocket-id  Int
+  inst-id    Int
+  ax         Int
+  ay         Int
+  az         Int
+  gx         Int
+  gy         Int
+  gz         Int
+  has-ground Bool
+  active     Bool
+  voltage-v  Double
+  timer-s    Double
 ])
 
 (deftype TmvNavState [
@@ -309,5 +331,6 @@
   plugs              (Array TelescopingPlug) ;; Sparse cascading `16x`-per-hop Pocket Plugs (`carve-telescoping!` & `laser-sweep!`)!
   plug-touch-seq     Int                   ;; Monotonic LRU touch counter for `TelescopingPlug` eviction
   vortex-puffs       (Array TmvVortexPuff) ;; Entrained 3D toroidal smoke/fire/plasma/steam rings emerging from `AtmosVolume` clouds!
+  em-circuits        (Array TmvEnergizedCircuit) ;; Active energized 3D electromagnet coils & Lorentz `J x B` conductor circuits!
 ])
 

@@ -2618,7 +2618,7 @@
                     w-rel  (Vector3.mag &(Vector3.sub (BlasRigidBody.omega (DynBody.body db-vb))
                                                       (BlasRigidBody.omega (DynBody.body db-va))))]
                 (set! state (Test.assert-true &state
-                  (and (= nbp-0 3)
+                  (and (= nbp-0 4)
                        (and (>= iid-m0 0)
                             (and (= cap-id nbp-0)
                                  (and (= nbp-1 (+ nbp-0 1))
@@ -3895,12 +3895,349 @@
                                   "Blueprint #2 1-Cyl 2-Stroke Crank Engine converts P*dA cylinder pressure into Piston stroke & Gold Flywheel spin (<3cm rod error), and Ice heatsink cools hot gas!")))))))))))))))
     state))
 
+;; Helper for `run-verify-part5`: stamp an axis-aligned box `[x0..x1) x [y0..y1) x [z0..z1)` of solid `mat-id` at `temp-k`!
+(defn- tmv-test-fill-box! [blas pool x0 x1 y0 y1 z0 z1 mat-id temp-k]
+  (let [wd (cblas-pack-solid-sdf-word mat-id -1.0 temp-k)]
+    (for [vz z0 z1]
+      (for [vy y0 y1]
+        (for [vx x0 x1]
+          (PyramidBlas64.set-u32! blas pool vx vy vz wd true false))))))
+
+(defn run-verify-part5 [state]
+  (do
+    ;; =========================================================================
+    ;; 26. First-Principles 3D Electromagnetism:
+    ;;     - Permanent Magnets (`TMV_MAT_MAGNET = 24`): N-S Attraction, N-N Repulsion + Compass Flip, & `1,043 K` Curie Demagnetization
+    ;;     - Ferromagnetic Soft Iron (`TMV_MAT_IRON = 25`): Zero Isolated Force, Attraction to BOTH N & S Poles, & Electromagnet Core Gain
+    ;;     - 3D Current-Loop Electromagnets & Lorentz `J x B` Linear Railgun (`Newton's 3rd Law` Recoil)
+    ;;     - 3D MHD Ionized `SS13 Plasma` Magnetic Field-Line Channeling (`v_perp` damped, `v_parallel` free)
+    ;;     - Starter Blueprint `#3` (`"Faraday Magneto-Generator & Fuse"`): Contactless Maxwell-Faraday Induction,
+    ;;       Reciprocal Lenz Braking, `I^2 R` Obsidian Fuse Blowout, & Open-Circuit Load Release!
+    ;; =========================================================================
+    (let [q0 (Quaternion.identity)
+          z3 (Vector3.init 0.0 0.0 0.0)]
+      (do
+        ;; 26A. Permanent Magnets (`mat 24`): N-S Attraction, N-N Repulsion + Compass Torque, & Curie Demagnetization (`T > 1043 K`)
+        (let [em-sc  (GeodeScene.build)
+              pmac   @(GeodeScene.pock-macro &em-sc)
+              b-ma   (PyramidBlas64.new (GeodeScene.ring-pool &em-sc) 64 1)
+              b-mb   (PyramidBlas64.new (GeodeScene.ring-pool &em-sc) 64 1)
+              _ma    (tmv-test-fill-box! &b-ma (GeodeScene.ring-pool &em-sc) 24 40 29 35 29 35 TMV_MAT_MAGNET 300.0)
+              _mb    (tmv-test-fill-box! &b-mb (GeodeScene.ring-pool &em-sc) 24 40 29 35 29 35 TMV_MAT_MAGNET 300.0)
+              pa0    (Vector3.init -0.55 44.0 0.0)
+              pb0    (Vector3.init  0.55 44.0 0.0)
+              bid-a  (GeodeScene.alloc-dynamic-blas-slot! &em-sc b-ma)
+              iid-a  (TmblasWorld.add-pyramid-instance!
+                       (GeodeScene.world &em-sc) pmac &pa0 &q0 0.05 bid-a
+                       (Array.unsafe-nth (GeodeScene.blas-list &em-sc) bid-a) 0.0 0.0 0.0 true TLAS_LAYER_MATTER 6101)
+              bid-b  (GeodeScene.alloc-dynamic-blas-slot! &em-sc b-mb)
+              iid-b  (TmblasWorld.add-pyramid-instance!
+                       (GeodeScene.world &em-sc) pmac &pb0 &q0 0.05 bid-b
+                       (Array.unsafe-nth (GeodeScene.blas-list &em-sc) bid-b) 0.0 0.0 0.0 true TLAS_LAYER_MATTER 6102)
+              rba    (GeodeScene.make-material-body &em-sc iid-a bid-a &pa0 &q0 &z3 &z3 0.05 0.5 0.4 false)
+              rbb    (GeodeScene.make-material-body &em-sc iid-b bid-b &pb0 &q0 &z3 &z3 0.05 0.5 0.4 false)]
+          (do
+            (Array.push-back! (GeodeScene.shards &em-sc) (DynBody.init pmac true true 0 0.65 0.0 300.0 rba))
+            (Array.push-back! (GeodeScene.shards &em-sc) (DynBody.init pmac true true 0 0.65 0.0 300.0 rbb))
+            (let [nd-a   (Array.length (GeodeScene.shards &em-sc))
+                  di-a   (- nd-a 2)
+                  di-b   (- nd-a 1)
+                  ef     (Array.replicate nd-a &z3)
+                  et     (Array.replicate nd-a &z3)
+                  _      (GeodeScene.compute-electromag-loads! &em-sc 0.016 1.0 true &ef &et)
+                  fa-att @(Array.unsafe-nth &ef di-a)
+                  fb-att @(Array.unsafe-nth &ef di-b)
+                  ;; Newton's 3rd Law `fa + fb == 0`, and aligned `+X` North -> `-X` South attracts (`fa.x > 0, fb.x < 0`)!
+                  n3-err (Vector3.mag &(Vector3.add &fa-att &fb-att))
+                  pock   (Array.unsafe-nth (TmblasWorld.pockets (GeodeScene.world &em-sc)) pmac)
+                  u-wind (Vector3.mag &(GeodeScene.eval-pocket-vortex-velocity pock &(Vector3.init 0.0 44.0 0.0)))
+                  b-mid0 (GeodeScene.eval-magnetic-field-at &em-sc pmac &(Vector3.init 0.0 44.0 0.0) -1)
+                  ;; Now rotate Magnet B by `168 deg` (`2.932 rad`) around `+Y` so North faces North at slight angle!
+                  q-flip (Quaternion.from-axis-angle (Vector3.init 0.0 1.0 0.0) 2.932153)]
+              (do
+                (BlasRigidBody.set-rot! (DynBody.body (Array.unsafe-nth (GeodeScene.shards &em-sc) di-b)) q-flip)
+                (GeodeScene.compute-electromag-loads! &em-sc 0.016 1.0 true &ef &et)
+                (let [fb-rep @(Array.unsafe-nth &ef di-b)
+                      tb-cmp @(Array.unsafe-nth &et di-b)]
+                  (do
+                    ;; Now heat both magnets to `1,180 K` (`> T_Curie = 1,043 K`, `< T_melt = 1,680 K` -> still solid!)
+                    (tmv-test-fill-box!
+                      (Array.unsafe-nth (GeodeScene.blas-list &em-sc) bid-a) (GeodeScene.ring-pool &em-sc)
+                      24 40 29 35 29 35 TMV_MAT_MAGNET 1180.0)
+                    (tmv-test-fill-box!
+                      (Array.unsafe-nth (GeodeScene.blas-list &em-sc) bid-b) (GeodeScene.ring-pool &em-sc)
+                      24 40 29 35 29 35 TMV_MAT_MAGNET 1180.0)
+                    (GeodeScene.compute-electromag-loads! &em-sc 0.016 1.0 true &ef &et)
+                    (let [fb-cur @(Array.unsafe-nth &ef di-b)
+                          b-cur  (GeodeScene.eval-magnetic-field-at &em-sc pmac &(Vector3.init 0.0 44.0 0.0) -1)]
+                      (set! state (Test.assert-true &state
+                        (and (> @(Vector3.x &fa-att) 200.0)
+                             (and (< @(Vector3.x &fb-att) -200.0)
+                                  (and (< n3-err 0.0001)
+                                       (and (< u-wind 0.000001)
+                                            (and (> @(Vector3.x &b-mid0) 1.0)
+                                                 (and (> @(Vector3.x &fb-rep) 200.0)
+                                                      (and (> (Double.abs @(Vector3.y &tb-cmp)) 50.0)
+                                                           (and (< (Vector3.mag &fb-cur) 0.0001)
+                                                                (< (Vector3.mag &b-cur) 0.0001)))))))))
+                        "Permanent Magnets (mat 24) attract N-S, repel N-N with compass flip torque, obey Newton's 3rd law, emit 0 fake fluid wind, & demagnetize above T_Curie=1043K!")))))))))
+
+        ;; 26B. Soft Ferromagnetic Iron (`mat 25`): Zero Force in Isolation & Attraction to BOTH North and South Poles!
+        (let [fe-sc  (GeodeScene.build)
+              pmac   @(GeodeScene.pock-macro &fe-sc)
+              b-ir1  (PyramidBlas64.new (GeodeScene.ring-pool &fe-sc) 64 1)
+              b-ir2  (PyramidBlas64.new (GeodeScene.ring-pool &fe-sc) 64 1)
+              _i1    (tmv-test-fill-box! &b-ir1 (GeodeScene.ring-pool &fe-sc) 27 37 27 37 27 37 TMV_MAT_IRON 300.0)
+              _i2    (tmv-test-fill-box! &b-ir2 (GeodeScene.ring-pool &fe-sc) 27 37 27 37 27 37 TMV_MAT_IRON 300.0)
+              pi1    (Vector3.init -0.50 44.0 0.0)
+              pi2    (Vector3.init  0.50 44.0 0.0)
+              bid-i1 (GeodeScene.alloc-dynamic-blas-slot! &fe-sc b-ir1)
+              iid-i1 (TmblasWorld.add-pyramid-instance!
+                       (GeodeScene.world &fe-sc) pmac &pi1 &q0 0.05 bid-i1
+                       (Array.unsafe-nth (GeodeScene.blas-list &fe-sc) bid-i1) 0.0 0.0 0.0 true TLAS_LAYER_MATTER 6111)
+              bid-i2 (GeodeScene.alloc-dynamic-blas-slot! &fe-sc b-ir2)
+              iid-i2 (TmblasWorld.add-pyramid-instance!
+                       (GeodeScene.world &fe-sc) pmac &pi2 &q0 0.05 bid-i2
+                       (Array.unsafe-nth (GeodeScene.blas-list &fe-sc) bid-i2) 0.0 0.0 0.0 true TLAS_LAYER_MATTER 6112)
+              rbi1   (GeodeScene.make-material-body &fe-sc iid-i1 bid-i1 &pi1 &q0 &z3 &z3 0.05 0.5 0.4 false)
+              rbi2   (GeodeScene.make-material-body &fe-sc iid-i2 bid-i2 &pi2 &q0 &z3 &z3 0.05 0.5 0.4 false)]
+          (do
+            (Array.push-back! (GeodeScene.shards &fe-sc) (DynBody.init pmac true true 0 0.55 0.0 300.0 rbi1))
+            (Array.push-back! (GeodeScene.shards &fe-sc) (DynBody.init pmac true true 0 0.55 0.0 300.0 rbi2))
+            (let [nd0    (Array.length (GeodeScene.shards &fe-sc))
+                  di-ir2 (- nd0 1)
+                  ef0    (Array.replicate nd0 &z3)
+                  et0    (Array.replicate nd0 &z3)
+                  _      (GeodeScene.compute-electromag-loads! &fe-sc 0.016 1.0 true &ef0 &et0)
+                  f-iso  (Vector3.mag (Array.unsafe-nth &ef0 di-ir2))]
+              (do
+                ;; Replace block 1 at `x = -0.50` with a Permanent Magnet (`+X` North facing Iron block 2 at `x = +0.50`!)
+                (tmv-test-fill-box!
+                  (Array.unsafe-nth (GeodeScene.blas-list &fe-sc) bid-i1) (GeodeScene.ring-pool &fe-sc)
+                  27 37 27 37 27 37 TMV_MAT_MAGNET 300.0)
+                (GeodeScene.compute-electromag-loads! &fe-sc 0.016 1.0 true &ef0 &et0)
+                (let [fx-north @(Vector3.x (Array.unsafe-nth &ef0 di-ir2))
+                      q180     (Quaternion.from-axis-angle (Vector3.init 0.0 1.0 0.0) 3.141592653589793)]
+                  (do
+                    ;; Flip magnet `180 deg` (`-X` South pole now faces Iron block 2!) -> Iron MUST STILL BE ATTRACTED (`fx < 0`)!
+                    (BlasRigidBody.set-rot! (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fe-sc) (- nd0 2))) q180)
+                    (GeodeScene.compute-electromag-loads! &fe-sc 0.016 1.0 true &ef0 &et0)
+                    (let [fx-south @(Vector3.x (Array.unsafe-nth &ef0 di-ir2))]
+                      (set! state (Test.assert-true &state
+                        (and (< f-iso 0.000001)
+                             (and (< fx-north -150.0)
+                                  (< fx-south -150.0)))
+                        "Soft Ferromagnetic Iron (mat 25) exerts 0 force in isolation and is strongly attracted to BOTH North and South magnet poles!")))))))))
+
+        ;; 26C. 3D Energized Gold C-Coil Electromagnet + Soft Iron Core Amplification (`>2.5x`) + Lorentz `J x B` Railgun!
+        (let [cl-sc  (GeodeScene.build)
+              pmac   @(GeodeScene.pock-macro &cl-sc)
+              b-coil (PyramidBlas64.new (GeodeScene.ring-pool &cl-sc) 64 1)
+              pool   (GeodeScene.ring-pool &cl-sc)]
+          (do
+            ;; Sculpt a square `XY`-plane split Gold C-coil (`vx in [20..44], vy in [20..44], vz in [30..34]`, split gap at bottom `vx in [31..33], vy in [20..24]`)!
+            (tmv-test-fill-box! &b-coil pool 20 31 20 24 30 34 7 300.0) ;; Bottom-left lead (`ax=29, ay=22, az=32`)
+            (tmv-test-fill-box! &b-coil pool 33 44 20 24 30 34 7 300.0) ;; Bottom-right lead (`gx=35, gy=22, gz=32`)
+            (tmv-test-fill-box! &b-coil pool 20 24 24 44 30 34 7 300.0) ;; Left vertical arm
+            (tmv-test-fill-box! &b-coil pool 40 44 24 44 30 34 7 300.0) ;; Right vertical arm
+            (tmv-test-fill-box! &b-coil pool 24 40 40 44 30 34 7 300.0) ;; Top horizontal arch
+            (let [bid-c  (GeodeScene.alloc-dynamic-blas-slot! &cl-sc b-coil)
+                  pc0    (Vector3.init 0.0 46.0 0.0)
+                  iid-c  (TmblasWorld.add-pyramid-instance!
+                           (GeodeScene.world &cl-sc) pmac &pc0 &q0 0.05 bid-c
+                           (Array.unsafe-nth (GeodeScene.blas-list &cl-sc) bid-c) 0.0 0.0 0.0 true TLAS_LAYER_MATTER 6121)
+                  rbc    (GeodeScene.make-material-body &cl-sc iid-c bid-c &pc0 &q0 &z3 &z3 0.05 0.5 0.4 false)]
+              (do
+                (Array.push-back! (GeodeScene.shards &cl-sc) (DynBody.init pmac true true 0 0.90 0.0 300.0 rbc))
+                (GeodeScene.energize-blas-circuit! &cl-sc pmac iid-c 29 22 32 35 22 32 240.0 5.0)
+                (let [b-probe (Vector3.init 0.0 46.0 0.85)
+                      b-air   (Vector3.mag &(GeodeScene.eval-magnetic-field-at &cl-sc pmac &b-probe -1))]
+                  (do
+                    ;; Insert a contactless Soft Iron (`mat 25`) core inside the C-coil bore (`vx in [26..38], vy in [26..38], vz in [28..36]`)!
+                    (tmv-test-fill-box!
+                      (Array.unsafe-nth (GeodeScene.blas-list &cl-sc) bid-c) (GeodeScene.ring-pool &cl-sc)
+                      26 38 26 38 28 36 TMV_MAT_IRON 300.0)
+                    (let [b-iron (Vector3.mag &(GeodeScene.eval-magnetic-field-at &cl-sc pmac &b-probe -1))]
+                      (do
+                        ;; De-energize & clear the C-coil + iron core at `(0, 46, 0)` so the 2-body Lorentz railgun test below is isolated!
+                        (GeodeScene.deenergize-blas-circuit! &cl-sc pmac iid-c)
+                        (PyramidBlas64.clear! (Array.unsafe-nth (GeodeScene.blas-list &cl-sc) bid-c) (GeodeScene.ring-pool &cl-sc))
+                        ;; Now test Lorentz `J x B` Linear Railgun in fresh region `(y = 54.0)`:
+                        ;;   - Stator magnet below at `(0, 53.30, 0)` rotated `+90 deg` around `+Z` so its North pole points `+Y` (`B_ext = +B_y`)!
+                        ;;   - Dynamic Gold armature bar at `(0, 54.0, 0)` carrying current along `+Z` (`vz=21 -> +V` to `vz=42 -> 0V`, `J = +J_z`)!
+                        ;;   - By `F = int(J x B) dV`: `(+Z) x (+Y) = -X` (`fx_arm < 0`, `fx_mag = -fx_arm > 0`)!
+                        (let [b-st   (PyramidBlas64.new (GeodeScene.ring-pool &cl-sc) 64 1)
+                              b-arm  (PyramidBlas64.new (GeodeScene.ring-pool &cl-sc) 64 1)
+                              _st    (tmv-test-fill-box! &b-st  (GeodeScene.ring-pool &cl-sc) 22 42 26 38 26 38 TMV_MAT_MAGNET 300.0)
+                              _ar    (tmv-test-fill-box! &b-arm (GeodeScene.ring-pool &cl-sc) 29 35 29 35 20 44 7 300.0)
+                              p-st   (Vector3.init 0.0 53.30 0.0)
+                              p-ar   (Vector3.init 0.0 54.00 0.0)
+                              q-yup  (Quaternion.from-axis-angle (Vector3.init 0.0 0.0 1.0) 1.5707963267948966)
+                              bid-st (GeodeScene.alloc-dynamic-blas-slot! &cl-sc b-st)
+                              iid-st (TmblasWorld.add-pyramid-instance!
+                                       (GeodeScene.world &cl-sc) pmac &p-st &q-yup 0.05 bid-st
+                                       (Array.unsafe-nth (GeodeScene.blas-list &cl-sc) bid-st) 0.0 0.0 0.0 true TLAS_LAYER_MATTER 6122)
+                              bid-ar (GeodeScene.alloc-dynamic-blas-slot! &cl-sc b-arm)
+                              iid-ar (TmblasWorld.add-pyramid-instance!
+                                       (GeodeScene.world &cl-sc) pmac &p-ar &q0 0.05 bid-ar
+                                       (Array.unsafe-nth (GeodeScene.blas-list &cl-sc) bid-ar) 0.0 0.0 0.0 true TLAS_LAYER_MATTER 6123)
+                              rb-st  (GeodeScene.make-material-body &cl-sc iid-st bid-st &p-st &q-yup &z3 &z3 0.05 0.5 0.4 false)
+                              rb-ar  (GeodeScene.make-material-body &cl-sc iid-ar bid-ar &p-ar &q0 &z3 &z3 0.05 0.5 0.4 false)]
+                          (do
+                            (Array.push-back! (GeodeScene.shards &cl-sc) (DynBody.init pmac true true 0 0.75 0.0 300.0 rb-st))
+                            (Array.push-back! (GeodeScene.shards &cl-sc) (DynBody.init pmac true true 0 0.75 0.0 300.0 rb-ar))
+                            (GeodeScene.energize-blas-circuit! &cl-sc pmac iid-ar 32 32 21 32 32 42 220.0 5.0)
+                            (let [nd-r   (Array.length (GeodeScene.shards &cl-sc))
+                                  di-st  (- nd-r 2)
+                                  di-ar  (- nd-r 1)
+                                  efr    (Array.replicate nd-r &z3)
+                                  etr    (Array.replicate nd-r &z3)
+                                  _      (GeodeScene.compute-electromag-loads! &cl-sc 0.016 1.0 false &efr &etr)
+                                  fx-ar  @(Vector3.x (Array.unsafe-nth &efr di-ar))
+                                  fx-st  @(Vector3.x (Array.unsafe-nth &efr di-st))
+                                  n3-lor (Double.abs (+ fx-ar fx-st))]
+                              (set! state (Test.assert-true &state
+                                (and (> b-air 0.25)
+                                     (and (> b-iron (* 2.4 b-air))
+                                          (and (< fx-ar -40.0)
+                                               (and (> fx-st 40.0)
+                                                    (< n3-lor 0.001)))))
+                                "Energized 3D Gold C-coil generates Biot-Savart dipole field, Soft Iron core amplifies |B| >2.4x, and Lorentz JxB railgun thrusts Gold armature with exact Newton recoil!")))))))))))))
+
+        ;; 26D. 3D MHD Ionized `SS13 Plasma` Magnetic Field-Line Channeling (`v_perp_B` pinched/heated, `v_par_B` streams freely!)
+        (let [mh-sc  (GeodeScene.build)
+              pmac   @(GeodeScene.pock-macro &mh-sc)
+              b-mm   (PyramidBlas64.new (GeodeScene.ring-pool &mh-sc) 64 1)
+              _      (tmv-test-fill-box! &b-mm (GeodeScene.ring-pool &mh-sc) 20 44 26 38 26 38 TMV_MAT_MAGNET 300.0)
+              bid-mm (GeodeScene.alloc-dynamic-blas-slot! &mh-sc b-mm)
+              p-mm   (Vector3.init -0.95 48.0 0.0)
+              p-pl   (Vector3.init  0.00 48.0 0.0)
+              iid-mm (TmblasWorld.add-pyramid-instance!
+                       (GeodeScene.world &mh-sc) pmac &p-mm &q0 0.05 bid-mm
+                       (Array.unsafe-nth (GeodeScene.blas-list &mh-sc) bid-mm) 0.0 0.0 0.0 true TLAS_LAYER_MATTER 6131)
+              rb-mm  (GeodeScene.make-material-body &mh-sc iid-mm bid-mm &p-mm &q0 &z3 &z3 0.05 0.5 0.4 false)]
+          (do
+            (Array.push-back! (GeodeScene.shards &mh-sc) (DynBody.init pmac true true 0 0.80 0.0 300.0 rb-mm))
+            ;; Sync magnetic dipole into `pock.explicit-sources`
+            (let [nd-m (Array.length (GeodeScene.shards &mh-sc))
+                  efm  (Array.replicate nd-m &z3)
+                  etm  (Array.replicate nd-m &z3)
+                  _    (GeodeScene.compute-electromag-loads! &mh-sc 0.016 1.0 true &efm &etm)
+                  vi-m (GeodeScene.find-or-create-atmos-at-point! &mh-sc pmac &p-pl 0.08)
+                  av-m (Array.unsafe-nth (GeodeScene.atmos-vols &mh-sc) vi-m)
+                  atm  (AtmosVolume.grid av-m)
+                  pg   (PdeAtmosGrid.pgrid atm)]
+              (do
+                (ignore (PdeAtmosGrid.inject-sphere! atm 16.0 16.0 16.0 4.5 TMV_ATMOS_PLASMA 180.0 1750.0))
+                (PdeAtmosGrid.set-peak-temp! atm 1750.0)
+                (PdeAtmosGrid.set-awake! atm true)
+                (PdeGrid.set-val! pg 5 16 16 16 65.0) ;; `vx = 65` (parallel to `+X` dipole axis `B_x`!)
+                (PdeGrid.set-val! pg 6 16 16 16 65.0) ;; `vy = 65` (perpendicular to `+X` dipole axis `B_x`!)
+                (let [t0 (PdeGrid.get-val pg 4 16 16 16)]
+                  (do
+                    (for [ms 0 6]
+                      (GeodeScene.step-electromag-atmos! &mh-sc 0.025))
+                    (let [vx1 (PdeGrid.get-val pg 5 16 16 16)
+                          vy1 (PdeGrid.get-val pg 6 16 16 16)
+                          t1  (PdeGrid.get-val pg 4 16 16 16)]
+                      (set! state (Test.assert-true &state
+                        (and (> vx1 60.0)
+                             (and (< vy1 (* 0.55 vx1))
+                                  (> t1 (+ t0 1.0))))
+                        "3D MHD Lorentz force pinches/damps cross-field ionized SS13 Plasma velocity (vy < 0.55*vx), channels parallel flow freely, & heats ions!")))))))))
+
+        ;; 26E. Starter Blueprint `#3` (`"Faraday Magneto-Generator & Fuse"`):
+        ;;      Contactless Maxwell-Faraday Induction -> Lenz Braking -> `I^2 R` Obsidian Fuse Blowout -> Open-Circuit Load Release!
+        (let [fg-sc   (GeodeScene.build)
+              pmac    @(GeodeScene.pock-macro &fg-sc)
+              ;; Stamp closed-loop Generator A at `(0, 46, 0)` and open-circuit Control Generator B at `(0, 56, 0)`!
+              p-gen-a (Vector3.init 0.0 46.0 0.0)
+              p-gen-b (Vector3.init 0.0 56.0 0.0)
+              iid-sa  (GeodeScene.stamp-blueprint-in-pocket! &fg-sc 3 pmac &p-gen-a &q0 1.0)
+              nsh-a   (Array.length (GeodeScene.shards &fg-sc))
+              di-sa   (- nsh-a 2)
+              di-ra   (- nsh-a 1)
+              iid-sb  (GeodeScene.stamp-blueprint-in-pocket! &fg-sc 3 pmac &p-gen-b &q0 1.0)
+              nsh-b   (Array.length (GeodeScene.shards &fg-sc))
+              di-sb   (- nsh-b 2)
+              di-rb   (- nsh-b 1)
+              ;; Pin both stator bases rigidly to pocket space so rotor angular momentum isn't shared with floating base!
+              ax-yw   (Vector3.init 0.0 1.0 0.0)
+              p-wld-a (Vector3.init 0.0 45.34 0.0)
+              p-wld-b (Vector3.init 0.0 55.34 0.0)
+              _ja     (GeodeScene.add-joint-between-instances!
+                        &fg-sc pmac -1 iid-sa BLAS_JOINT_WELD &p-wld-a &ax-yw
+                        1.0 -1.0 0.0 0.0 0.0 0.0 0.0)
+              _jb     (GeodeScene.add-joint-between-instances!
+                        &fg-sc pmac -1 iid-sb BLAS_JOINT_WELD &p-wld-b &ax-yw
+                        1.0 -1.0 0.0 0.0 0.0 0.0 0.0)
+              bid-sa  @(BlasRigidBody.blas-id (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fg-sc) di-sa)))
+              bid-sb  @(BlasRigidBody.blas-id (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fg-sc) di-sb)))]
+          (do
+            ;; Pre-sever Control Generator B's top Obsidian fuse (`vx in [41..49], vy in [41..47], vz in [29..35]`) so B is open-circuit!
+            (for [vz 29 35]
+              (for [vy 41 47]
+                (for [vx 41 49]
+                  (ignore (PyramidBlas64.clear-u32!
+                            (Array.unsafe-nth (GeodeScene.blas-list &fg-sc) bid-sb)
+                            (GeodeScene.ring-pool &fg-sc) vx vy vz)))))
+            ;; Spin BOTH magnet rotors at identical initial overspeed `omega_y = +24.0 rad/s` (`0` motor, `0` contact!)
+            (let [w-init (Vector3.init 0.0 24.0 0.0)
+                  rb-ra  (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fg-sc) di-ra))
+                  rb-rb  (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fg-sc) di-rb))
+                  nsol-0 (PyramidBlas64.count-solid-capped (Array.unsafe-nth (GeodeScene.blas-list &fg-sc) bid-sa) 262144)]
+              (do
+                (BlasRigidBody.set-omega! rb-ra (Vector3.copy &w-init))
+                (GeodeScene.refresh-material-body-inertia! &fg-sc rb-ra @(BlasRigidBody.blas-id rb-ra))
+                (BlasRigidBody.set-omega! rb-rb w-init)
+                (GeodeScene.refresh-material-body-inertia! &fg-sc rb-rb @(BlasRigidBody.blas-id rb-rb))
+
+                ;; Phase 1 (`22` frames = `0.352 s`): Closed-loop induction heats Obsidian fuse & brakes Rotor A >1.45x faster than open-circuit Control B!
+                (for [f1 0 22]
+                  (GeodeScene.step-orbits! &fg-sc 0.016))
+                (let [wa-1      @(Vector3.y (BlasRigidBody.omega (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fg-sc) di-ra))))
+                      wb-1      @(Vector3.y (BlasRigidBody.omega (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fg-sc) di-rb))))
+                      rate-cl-a (/ (- 24.0 wa-1) 22.0)
+                      rate-cl-b (/ (- 24.0 wb-1) 22.0)
+                      bid-a1    @(BlasRigidBody.blas-id (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fg-sc) di-sa)))
+                      hot-a?    @(Array.unsafe-nth (GeodeScene.blas-therm &fg-sc) bid-a1)]
+                  (do
+                    ;; Phase 2 (`75` more frames = `1.20 s`): 3x3 Obsidian fuse cross-section (`9` voxels) reaches `> 1,340 K` and MELTS OPEN!
+                    (for [f2 0 75]
+                      (GeodeScene.step-orbits! &fg-sc 0.016))
+                    (let [bid-a2 @(BlasRigidBody.blas-id (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fg-sc) di-sa)))
+                          nsol-2 (PyramidBlas64.count-solid-capped (Array.unsafe-nth (GeodeScene.blas-list &fg-sc) bid-a2) 262144)
+                          wa-2   @(Vector3.y (BlasRigidBody.omega (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fg-sc) di-ra))))
+                          wb-2   @(Vector3.y (BlasRigidBody.omega (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fg-sc) di-rb))))]
+                      (do
+                        ;; Phase 3 (`18` frames after fuse blowout): Generator A is now open-circuit -> braking drops to match open-circuit Control B!
+                        (for [f3 0 18]
+                          (GeodeScene.step-orbits! &fg-sc 0.016))
+                        (let [wa-3      @(Vector3.y (BlasRigidBody.omega (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fg-sc) di-ra))))
+                              wb-3      @(Vector3.y (BlasRigidBody.omega (DynBody.body (Array.unsafe-nth (GeodeScene.shards &fg-sc) di-rb))))
+                              rate-op-a (/ (Double.abs (- wa-2 wa-3)) 18.0)
+                              rate-op-b (/ (Double.abs (- wb-2 wb-3)) 18.0)
+                              ;; Normalize per-RPM drag `(-dw/dt) / w` so slight RPM difference between A (`21.0`) and B (`21.6`) doesn't skew comparison!
+                              drag-cl-a (/ rate-cl-a (max 1.0 (* 0.5 (+ 24.0 wa-1))))
+                              drag-cl-b (/ rate-cl-b (max 1.0 (* 0.5 (+ 24.0 wb-1))))
+                              drag-op-a (/ rate-op-a (max 1.0 (* 0.5 (+ wa-2 wa-3))))
+                              drag-op-b (/ rate-op-b (max 1.0 (* 0.5 (+ wb-2 wb-3))))]
+                          (set! state (Test.assert-true &state
+                            (and (>= iid-sa 0)
+                                 (and hot-a?
+                                      (and (> drag-cl-a (* 1.40 drag-cl-b))
+                                           (and (<= nsol-2 (- nsol-0 8))
+                                                (< (Double.abs (- drag-op-a drag-op-b)) (* 0.22 drag-op-b))))))
+                            "Blueprint #3 Faraday Magneto-Generator induces contactless current, brakes rotor via Lenz's Law, blows Obsidian fuse open (>1340 K), & releases Lenz load once open!")))))))))))))
+    state))
+
 (defn main []
   (let [s0 (Test.State.init 0 0)
         s1 (run-verify-part1 s0)
         s2 (run-verify-part2 s1)
         s3 (run-verify-part3 s2)
-        s4 (run-verify-part4 s3)]
+        s4 (run-verify-part4 s3)
+        s5 (run-verify-part5 s4)]
     (do
-      (Test.print-test-results &s4)
-      (if (> @(Test.State.failed &s4) 0) 1 0))))
+      (Test.print-test-results &s5)
+      (if (> @(Test.State.failed &s5) 0) 1 0))))
