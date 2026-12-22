@@ -740,7 +740,8 @@ fn tmv_trace_multiscale(
     var leaf_guard:  u32 = 0u;
     var def_dag_id:  i32 = -1;
     var def_dag_ext: f32 = 0.0;
-    while (leaf_guard < 96u && ctlas_cwbvh8_next_leaf(num_bvh, ro_cam, inv_d, best.t_cam, &stack_id, &stack_t, &sp, &leaf_id, &leaf_tn)) {
+    let step_cap:    u32 = max(64u, max_iters * 2u);
+    while (leaf_guard < 96u && tot_steps < step_cap && ctlas_cwbvh8_next_leaf(num_bvh, ro_cam, inv_d, best.t_cam, &stack_id, &stack_t, &sp, &leaf_id, &leaf_tn)) {
         leaf_guard = leaf_guard + 1u;
         if (leaf_id >= n_inst || i32(leaf_id) == skip_inst || leaf_tn >= best.t_cam) { continue; }
         let inst  = tlas_insts[leaf_id];
@@ -758,7 +759,8 @@ fn tmv_trace_multiscale(
             }
             let behind_plume = (plume_cone_mul > 1.15) && (t_ent >= plume_t);
             let eff_cone     = select(cone_tan, cone_tan * plume_cone_mul, behind_plume);
-            let eff_iters    = select(max_iters, max(48u, max_iters / 2u), behind_plume && plume_cone_mul > 2.4);
+            let base_iters   = select(max_iters, max(48u, max_iters / 2u), behind_plume && plume_cone_mul > 2.4);
+            let eff_iters    = min(base_iters, max(20u, step_cap - tot_steps));
             let sub = tmv_march_instance(leaf_id, inst, ro_cam, rd_cam, t_ent, t_ext, eff_iters, eff_cone, ray_flags);
             tot_steps = tot_steps + sub.steps;
             if (sub.hit && sub.t_cam < best.t_cam) {

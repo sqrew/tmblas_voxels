@@ -413,9 +413,12 @@
                                        (+ (* @(Quaternion.z rot-c) @(Quaternion.z rot-f))
                                           (* @(Quaternion.w rot-c) @(Quaternion.w rot-f))))]
                           (when (and (>= cs-c (* 1.75 cs-f))
-                                     (and (< cs-c best-cs)
-                                          (and (or (PdeAtmosGrid.has-gas? atm-c) (PdeAtmosGrid.awake? atm-c))
-                                               (> (Double.abs qdot) 0.985))))
+                                     (and (<= cs-c (* 6.50 cs-f))
+                                          (and (< cs-c best-cs)
+                                               (and (or (PdeAtmosGrid.has-gas? atm-c)
+                                                        (or (PdeAtmosGrid.awake? atm-c)
+                                                            (or (PdeAtmosGrid.has-gas? atm-f) (PdeAtmosGrid.awake? atm-f))))
+                                                    (> (Double.abs qdot) 0.985)))))
                             (let [irot-c (Quaternion.conjugate (AtmosVolume.local-rot av-c))
                                   rel    (Quaternion.rotate &irot-c &(Vector3.sub pos-f (AtmosVolume.local-pos av-c)))
                                   m-rel  (max (Double.abs @(Vector3.x &rel))
@@ -1948,27 +1951,26 @@
               par-rels    (Array.replicate n-av &(Vector3.zero))]
           (do
             ;; Discover co-aligned 2-way nested `(coarse <-> fine)` `AtmosVolume` pairs (`PdeNestedSeam`)
-            ;; and wake sleeping/state-folded coarse parents whenever a nested fine child is awake!
-            (when (not gpu?)
-              (let [rel-tmp (Vector3.zero)]
-                (do
-                  (for [ci 0 n-av]
-                    (let [pvi (find-nested-atmos-parent sc ci &rel-tmp)]
-                      (when (>= pvi 0)
-                        (do
-                          (Array.aset! &par-map  ci pvi)
-                          (Array.aset! &par-rels ci (Vector3.copy &rel-tmp))))))
-                  (for [ci 0 n-av]
-                    (let [pvi @(Array.unsafe-nth &par-map ci)]
-                      (when (>= pvi 0)
-                        (if (>= @(Array.unsafe-nth &par-map pvi) 0)
-                          ;; Keep 2-way seam tree 1-hop flat per step so a parent never double-steps as a child!
-                          (Array.aset! &par-map ci -1)
-                          (when (PdeAtmosGrid.awake? (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci)))
-                            (let [atm-p (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) pvi))]
-                              (do
-                                (PdeAtmosGrid.set-awake!      atm-p true)
-                                (PdeAtmosGrid.set-calm-ticks! atm-p 0)))))))))))
+            ;; and wake sleeping/state-folded coarse parents whenever a nested fine child is awake (CPU & WebGPU)!
+            (let [rel-tmp (Vector3.zero)]
+              (do
+                (for [ci 0 n-av]
+                  (let [pvi (find-nested-atmos-parent sc ci &rel-tmp)]
+                    (when (>= pvi 0)
+                      (do
+                        (Array.aset! &par-map  ci pvi)
+                        (Array.aset! &par-rels ci (Vector3.copy &rel-tmp))))))
+                (for [ci 0 n-av]
+                  (let [pvi @(Array.unsafe-nth &par-map ci)]
+                    (when (>= pvi 0)
+                      (if (>= @(Array.unsafe-nth &par-map pvi) 0)
+                        ;; Keep 2-way seam tree 1-hop flat per step so a parent never double-steps as a child!
+                        (Array.aset! &par-map ci -1)
+                        (when (PdeAtmosGrid.awake? (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci)))
+                          (let [atm-p (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) pvi))]
+                            (do
+                              (PdeAtmosGrid.set-awake!      atm-p true)
+                              (PdeAtmosGrid.set-calm-ticks! atm-p 0))))))))))
             (for [vi 0 n-av]
             (when (< vi (Array.length (GeodeScene.atmos-vols sc)))
               (let [pid @(AtmosVolume.pocket-id (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))]
@@ -2034,10 +2036,9 @@
                                               dt)
                                     has-ch? (let [hc false]
                                               (do
-                                                (when (not gpu?)
-                                                  (for [ci 0 n-av]
-                                                    (when (= @(Array.unsafe-nth &par-map ci) vi)
-                                                      (set! hc true))))
+                                                (for [ci 0 n-av]
+                                                  (when (= @(Array.unsafe-nth &par-map ci) vi)
+                                                    (set! hc true)))
                                                 hc))
                                     stg-ok? (or gpu?
                                                 (or has-ch?
@@ -2188,15 +2189,47 @@
                                                         (let [parc (* @(PdeAtmosGrid.peak-arc atm-g)
                                                                       (Double.exp (* -7.2 (min 0.05 (max 0.0 sub-adt)))))]
                                                           (PdeAtmosGrid.set-peak-arc! atm-g (if (> parc 0.0002) parc 0.0))))
-                                                      (if (and (not (PdeAtmosGrid.has-gas? atm-g))
-                                                               (<= @(PdeAtmosGrid.peak-arc atm-g) 0.01))
+                                                      (if (and (not has-ch?)
+                                                               (and (< @(Array.unsafe-nth &par-map vi) 0)
+                                                                    (and (not (PdeAtmosGrid.has-gas? atm-g))
+                                                                         (<= @(PdeAtmosGrid.peak-arc atm-g) 0.01))))
                                                         (do
                                                           (PdeAtmosGrid.set-awake! atm-g false)
                                                           (PdeAtmosGrid.set-calm-ticks! atm-g 0))
-                                                        (do
-                                                          (AtmosVolume.set-gpu-pend-dt! av-g (+ @(AtmosVolume.gpu-pend-dt av-g) sub-adt))
-                                                          (AtmosVolume.set-gpu-pend-vrim! av-g vrim-v)
-                                                          (AtmosVolume.set-gpu-pend-msub! av-g v-msub)))))
+                                                        (if (not has-ch?)
+                                                          ;; Queue standalone `gpu-pend-dt` & `vrim >= 1` by default (`queue-gpu-pde!` upgrades verified nested children atomically!)
+                                                          (do
+                                                            (AtmosVolume.set-gpu-pend-dt! av-g (+ @(AtmosVolume.gpu-pend-dt av-g) sub-adt))
+                                                            (AtmosVolume.set-gpu-pend-vrim! av-g vrim-v)
+                                                            (AtmosVolume.set-gpu-pend-msub! av-g v-msub))
+                                                          (let [dt-eff (let [d0 (min sub-adt (PdeAtmosGrid.effective-dt-cap atm-g))]
+                                                                         (do
+                                                                           (for [ci 0 n-av]
+                                                                             (when (= @(Array.unsafe-nth &par-map ci) vi)
+                                                                               (do
+                                                                                 (when @(AtmosVolume.solids-dirty (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci))
+                                                                                   (sync-atmos-vol-solids! sc ci))
+                                                                                 (let [atm-c  (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi))
+                                                                                       atm-f  (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci))
+                                                                                       tiny-n (Double.pow 10.0 -295.0)
+                                                                                       rat    (Double.clamp 1.0 6.5 (/ (max tiny-n (PdeAtmosGrid.cell-size atm-c))
+                                                                                                                       (max tiny-n (PdeAtmosGrid.cell-size atm-f))))
+                                                                                       nsub   (Int.clamp 1 8 (Double.to-int (Double.ceil rat)))]
+                                                                                   (set! d0 (min d0 (/ (* (PdeAtmosGrid.effective-dt-cap atm-f) (Double.from-int nsub)) rat)))))))
+                                                                           d0))]
+                                                            (do
+                                                              (AtmosVolume.set-gpu-pend-dt!
+                                                                (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi)
+                                                                (+ @(AtmosVolume.gpu-pend-dt (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi)) dt-eff))
+                                                              (AtmosVolume.set-gpu-pend-vrim! (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi) vrim-v)
+                                                              (AtmosVolume.set-gpu-pend-msub! (Array.unsafe-nth (GeodeScene.atmos-vols sc) vi) v-msub)
+                                                              (for [ci 0 n-av]
+                                                                (when (= @(Array.unsafe-nth &par-map ci) vi)
+                                                                  (let [av-f  (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci)
+                                                                        atm-f (AtmosVolume.grid av-f)]
+                                                                    (do
+                                                                      (PdeAtmosGrid.set-awake! atm-f true)
+                                                                      (PdeAtmosGrid.set-calm-ticks! atm-f 0)))))))))))
                                                   (if (>= @(Array.unsafe-nth &par-map vi) 0)
                                                     () ;; Stepped in 2-way Berger-Colella sub-cycled lockstep by coarse parent `par-map[vi]`!
                                                     (if (not has-ch?)

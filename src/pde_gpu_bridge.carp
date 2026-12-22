@@ -12,7 +12,9 @@
 (register-type TmvGPU)
 
 (register tmv-gpu-init-pde-bank
-  (Fn [(Ptr TmvGPU) (Ptr CChar) (Ptr CChar) (Ptr CChar) (Ptr CChar)] Int)
+  (Fn [(Ptr TmvGPU) (Ptr CChar) (Ptr CChar) (Ptr CChar) (Ptr CChar)
+       (Ptr CChar) (Ptr CChar) (Ptr CChar) (Ptr CChar)
+       (Ptr CChar) (Ptr CChar) (Ptr CChar)] Int)
   "tmv_gpu_init_pde_bank")
 
 (register tmv-pde-gpu-active          (Fn [(Ptr TmvGPU)] Int) "tmv_pde_gpu_active")
@@ -24,6 +26,10 @@
 (register tmv-pde-acou-harvest
   (Fn [(Ptr TmvGPU) Int (Ptr Int) (Ptr Int) (Ptr Double) Int] Int)
   "tmv_pde_acou_harvest")
+
+(register tmv-pde-acou-last-obs
+  (Fn [(Ptr TmvGPU) (Ptr Double)] Int)
+  "tmv_pde_acou_last_obs")
 
 (register tmv-pde-acou-queue-step
   (Fn [(Ptr TmvGPU)
@@ -57,11 +63,26 @@
   (Fn [(Ptr TmvGPU) Int Int
        (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Float)
        (Ptr Float) (Ptr Float) Double
-       (Ptr Float) Int (Ptr Uint32) Double Int
+       (Ptr Float) Int (Ptr Uint32) Double Int Int
        Double Double Double Double
        Double Int
        (Ptr Int) Int Int] ())
   "tmv_pde_atmos_queue_step")
+
+(register tmv-pde-atmos-queue-nested-pair
+  (Fn [(Ptr TmvGPU) Int Int Int (Ptr Int)
+       Double Double Double Double
+       Double Double Double Double
+       (Ptr Float) (Ptr Float)] Int)
+  "tmv_pde_atmos_queue_nested_pair")
+
+(register tmv-pde-reduce-channel-gpu
+  (Fn [(Ptr TmvGPU) Int Int Int
+       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte)
+       (Ptr ()) (Ptr Int) Int
+       (Ptr Float) (Ptr Float) Int
+       (Ptr Double)] Int)
+  "tmv_pde_reduce_channel_gpu")
 
 (register tmv-pde-solid-reset-slot
   (Fn [(Ptr TmvGPU) Int Int] ())
@@ -89,21 +110,36 @@
       (ignore (Array.pop-back! arr))))
 
   ;; Compile the shared WebGPU `TmvPdeGpuBank` pipelines once (`TmvAcousticPde`, `TmvAtmosPde`,
-  ;; `TmvSolidPde`, `slot-copy`, `cs_atmos_arc_decay`, `cs_atmos_post`, `cs_atmos_pack`, `cs_f16_gather`)
+  ;; `TmvSolidPde`, `slot-copy`, `cs_atmos_arc_decay`, `cs_atmos_post`, `cs_atmos_pack`, `cs_f16_gather`,
+  ;; `carp-pde` 2-way Berger-Colella nested seam shaders, & 24-byte parallel observable reduction shaders)
   ;; and enable GPU-resident PDE execution on `sc`!
   (defn init-gpu-pde-bank! [gpu sc]
     (if (null? gpu)
       false
-      (let [ac-w (TmvAcousticPde.wgsl)
-            at-w (TmvAtmosPde.wgsl)
-            so-w (TmvSolidPde.wgsl)
-            cp-w (PdeWGPU.slot-copy-wgsl-ex true 8)
-            ok   (tmv-gpu-init-pde-bank
-                   gpu
-                   (String.cstr &ac-w)
-                   (String.cstr &at-w)
-                   (String.cstr &so-w)
-                   (String.cstr &cp-w))]
+      (let [ac-w  (TmvAcousticPde.wgsl)
+            at-w  (TmvAtmosPde.wgsl)
+            so-w  (TmvSolidPde.wgsl)
+            cp-w  (PdeWGPU.slot-copy-wgsl-ex true 8)
+            npr-w (PdeWGPU.nested-prolong-wgsl-ex false)
+            nrs-w (PdeWGPU.nested-restrict-wgsl-ex false)
+            npb-w (PdeWGPU.nested-ring-probe-wgsl-ex false)
+            nrf-w (PdeWGPU.nested-reflux-wgsl-ex false)
+            rb32  (PdeWGPU.reduce-brick-wgsl-ex false)
+            rb16  (PdeWGPU.reduce-brick-wgsl-ex true)
+            rfin  (PdeWGPU.reduce-final-wgsl)
+            ok    (tmv-gpu-init-pde-bank
+                    gpu
+                    (String.cstr &ac-w)
+                    (String.cstr &at-w)
+                    (String.cstr &so-w)
+                    (String.cstr &cp-w)
+                    (String.cstr &npr-w)
+                    (String.cstr &nrs-w)
+                    (String.cstr &npb-w)
+                    (String.cstr &nrf-w)
+                    (String.cstr &rb32)
+                    (String.cstr &rb16)
+                    (String.cstr &rfin))]
         (if (> ok 0)
           (do
             (GeodeScene.set-gpu-pde-on! sc true)
@@ -239,7 +275,104 @@
             (let [av (Array.unsafe-nth avols vi)]
               (AtmosVolume.set-gpu-in-flight! av (> (tmv-pde-atmos-in-flight gpu @(AtmosVolume.gpu-slot av)) 0))))))))
 
-  ;; Queue all pending `TmvAcousticPde`, `TmvAtmosPde` (+ zero-copy `cs_atmos_pack -> atmos_buf`),
+  (defn- brick-has-non-solid-gas-cand? [dir bi]
+    (if (or (< bi 0) (>= bi (Array.length dir)))
+      false
+      (let [sl @(Array.unsafe-nth dir bi)
+            uz (Uint32.from-long 0l)]
+        (and (not (Uint32.= sl uz)) (not (cpde-is-solid-fold sl))))))
+
+  ;; Pre-wake open fine `collar = 2` boundary bricks & coarse core + 1-cell reflux-ring bricks on CPU
+  ;; before `bind-all-gpu-atmos-bricks!` and `tmv-pde-atmos-queue-step` so `b_nav` and `RingPool`
+  ;; already have slots allocated for single-encoder GPU Berger-Colella seam coupling!
+  (defn- prepare-gpu-nested-atmos-pair! [atm-c atm-f rel-pos-in-c out-box6 out-geom8]
+    (let [tiny (Double.pow 10.0 -295.0)
+          cs-c (max tiny (PdeAtmosGrid.cell-size atm-c))
+          cs-f (max tiny (PdeAtmosGrid.cell-size atm-f))
+          hc-s (* 16.0 cs-c)
+          hf-s (* 16.0 cs-f)
+          oc   (Vector3.init (- 0.0 hc-s) (- 0.0 hc-s) (- 0.0 hc-s))
+          of   (Vector3.init (- @(Vector3.x rel-pos-in-c) hf-s)
+                             (- @(Vector3.y rel-pos-in-c) hf-s)
+                             (- @(Vector3.z rel-pos-in-c) hf-s))
+          pg-c (PdeAtmosGrid.pgrid atm-c)
+          pg-f (PdeAtmosGrid.pgrid atm-f)
+          z3   (Vector3.zero)]
+      (do
+        (while (< (Array.length out-box6) 6) (Array.push-back! out-box6 0))
+        (while (< (Array.length out-geom8) 8) (Array.push-back! out-geom8 0.0))
+        (PdeGrid.set-origin-pos! pg-c &oc)
+        (PdeGrid.set-cell-h!     pg-c cs-c)
+        (PdeGrid.set-origin-pos! pg-f &of)
+        (PdeGrid.set-cell-h!     pg-f cs-f)
+        (let [ok (cpde-nested-inscribed-box-c
+                   8 @(Vector3.x &oc) @(Vector3.y &oc) @(Vector3.z &oc) cs-c
+                   8 @(Vector3.x &of) @(Vector3.y &of) @(Vector3.z &of) cs-f
+                   2 (cinterop-i32-arr-ptr out-box6))]
+          (if (= ok 0)
+            (do
+              (PdeGrid.set-origin-pos! pg-c &z3)
+              (PdeGrid.set-cell-h!     pg-c 1.0)
+              (PdeGrid.set-origin-pos! pg-f &z3)
+              (PdeGrid.set-cell-h!     pg-f 1.0)
+              (PdeGrid.set-wall-mode!  pg-f 2)
+              false)
+            (let [dirc (PyramidBlas64.dir (PdeGrid.blas pg-c))
+                  dirf (PyramidBlas64.dir (PdeGrid.blas pg-f))
+                  invc (/ 1.0 cs-c)
+                  oxc  @(Vector3.x &oc) oyc @(Vector3.y &oc) ozc @(Vector3.z &oc)
+                  oxf  @(Vector3.x &of) oyf @(Vector3.y &of) ozf @(Vector3.z &of)]
+              (do
+                (for [fbz 0 8]
+                  (for [fby 0 8]
+                    (for [fbx 0 8]
+                      (when (or (= fbx 0) (or (= fbx 7) (or (= fby 0) (or (= fby 7) (or (= fbz 0) (= fbz 7))))))
+                        (let [fbi    (+ (* (+ (* fbz 8) fby) 8) fbx)
+                              fsl    @(Array.unsafe-nth dirf fbi)
+                              fsol?  (cpde-is-solid-fold fsl)]
+                          (when (not fsol?)
+                            (let [near-f? (or (brick-has-non-solid-gas-cand? dirf fbi)
+                                          (or (brick-has-non-solid-gas-cand? dirf (+ (* (+ (* fbz 8) fby) 8) (max 0 (- fbx 1))))
+                                          (or (brick-has-non-solid-gas-cand? dirf (+ (* (+ (* fbz 8) fby) 8) (min 7 (+ fbx 1))))
+                                          (or (brick-has-non-solid-gas-cand? dirf (+ (* (+ (* fbz 8) (max 0 (- fby 1))) 8) fbx))
+                                          (or (brick-has-non-solid-gas-cand? dirf (+ (* (+ (* fbz 8) (min 7 (+ fby 1))) 8) fbx))
+                                          (or (brick-has-non-solid-gas-cand? dirf (+ (* (+ (* (max 0 (- fbz 1)) 8) fby) 8) fbx))
+                                              (brick-has-non-solid-gas-cand? dirf (+ (* (+ (* (min 7 (+ fbz 1)) 8) fby) 8) fbx))))))))
+                                  cbx0    (Int.clamp 0 7 (/ (Double.to-int (Double.floor (* (- (+ oxf (* (Double.from-int (* fbx 4)) cs-f)) oxc) invc))) 4))
+                                  cbx1    (Int.clamp 0 7 (/ (Double.to-int (Double.floor (* (- (+ oxf (* (Double.from-int (+ (* fbx 4) 4)) cs-f)) oxc) invc))) 4))
+                                  cby0    (Int.clamp 0 7 (/ (Double.to-int (Double.floor (* (- (+ oyf (* (Double.from-int (* fby 4)) cs-f)) oyc) invc))) 4))
+                                  cby1    (Int.clamp 0 7 (/ (Double.to-int (Double.floor (* (- (+ oyf (* (Double.from-int (+ (* fby 4) 4)) cs-f)) oyc) invc))) 4))
+                                  cbz0    (Int.clamp 0 7 (/ (Double.to-int (Double.floor (* (- (+ ozf (* (Double.from-int (* fbz 4)) cs-f)) ozc) invc))) 4))
+                                  cbz1    (Int.clamp 0 7 (/ (Double.to-int (Double.floor (* (- (+ ozf (* (Double.from-int (+ (* fbz 4) 4)) cs-f)) ozc) invc))) 4))
+                                  near-c? false]
+                              (do
+                                (when (not near-f?)
+                                  (for [cz cbz0 (+ cbz1 1)]
+                                    (for [cy cby0 (+ cby1 1)]
+                                      (for [cx cbx0 (+ cbx1 1)]
+                                        (when (brick-has-non-solid-gas-cand? dirc (+ (* (+ (* cz 8) cy) 8) cx))
+                                          (set! near-c? true))))))
+                                (when (or near-f? near-c?)
+                                  (PdeGrid.wake-box! pg-f
+                                    (* (max 0 (- fbx 1)) 4) (+ (* (min 7 (+ fbx 1)) 4) 3)
+                                    (* (max 0 (- fby 1)) 4) (+ (* (min 7 (+ fby 1)) 4) 3)
+                                    (* (max 0 (- fbz 1)) 4) (+ (* (min 7 (+ fbz 1)) 4) 3)))))))))))
+                (PdeGrid.wake-coarse-for-nested! pg-c pg-f 2 true)
+                (Array.aset! out-geom8 0 oxc)  (Array.aset! out-geom8 1 oyc)
+                (Array.aset! out-geom8 2 ozc)  (Array.aset! out-geom8 3 cs-c)
+                (Array.aset! out-geom8 4 oxf)  (Array.aset! out-geom8 5 oyf)
+                (Array.aset! out-geom8 6 ozf)  (Array.aset! out-geom8 7 cs-f)
+                (PdeGrid.set-origin-pos! pg-c &z3)
+                (PdeGrid.set-cell-h!     pg-c 1.0)
+                (PdeGrid.set-wall-mode!  pg-c 2)
+                (PdeGrid.set-origin-pos! pg-f &z3)
+                (PdeGrid.set-cell-h!     pg-f 1.0)
+                (PdeGrid.set-wall-mode!  pg-f 1)
+                (PdeAtmosGrid.set-awake! atm-c true)
+                (PdeAtmosGrid.set-awake! atm-f true)
+                true)))))))
+
+  ;; Queue all pending `TmvAcousticPde` (+ 24-byte wave reduction), `TmvAtmosPde` (+ 2-way nested Berger-Colella seams & zero-copy `cs_atmos_pack -> atmos_buf`),
   ;; and `TmvSolidPde` bursts into `g->pde` so `tmv_render_frame` executes them in ONE `WGPUCommandEncoder`!
   (defn queue-gpu-pde! [gpu sc]
     (when (and @(GeodeScene.gpu-pde-on sc)
@@ -278,71 +411,165 @@
                 (GeodeScene.set-acou-pend-dt! sc 0.0)))
             (GeodeScene.set-acou-pend-dt! sc 0.0)))
 
-        ;; 2. Bind `RingPool` brick IDs (`[16..47]^3` of `PyramidBlas64`) & queue `8 x TmvAtmosPde` + zero-copy `cs_atmos_pack -> pool_cell_buf`!
-        (bind-all-gpu-atmos-bricks! sc false)
-        (let [avols (GeodeScene.atmos-vols sc)]
-          (for [vi 0 (Array.length avols)]
-            (let [av         (Array.unsafe-nth avols vi)
-                  slot       @(AtmosVolume.gpu-slot av)
-                  ep         @(AtmosVolume.gpu-epoch av)
-                  atm        (AtmosVolume.grid av)
-                  pg         (PdeAtmosGrid.pgrid atm)
-                  blas       (PdeGrid.blas pg)
-                  us         (PdeGrid.unfolded-slots pg)
-                  pdt        @(AtmosVolume.gpu-pend-dt av)
-                  cdirty?    @(PdeAtmosGrid.cpu-dirty atm)
-                  need-step? (and (> pdt 0.000001) (PdeAtmosGrid.awake? atm))
-                  need-pack? (and (not need-step?)
-                                  (and (PdeAtmosGrid.has-visible-vol? atm)
-                                       (or cdirty?
-                                           (or (> (Array.length us) 0)
-                                               (not @(AtmosVolume.slot-uploaded av))))))]
+        ;; 2. Discover & pre-wake 2-way nested `AtmosVolume` pairs, bind `RingPool` brick IDs (`[16..47]^3` of `PyramidBlas64`),
+        ;;    and queue `8 x TmvAtmosPde` + single-encoder Berger-Colella seams + zero-copy `cs_atmos_pack -> pool_cell_buf`!
+        (let [n-av     (Array.length (GeodeScene.atmos-vols sc))
+              par-map  (Array.replicate n-av &-1)
+              par-used (Array.replicate n-av &false)
+              par-rel  (Array.replicate n-av &(Vector3.zero))
+              par-ok   (Array.replicate n-av &false)
+              par-km   (Array.replicate n-av &1)
+              par-bx   (Array.replicate (* n-av 6) &0)
+              par-gm   (Array.replicate (* n-av 8) &0.0)
+              rel-tmp  (Vector3.zero)
+              box6     [0 0 0 0 0 0]
+              geom8    [0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0]
+              n-paired 0]
+          (do
+            (for [ci 0 n-av]
+              (let [pvi (find-nested-atmos-parent sc ci &rel-tmp)]
+                (when (>= pvi 0)
+                  (do
+                    (Array.aset! &par-map ci pvi)
+                    (Array.aset! &par-rel ci (Vector3.copy &rel-tmp))))))
+            (for [ci 0 n-av]
+              (let [pvi @(Array.unsafe-nth &par-map ci)]
+                (if (< pvi 0)
+                  (PdeGrid.set-wall-mode! (PdeAtmosGrid.pgrid (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci))) 2)
+                  (if (or (>= n-paired 2)
+                          (or @(Array.unsafe-nth &par-used pvi)
+                              (or @(Array.unsafe-nth &par-used ci)
+                                  (>= @(Array.unsafe-nth &par-map pvi) 0))))
+                    (do
+                      (Array.aset! &par-map ci -1)
+                      (PdeGrid.set-wall-mode! (PdeAtmosGrid.pgrid (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci))) 2))
+                    (let [av-c   (Array.unsafe-nth (GeodeScene.atmos-vols sc) pvi)
+                          av-f   (Array.unsafe-nth (GeodeScene.atmos-vols sc) ci)
+                          atm-c  (AtmosVolume.grid av-c)
+                          atm-f  (AtmosVolume.grid av-f)
+                          pdt-c  @(AtmosVolume.gpu-pend-dt av-c)
+                          pdt-f  @(AtmosVolume.gpu-pend-dt av-f)]
+                      (if (and (<= pdt-c 0.000001) (<= pdt-f 0.000001))
+                        (do
+                          (Array.aset! &par-map ci -1)
+                          (PdeGrid.set-wall-mode! (PdeAtmosGrid.pgrid atm-f) 2))
+                        (let [tiny-n (Double.pow 10.0 -295.0)
+                              rat    (Double.clamp 1.0 6.5 (/ (max tiny-n (PdeAtmosGrid.cell-size atm-c))
+                                                              (max tiny-n (PdeAtmosGrid.cell-size atm-f))))
+                              km     (if (<= rat 2.25) 1 2)
+                              dc-eff (if (> pdt-c 0.000001) pdt-c pdt-f)]
+                          (if (prepare-gpu-nested-atmos-pair! atm-c atm-f (Array.unsafe-nth &par-rel ci) &box6 &geom8)
+                            (do
+                              (Array.aset! &par-used pvi true)
+                              (Array.aset! &par-used ci true)
+                              (set! n-paired (+ n-paired 1))
+                              (AtmosVolume.set-gpu-pend-dt!   av-c dc-eff)
+                              (AtmosVolume.set-gpu-pend-dt!   av-f (/ dc-eff (Double.from-int km)))
+                              (AtmosVolume.set-gpu-pend-vrim! av-f 0)
+                              (AtmosVolume.set-gpu-pend-msub! av-f (max 2 (min 6 @(AtmosVolume.gpu-pend-msub av-f))))
+                              (Array.aset! &par-ok ci true)
+                              (Array.aset! &par-km ci km)
+                              (for [b 0 6] (Array.aset! &par-bx (+ (* ci 6) b) @(Array.unsafe-nth &box6 b)))
+                              (for [g 0 8] (Array.aset! &par-gm (+ (* ci 8) g) @(Array.unsafe-nth &geom8 g))))
+                            (do
+                              (Array.aset! &par-map ci -1)
+                              (PdeGrid.set-wall-mode! (PdeAtmosGrid.pgrid atm-f) 2))))))))))
+
+            (bind-all-gpu-atmos-bricks! sc false)
+            (let [avols (GeodeScene.atmos-vols sc)]
               (do
-                (when @(AtmosVolume.gpu-reset-pend av)
-                  (do
-                    (tmv-pde-atmos-reset-slot gpu slot ep)
-                    (AtmosVolume.set-gpu-reset-pend! av false)))
-                (when @(PdeAtmosGrid.solids-gpu-dirty atm)
-                  (do
-                    (tmv-pde-atmos-sync-solids gpu slot (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm)))
-                    (PdeAtmosGrid.set-solids-gpu-dirty! atm false)))
-                (when @(PdeAtmosGrid.arc-gpu-dirty atm)
-                  (do
-                    (tmv-pde-atmos-sync-arc gpu slot (cinterop-f32-arr-ptr (PdeAtmosGrid.arc-glow atm)))
-                    (PdeAtmosGrid.set-arc-gpu-dirty! atm false)))
-                (if (or need-step? need-pack?)
-                  (do
-                    (tmv-pde-atmos-queue-step
-                      gpu slot ep
-                      (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
-                      (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
-                      (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
-                      (cinterop-u8-arr-ptr (PdeGrid.sdf-pool pg))
-                      (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
-                      (cinterop-f32-arr-ptr (PdeGrid.mat-lut pg))
-                      (cinterop-f32-arr-ptr (PdeGrid.fold-pal pg))
-                      @(PdeGrid.fold-eps pg)
-                      (cinterop-f32-arr-ptr (PdeGrid.wall-kin pg))
-                      @(PdeGrid.wall-kin-count pg)
-                      (cinterop-u32-arr-ptr (PdeAtmosGrid.rpid-scratch atm))
-                      @(PdeAtmosGrid.cs atm)
-                      @(AtmosVolume.gpu-pend-vrim av)
-                      @(PdeAtmosGrid.peak-pres atm)
-                      @(PdeAtmosGrid.peak-temp atm)
-                      @(PdeAtmosGrid.peak-speed atm)
-                      @(PdeAtmosGrid.peak-arc atm)
-                      (if need-step? pdt 0.0)
-                      @(AtmosVolume.gpu-pend-msub av)
-                      (cinterop-i32-arr-ptr us) (Array.length us)
-                      (if need-pack? 1 0))
-                    (trim-int-arr-to! us 0)
-                    (PdeAtmosGrid.set-cpu-dirty! atm false)
-                    (PdeAtmosGrid.set-gpu-dirty! atm false)
-                    (AtmosVolume.set-slot-uploaded! av true)
-                    (when need-step?
-                      (AtmosVolume.set-gpu-in-flight! av true))
-                    (AtmosVolume.set-gpu-pend-dt! av 0.0))
-                  (AtmosVolume.set-gpu-pend-dt! av 0.0))))))
+                (for [vi 0 (Array.length avols)]
+                  (let [av         (Array.unsafe-nth avols vi)
+                        slot       @(AtmosVolume.gpu-slot av)
+                        ep         @(AtmosVolume.gpu-epoch av)
+                        atm        (AtmosVolume.grid av)
+                        pg         (PdeAtmosGrid.pgrid atm)
+                        blas       (PdeGrid.blas pg)
+                        us         (PdeGrid.unfolded-slots pg)
+                        pdt        @(AtmosVolume.gpu-pend-dt av)
+                        cdirty?    @(PdeAtmosGrid.cpu-dirty atm)
+                        need-step? (and (> pdt 0.000001) (PdeAtmosGrid.awake? atm))
+                        need-pack? (and (not need-step?)
+                                        (and (PdeAtmosGrid.has-visible-vol? atm)
+                                             (or cdirty?
+                                                 (or (> (Array.length us) 0)
+                                                     (not @(AtmosVolume.slot-uploaded av))))))]
+                    (do
+                      (when @(AtmosVolume.gpu-reset-pend av)
+                        (do
+                          (tmv-pde-atmos-reset-slot gpu slot ep)
+                          (AtmosVolume.set-gpu-reset-pend! av false)))
+                      (when @(PdeAtmosGrid.solids-gpu-dirty atm)
+                        (do
+                          (tmv-pde-atmos-sync-solids gpu slot (cinterop-u8-arr-ptr (PdeAtmosGrid.dyn-owner atm)))
+                          (PdeAtmosGrid.set-solids-gpu-dirty! atm false)))
+                      (when @(PdeAtmosGrid.arc-gpu-dirty atm)
+                        (do
+                          (tmv-pde-atmos-sync-arc gpu slot (cinterop-f32-arr-ptr (PdeAtmosGrid.arc-glow atm)))
+                          (PdeAtmosGrid.set-arc-gpu-dirty! atm false)))
+                      (if (or need-step? need-pack?)
+                        (do
+                          (tmv-pde-atmos-queue-step
+                            gpu slot ep
+                            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                            (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
+                            (cinterop-u8-arr-ptr (PdeGrid.sdf-pool pg))
+                            (cinterop-f32-arr-ptr (PdeGrid.src-buf pg))
+                            (cinterop-f32-arr-ptr (PdeGrid.mat-lut pg))
+                            (cinterop-f32-arr-ptr (PdeGrid.fold-pal pg))
+                            @(PdeGrid.fold-eps pg)
+                            (cinterop-f32-arr-ptr (PdeGrid.wall-kin pg))
+                            @(PdeGrid.wall-kin-count pg)
+                            (cinterop-u32-arr-ptr (PdeAtmosGrid.rpid-scratch atm))
+                            @(PdeAtmosGrid.cs atm)
+                            @(PdeGrid.wall-mode pg)
+                            @(AtmosVolume.gpu-pend-vrim av)
+                            @(PdeAtmosGrid.peak-pres atm)
+                            @(PdeAtmosGrid.peak-temp atm)
+                            @(PdeAtmosGrid.peak-speed atm)
+                            @(PdeAtmosGrid.peak-arc atm)
+                            (if need-step? pdt 0.0)
+                            @(AtmosVolume.gpu-pend-msub av)
+                            (cinterop-i32-arr-ptr us) (Array.length us)
+                            (if need-pack? 1 0))
+                          (trim-int-arr-to! us 0)
+                          (PdeAtmosGrid.set-cpu-dirty! atm false)
+                          (PdeAtmosGrid.set-gpu-dirty! atm false)
+                          (AtmosVolume.set-slot-uploaded! av true)
+                          (when need-step?
+                            (AtmosVolume.set-gpu-in-flight! av true))
+                          (AtmosVolume.set-gpu-pend-dt! av 0.0))
+                        (AtmosVolume.set-gpu-pend-dt! av 0.0)))))
+
+                (for [ci 0 (min n-av (Array.length avols))]
+                  (when @(Array.unsafe-nth &par-ok ci)
+                    (let [pvi (Int.clamp 0 (- (Array.length avols) 1) @(Array.unsafe-nth &par-map ci))
+                          avc (Array.unsafe-nth avols pvi)
+                          avf (Array.unsafe-nth avols ci)
+                          pgc (PdeAtmosGrid.pgrid (AtmosVolume.grid avc))
+                          pgf (PdeAtmosGrid.pgrid (AtmosVolume.grid avf))
+                          b6  [@(Array.unsafe-nth &par-bx (+ (* ci 6) 0))
+                               @(Array.unsafe-nth &par-bx (+ (* ci 6) 1))
+                               @(Array.unsafe-nth &par-bx (+ (* ci 6) 2))
+                               @(Array.unsafe-nth &par-bx (+ (* ci 6) 3))
+                               @(Array.unsafe-nth &par-bx (+ (* ci 6) 4))
+                               @(Array.unsafe-nth &par-bx (+ (* ci 6) 5))]
+                          gbase (* ci 8)]
+                      (ignore (tmv-pde-atmos-queue-nested-pair
+                                gpu @(AtmosVolume.gpu-slot avc) @(AtmosVolume.gpu-slot avf)
+                                @(Array.unsafe-nth &par-km ci)
+                                (cinterop-i32-arr-ptr &b6)
+                                @(Array.unsafe-nth &par-gm (+ gbase 0))
+                                @(Array.unsafe-nth &par-gm (+ gbase 1))
+                                @(Array.unsafe-nth &par-gm (+ gbase 2))
+                                @(Array.unsafe-nth &par-gm (+ gbase 3))
+                                @(Array.unsafe-nth &par-gm (+ gbase 4))
+                                @(Array.unsafe-nth &par-gm (+ gbase 5))
+                                @(Array.unsafe-nth &par-gm (+ gbase 6))
+                                @(Array.unsafe-nth &par-gm (+ gbase 7))
+                                (cinterop-f32-arr-ptr (PdeGrid.fold-pal pgc))
+                                (cinterop-f32-arr-ptr (PdeGrid.fold-pal pgf)))))))))))
 
         ;; 3. Queue `6 x TmvSolidPde` (`32^3` `:f16 :rk3`)
         (let [svols   (GeodeScene.solid-vols sc)
@@ -386,4 +613,88 @@
                     (PdeSolidGrid.set-cpu-dirty! sgrd false)
                     (SolidVolume.set-gpu-pend-dt! sv 0.0))
                   (SolidVolume.set-gpu-pend-dt! sv 0.0)))))))))
+
+  ;; Read latest non-blocking async 24-byte `TmvAcousticPde` GPU wave observables (`[vol_sum, l1_vol, l2_vol, min_val, max_val]`)!
+  (defn gpu-acou-observables! [gpu out-obs5]
+    (do
+      (while (< (Array.length out-obs5) 5) (Array.push-back! out-obs5 0.0))
+      (if (or (null? gpu) (<= (tmv-pde-gpu-active gpu) 0))
+        false
+        (> (tmv-pde-acou-last-obs gpu (cinterop-f64-arr-ptr out-obs5)) 0))))
+
+  ;; 24-Byte VRAM Parallel Channel Observable Reduction (`0` `download-fields!`, matching `PdeGrid.reduce-channel`!):
+  ;;   `domain-kind`: `0 = TmvAcousticPde (:f16)`, `1 = AtmosVolume[idx] (:f32)`, `2 = SolidVolume[idx] (:f16)`
+  ;;   Returns `[vol_sum, l1_vol, l2_vol, min_val, max_val]` in voxel units (`multiply [0..2] by cell_h^3` for physical integrals)!
+  (defn reduce-gpu-pde-channel! [gpu sc domain-kind vol-idx ch]
+    (let [out5 [0.0 0.0 0.0 0.0 0.0]]
+      (if (or (null? gpu) (<= (tmv-pde-gpu-active gpu) 0))
+        out5
+        (if (= domain-kind 0)
+          (let [pg   (GeodeScene.pde-grid sc)
+                blas (PdeGrid.blas pg)
+                us   (PdeGrid.unfolded-slots pg)]
+            (do
+              (ignore (tmv-pde-reduce-channel-gpu
+                        gpu 0 0 ch
+                        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                        (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
+                        (cinterop-u8-arr-ptr (PdeGrid.sdf-pool pg))
+                        (Unsafe.coerce (cinterop-u32-arr-ptr (PdeGrid.src-f16 pg)))
+                        (cinterop-i32-arr-ptr us) (Array.length us)
+                        (cinterop-f32-arr-ptr (PdeGrid.fold-pal pg))
+                        (cinterop-f32-arr-ptr (PdeGrid.solid-ambient pg))
+                        @(PdeGrid.solid-ch-mask pg)
+                        (cinterop-f64-arr-ptr &out5)))
+              (trim-int-arr-to! us 0)
+              out5))
+          (if (= domain-kind 1)
+            (let [avols (GeodeScene.atmos-vols sc)]
+              (if (or (< vol-idx 0) (>= vol-idx (Array.length avols)))
+                out5
+                (let [av   (Array.unsafe-nth avols vol-idx)
+                      slot @(AtmosVolume.gpu-slot av)
+                      pg   (PdeAtmosGrid.pgrid (AtmosVolume.grid av))
+                      blas (PdeGrid.blas pg)
+                      us   (PdeGrid.unfolded-slots pg)]
+                  (do
+                    (ignore (tmv-pde-reduce-channel-gpu
+                              gpu 1 slot ch
+                              (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                              (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                              (cinterop-u8-arr-ptr (PdeGrid.mat-pool pg))
+                              (cinterop-u8-arr-ptr (PdeGrid.sdf-pool pg))
+                              (Unsafe.coerce (cinterop-f32-arr-ptr (PdeGrid.src-buf pg)))
+                              (cinterop-i32-arr-ptr us) (Array.length us)
+                              (cinterop-f32-arr-ptr (PdeGrid.fold-pal pg))
+                              (cinterop-f32-arr-ptr (PdeGrid.solid-ambient pg))
+                              @(PdeGrid.solid-ch-mask pg)
+                              (cinterop-f64-arr-ptr &out5)))
+                    (trim-int-arr-to! us 0)
+                    out5))))
+            (if (= domain-kind 2)
+              (let [svols (GeodeScene.solid-vols sc)]
+                (if (or (< vol-idx 0) (>= vol-idx (Array.length svols)))
+                  out5
+                  (let [sv   (Array.unsafe-nth svols vol-idx)
+                        slot @(SolidVolume.gpu-slot sv)
+                        sg   (PdeSolidGrid.sgrid (SolidVolume.grid sv))
+                        blas (PdeGrid.blas sg)
+                        us   (PdeGrid.unfolded-slots sg)]
+                    (do
+                      (ignore (tmv-pde-reduce-channel-gpu
+                                gpu 2 slot ch
+                                (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                                (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                                (cinterop-u8-arr-ptr (PdeGrid.mat-pool sg))
+                                (cinterop-u8-arr-ptr (PdeGrid.sdf-pool sg))
+                                (Unsafe.coerce (cinterop-u32-arr-ptr (PdeGrid.src-f16 sg)))
+                                (cinterop-i32-arr-ptr us) (Array.length us)
+                                (cinterop-f32-arr-ptr (PdeGrid.fold-pal sg))
+                                (cinterop-f32-arr-ptr (PdeGrid.solid-ambient sg))
+                                @(PdeGrid.solid-ch-mask sg)
+                                (cinterop-f64-arr-ptr &out5)))
+                      (trim-int-arr-to! us 0)
+                      out5))))
+              out5))))))
 )

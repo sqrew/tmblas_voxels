@@ -1612,12 +1612,218 @@
                                                                 s-frez  (PdeGrid.sum-channel pg-11 11)
                                                                 tk-c12  (PdeGrid.get-val pg-11 4 16 16 16)
                                                                 has-m23 (/= (Int.bit-and mmask12 (Int.bit-shift-left 1 23)) 0)]
-                                                            (set! state (Test.assert-true &state
-                                                              (and (= bad-12 0)
-                                                                   (and (> s-frez 2.0)
-                                                                        (and (>= tk-c12 65.0)
-                                                                             (and (< tk-c12 210.0) has-m23))))
-                                                              "12-channel WebGPU TmvAtmosPde + cs_atmos_pack runs endothermic Frezon cryo cooling (<210 K) on RX 580 & packs TMV_MAT_GAS_FREZON (mat 23) in VRAM RingPool!")))))))))))))))))))))))
+                                                            (do
+                                                              (set! state (Test.assert-true &state
+                                                                (and (= bad-12 0)
+                                                                     (and (> s-frez 2.0)
+                                                                          (and (>= tk-c12 65.0)
+                                                                               (and (< tk-c12 210.0) has-m23))))
+                                                                "12-channel WebGPU TmvAtmosPde + cs_atmos_pack runs endothermic Frezon cryo cooling (<210 K) on RX 580 & packs TMV_MAT_GAS_FREZON (mat 23) in VRAM RingPool!"))
+
+                                                              ;; Verify 24-Byte VRAM Parallel Channel Observable Reductions (`reduce-gpu-pde-channel!` + live async `gpu-acou-observables!`)
+                                                              ;; across `:f16` `TmvAcousticPde`, `:f32` 12-ch `TmvAtmosPde`, and `:f16` 8-ch `TmvSolidPde` (`0` field downloads!):
+                                                              (let [ac-async [0.0 0.0 0.0 0.0 0.0]
+                                                                    ok-ac-as (GeodeScene.gpu-acou-observables! gpu &ac-async)
+                                                                    ac-sync  (GeodeScene.reduce-gpu-pde-channel! gpu &g-sc 0 0 0)
+                                                                    at-gpu0  (GeodeScene.reduce-gpu-pde-channel! gpu &g-sc 1 evi 0)
+                                                                    at-cpu0  (PdeGrid.reduce-channel pg-11 0)
+                                                                    at-gpu11 (GeodeScene.reduce-gpu-pde-channel! gpu &g-sc 1 evi 11)
+                                                                    at-cpu11 (PdeGrid.reduce-channel pg-11 11)
+                                                                    err-at0  (/ (Double.abs (- @(Array.unsafe-nth &at-gpu0 0) @(Array.unsafe-nth &at-cpu0 0)))
+                                                                                (max 0.001 (Double.abs @(Array.unsafe-nth &at-cpu0 0))))
+                                                                    err-at11 (/ (Double.abs (- @(Array.unsafe-nth &at-gpu11 2) @(Array.unsafe-nth &at-cpu11 2)))
+                                                                                (max 0.001 (Double.abs @(Array.unsafe-nth &at-cpu11 2))))
+                                                                    err-atmx (/ (Double.abs (- @(Array.unsafe-nth &at-gpu0 4) @(Array.unsafe-nth &at-cpu0 4)))
+                                                                                (max 0.001 (Double.abs @(Array.unsafe-nth &at-cpu0 4))))
+                                                                    has-sv?  (> (Array.length (GeodeScene.solid-vols &g-sc)) 0)
+                                                                    so-ok?   (if (not has-sv?)
+                                                                               true
+                                                                               (let [sg0    (PdeSolidGrid.sgrid (SolidVolume.grid (Array.unsafe-nth (GeodeScene.solid-vols &g-sc) 0)))
+                                                                                     so-gpu (GeodeScene.reduce-gpu-pde-channel! gpu &g-sc 2 0 7)
+                                                                                     so-cpu (PdeGrid.reduce-channel sg0 7)]
+                                                                                 (< (Double.abs (- @(Array.unsafe-nth &so-gpu 4) @(Array.unsafe-nth &so-cpu 4))) 0.01)))]
+                                                                (set! state (Test.assert-true &state
+                                                                  (and ok-ac-as
+                                                                       (and (> @(Array.unsafe-nth &ac-async 2) 0.0001)
+                                                                            (and (> @(Array.unsafe-nth &ac-sync 1) 0.001)
+                                                                                 (and (< err-at0 0.0005)
+                                                                                      (and (< err-at11 0.0005)
+                                                                                           (and (< err-atmx 0.0005) so-ok?))))))
+                                                                  "24-byte VRAM parallel channel reductions match CPU PdeGrid.reduce-channel (<5e-4) across :f16 Acoustic (async + sync), :f32 12-ch Atmos, & :f16 Solid with 0 field downloads!")))
+
+                                                              ;; Verify Single-Encoder RX 580 WebGPU 2-Way Nested `AtmosVolume` Berger-Colella Sub-Coarse Pinhole Seam Reflux!
+                                                              (let [ns-sc (GeodeScene.build)
+                                                                    _     (GeodeScene.reset-gpu-pde-for-new-scene! gpu &ns-sc)
+                                                                    pm-n  @(GeodeScene.pock-macro &ns-sc)
+                                                                    z3-n  (Vector3.init 0.0 0.0 0.0)
+                                                                    qi-n  (Quaternion.identity)
+                                                                    vi-c  (GeodeScene.alloc-or-reuse-atmos-vol! &ns-sc pm-n TMV_ATMOS_ANCHOR_FREE -1 -1 &z3-n &qi-n false 1.60)
+                                                                    vi-f  (GeodeScene.alloc-or-reuse-atmos-vol! &ns-sc pm-n TMV_ATMOS_ANCHOR_FREE -1 -1 &z3-n &qi-n false 0.40)]
+                                                                (do
+                                                                  (let [av-c  (Array.unsafe-nth (GeodeScene.atmos-vols &ns-sc) vi-c)
+                                                                        av-f  (Array.unsafe-nth (GeodeScene.atmos-vols &ns-sc) vi-f)
+                                                                        atm-c (AtmosVolume.grid av-c)
+                                                                        atm-f (AtmosVolume.grid av-f)]
+                                                                    (do
+                                                                      ;; Sealed coarse bulkhead `cx = 15..16` inside `[8..23]^3` box; pressurize `-X` upstream (`cx = 8..14`) to `420 kPa`!
+                                                                      (PdeAtmosGrid.clear-solids! atm-c)
+                                                                      (for [vz 1 31]
+                                                                        (for [vy 1 31]
+                                                                          (for [vx 1 31]
+                                                                            (when (or (< vx 8) (or (> vx 23)
+                                                                                  (or (< vy 8) (or (> vy 23)
+                                                                                  (or (< vz 8) (or (> vz 23)
+                                                                                      (and (>= vx 15) (<= vx 16))))))))
+                                                                              (PdeAtmosGrid.set-solid-cell-mat! atm-c vx vy vz 1 0 1)))))
+                                                                      (PdeAtmosGrid.finalize-solids! atm-c)
+                                                                      (AtmosVolume.set-solids-dirty! av-c false)
+                                                                      (ignore (PdeAtmosGrid.flood-pressurize! atm-c 11 16 16 8.0 0 420.0 310.0))
+
+                                                                      ;; `4x`-finer nested `atm-f` (`0.40 m`): same bulkhead `fx = 12..19` with sub-coarse `4x4` pinhole `fy = 14..17, fz = 14..17`!
+                                                                      (PdeAtmosGrid.clear-solids! atm-f)
+                                                                      (for [fz 0 32]
+                                                                        (for [fy 0 32]
+                                                                          (for [fx 12 20]
+                                                                            (when (not (and (>= fy 14) (and (<= fy 17) (and (>= fz 14) (<= fz 17)))))
+                                                                              (PdeAtmosGrid.set-solid-cell-mat! atm-f fx fy fz 1 0 1)))))
+                                                                      (PdeAtmosGrid.finalize-solids! atm-f)
+                                                                      (AtmosVolume.set-solids-dirty! av-f false)
+                                                                      (ignore (PdeAtmosGrid.seed-from-coarse! atm-c atm-f &z3-n))))
+
+                                                                  (let [m0-n (PdeAtmosGrid.composite-nested-moles
+                                                                               (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &ns-sc) vi-c))
+                                                                               (AtmosVolume.grid (Array.unsafe-nth (GeodeScene.atmos-vols &ns-sc) vi-f))
+                                                                               &z3-n 0)]
+                                                                    (do
+                                                                      (for [ns 0 28]
+                                                                        (do
+                                                                          (GeodeScene.step-atmos! &ns-sc 0.020)
+                                                                          (GeodeScene.queue-gpu-pde! gpu &ns-sc)
+                                                                          (tmv-pde-flush-and-wait-verify gpu)
+                                                                          (GeodeScene.harvest-gpu-pde! gpu &ns-sc)))
+                                                                      (let [av-c1   (Array.unsafe-nth (GeodeScene.atmos-vols &ns-sc) vi-c)
+                                                                            av-f1   (Array.unsafe-nth (GeodeScene.atmos-vols &ns-sc) vi-f)
+                                                                            sl-c1   @(AtmosVolume.gpu-slot av-c1)
+                                                                            sl-f1   @(AtmosVolume.gpu-slot av-f1)
+                                                                            atm-c1  (AtmosVolume.grid av-c1)
+                                                                            atm-f1  (AtmosVolume.grid av-f1)
+                                                                            m1-n    (PdeAtmosGrid.composite-nested-moles atm-c1 atm-f1 &z3-n 0)
+                                                                            m-err-n (/ (Double.abs (- m1-n m0-n)) (max 0.001 m0-n))
+                                                                            u-pin-n (PdeGrid.get-val (PdeAtmosGrid.pgrid atm-f1) 5 16 15 15)
+                                                                            p-ds-n  (max (PdeAtmosGrid.cell-pres-kpa atm-c1 17 15 15)
+                                                                                         (PdeAtmosGrid.cell-pres-kpa atm-c1 17 16 16))
+                                                                            p-rf-n  (max (PdeAtmosGrid.cell-pres-kpa atm-c1 19 15 15)
+                                                                                         (PdeAtmosGrid.cell-pres-kpa atm-c1 19 16 16))
+                                                                            nz-c1   (tmv-verify-atmos-buf-slot-nonzero gpu sl-c1)
+                                                                            nz-f1   (tmv-verify-atmos-buf-slot-nonzero gpu sl-f1)
+                                                                            bad-c1  (tmv-verify-atmos-buf-slot-bad-f16 gpu sl-c1)
+                                                                            bad-f1  (tmv-verify-atmos-buf-slot-bad-f16 gpu sl-f1)]
+                                                                        (set! state (Test.assert-true &state
+                                                                          (and (> u-pin-n 4.0)
+                                                                               (and (> p-ds-n 1.0)
+                                                                                    (and (> p-rf-n 0.08)
+                                                                                         (and (< m-err-n 0.025)
+                                                                                              (and (> nz-c1 40)
+                                                                                                   (and (> nz-f1 40)
+                                                                                                        (and (= bad-c1 0) (= bad-f1 0))))))))
+                                                                          "Single-encoder RX 580 WebGPU 2-way nested AtmosVolume Berger-Colella seam vents 420 kPa gas through sub-coarse 0.4m pinhole into coarse downstream (<2.5% molar drift, 0 CPU readback stalls)!")))))))
+
+                                                              ;; Stress-Verify Multi-Ice-Cube Swarm + Snowstorm + Swept 3D Laser Slicer (`16x` `TelescopingPlug` + meltwater + nested boiling steam + RX 580 raymarch) with 0 TDR hangs!
+                                                              (let [ice-sc  (GeodeScene.build)
+                                                                    _       (GeodeScene.reset-gpu-pde-for-new-scene! gpu &ice-sc)
+                                                                    inav    (TmvNavState.default)
+                                                                    pm-i    @(GeodeScene.pock-macro &ice-sc)
+                                                                    s-i     (InfiniteScale.from-meters 0.5)
+                                                                    ro-i    (InfinitePos.from-scaled-vec3 &(Vector3.init 0.0 1.5 -32.0) &s-i)
+                                                                    rd-i0   (Vector3.init 0.0 0.0 1.0)
+                                                                    z3-i    (Vector3.zero)
+                                                                    ibvh8   (Cwbvh8.new)
+                                                                    ibvh-w  (the (Array Uint32) [])
+                                                                    ibvh-p  (the (Array Uint32) [])
+                                                                    itlas-f (the (Array Float) [])
+                                                                    imlas-f (Array.replicate (* 1024 32) &0.0f)
+                                                                    itay-f  (Array.replicate (* 512 40) &0.0f)
+                                                                    max-idp 0
+                                                                    las-hit 0
+                                                                    ok-idrw 1]
+                                                                (do
+                                                                  ;; 1. Pump coarse Snowstorm cloud + stamp Glacial Ice (mat 19) + spawn 10 overlapping 6-DOF Glacial Ice cubes along `+Z`!
+                                                                  (ignore (GeodeScene.pump-snowstorm-ray! &ice-sc &ro-i &rd-i0 &s-i))
+                                                                  (ignore (GeodeScene.carve-telescoping-ray! &ice-sc &ro-i &rd-i0 &s-i false TMV_MAT_ICE 4.2))
+                                                                  (for [ic 0 10]
+                                                                    (let [ix-o (* (- (Double.from-int (Int.mod ic 5)) 2.0) 1.35)
+                                                                          iy-o (+ 0.4 (* (Double.from-int (/ ic 5)) 1.45))
+                                                                          iz-o (+ -9.5 (* (Double.from-int (Int.mod ic 3)) 1.55))
+                                                                          ipos (Vector3.init ix-o iy-o iz-o)]
+                                                                      (ignore (GeodeScene.spawn-glacial-iceberg-shard! &ice-sc pm-i &ipos &z3-i 0.14))))
+
+                                                                  ;; 2. Sweep laser across the ice-cube pile across 14 live RX 580 compute + raymarch frames!
+                                                                  (for [fr 0 14]
+                                                                    (let [sw-x  (* (- (Double.from-int fr) 6.5) 0.048)
+                                                                          sw-y  (* (Double.sin (* (Double.from-int fr) 0.7)) 0.035)
+                                                                          rd-sw (Vector3.normalize &(Vector3.init sw-x sw-y 1.0))
+                                                                          deep? (>= fr 10)]
+                                                                      (do
+                                                                        (GeodeScene.tick-laser-cooldown! &ice-sc &inav 0.016 true)
+                                                                        (when (GeodeScene.laser-sweep-ray! &ice-sc &inav &ro-i &rd-sw &s-i deep? 1.0)
+                                                                          (set! las-hit (+ las-hit 1)))
+                                                                        (GeodeScene.step-orbits! &ice-sc 0.016)
+                                                                        (GeodeScene.sync-merged-headers! &ice-sc)
+                                                                        (GeodeScene.rebind-all-fluid-bricks-for-gpu! &ice-sc)
+                                                                        (GeodeScene.bind-all-gpu-atmos-bricks! &ice-sc true)
+                                                                        (let [pool-i (GeodeScene.ring-pool &ice-sc)]
+                                                                          (tmv-upload-pool
+                                                                            gpu
+                                                                            (cinterop-u32-arr-ptr (GeodeScene.gpu-headers &ice-sc))
+                                                                            (RingPool.raw-ptr pool-i)
+                                                                            @(RingPool.cap-pow2 pool-i)))
+                                                                        (GeodeScene.queue-gpu-pde! gpu &ice-sc)
+                                                                        (let [blst-i (GeodeScene.blas-list &ice-sc)]
+                                                                          (for [bi 0 (Array.length blst-i)]
+                                                                            (let [bl-i (Array.unsafe-nth blst-i bi)]
+                                                                              (tmv-upload-blas-topo
+                                                                                gpu bi
+                                                                                (cinterop-u32-arr-ptr (PyramidBlas64.s1-occ bl-i))
+                                                                                (cinterop-u32-arr-ptr (PyramidBlas64.dir bl-i))))))
+                                                                        (let [ab-i  (GeodeScene.gpu-active-bricks &ice-sc)
+                                                                              nab-i (/ (Array.length ab-i) 4)]
+                                                                          (do
+                                                                            (tmv-set-active-fluid-bricks gpu (cinterop-u32-arr-ptr ab-i) nab-i)
+                                                                            (while (> (Array.length ab-i) 0) (ignore (Array.pop-back! ab-i)))))
+                                                                        (tmv-pde-flush-and-wait-verify gpu)
+                                                                        (let [ldp (tmv-pde-gpu-last-dispatches gpu)]
+                                                                          (when (> ldp max-idp) (set! max-idp ldp)))
+                                                                        (GeodeScene.harvest-gpu-pde! gpu &ice-sc)
+                                                                        (when (or (= fr 5) (= fr 13))
+                                                                          (let [ni-i (TmblasWorld.pack-camera-cwbvh8-gpu!
+                                                                                       (GeodeScene.world &ice-sc) &ro-i &s-i -14.0 18.0 TLAS_LAYER_ALL
+                                                                                       &itlas-f &ibvh8 &ibvh-w &ibvh-p)
+                                                                                nb-i @(Cwbvh8.node-count &ibvh8)
+                                                                                np-i (Array.length &ibvh-p)
+                                                                                dr-i (tmv-headless-draw-verify
+                                                                                       gpu
+                                                                                       (cinterop-f32-arr-ptr &itlas-f) ni-i
+                                                                                       (cinterop-f32-arr-ptr &imlas-f) 0
+                                                                                       (cinterop-f32-arr-ptr &itay-f) 160.0
+                                                                                       (cinterop-u32-arr-ptr &ibvh-w) nb-i
+                                                                                       (cinterop-u32-arr-ptr &ibvh-p) np-i
+                                                                                       0)]
+                                                                            (when (/= dr-i 1) (set! ok-idrw 0)))))))
+                                                                  (GeodeScene.end-laser-sweep! &ice-sc &inav)
+                                                                  (let [bad-ice 0
+                                                                        av-ice  (GeodeScene.atmos-vols &ice-sc)]
+                                                                    (do
+                                                                      (for [ai 0 (Array.length av-ice)]
+                                                                        (set! bad-ice (+ bad-ice
+                                                                          (tmv-verify-atmos-buf-slot-bad-f16
+                                                                            gpu @(AtmosVolume.gpu-slot (Array.unsafe-nth av-ice ai))))))
+                                                                      (set! state (Test.assert-true &state
+                                                                        (and (= ok-idrw 1)
+                                                                             (and (> las-hit 0)
+                                                                                  (and (> max-idp 0)
+                                                                                       (and (< max-idp 220)
+                                                                                            (= bad-ice 0)))))
+                                                                        "RX 580 lasering 10 overlapping Glacial Ice cubes in Snowstorm (16x TelescopingPlugs + meltwater + nested steam + refractive raymarch) runs fast (<220 dispatches/frame) with 0 TDR hangs!"))))))))))))))))))))))))))))
                   (tmv-gpu-destroy-verify gpu ctx)))))))
     state))
 
