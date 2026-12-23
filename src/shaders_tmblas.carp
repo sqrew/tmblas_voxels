@@ -34,38 +34,10 @@ struct TmvUniforms {
     gas_cnt: vec4<u32>, // x = num_gas_32, y = num_vol_32_or_64, zw = reserved
     gas_ids: array<vec4<u32>, 6>, // Active `tlas_insts` indices (`0..x-1`: `TMV_LAYER_GAS`, `x..y-1`: `TMV_LAYER_STEAM`)
 }
-
-struct BlasTopoGPU {
-    s1_occ: array<vec2<u32>, 64>,
-    dir:    array<u32, 4096>,
-}
-
-struct BrickHeaderGPU {
-    occ_lo:   u32,
-    occ_hi:   u32,
-    solid_lo: u32,
-    solid_hi: u32,
-    awake_lo: u32,
-    awake_hi: u32,
-    bmeta:    u32,
-    summary:  u32,
-}
-
-struct MlasBufGPU {
-    nodes: array<MlasNodeGPU, 2048>,
-    tgrid: array<MlasLocalTaylorGPU, 512>,
-}
-
-struct CwbvhBufGPU {
-    nodes: array<Cwbvh8NodeGPU, 160>,
-    prims: array<u32, 160>,
-}
-
-struct HashDagBufGPU {
-    nodes:    array<vec4<u32>, 65536>,
-    children: array<u32, 2097152>,
-}
-
+"
+      (TmblasWGSL.standard-scene-structs-and-sdf-wgsl
+        16 2048 512 160 160 65536 2097152 "blas_topos" "pool_hdrs" "pool_cells")
+      @"
 @group(0) @binding(0) var<uniform> u: TmvUniforms;
 @group(0) @binding(1) var<storage, read> tlas_insts: array<TlasInstanceGPU>;
 @group(0) @binding(2) var<storage, read> mlas_data:  MlasBufGPU;
@@ -74,25 +46,9 @@ struct HashDagBufGPU {
 @group(0) @binding(5) var<storage, read> pool_cells: array<u32>;
 @group(0) @binding(6) var<storage, read> cwbvh_data: CwbvhBufGPU;
 @group(0) @binding(7) var<storage, read> dag_data:   HashDagBufGPU;
-
-struct VsOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0)       ndc: vec2<f32>,
-}
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-    var tri = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 3.0, -1.0),
-        vec2<f32>(-1.0,  3.0)
-    );
-    var out: VsOut;
-    out.pos = vec4<f32>(tri[vid], 0.0, 1.0);
-    out.ndc = tri[vid];
-    return out;
-}
-
+"
+      (WkitWGSL.fullscreen-vs-wgsl)
+      @"
 struct BlasHit {
     hit:       bool,
     t_cam:     f32,
@@ -113,128 +69,19 @@ struct BlasHit {
 }
 
 fn tmv_read_voxel_raw(blas_id: u32, vx: i32, vy: i32, vz: i32) -> u32 {
-    if (vx < 0 || vy < 0 || vz < 0 || vx >= 64 || vy >= 64 || vz >= 64) { return 0u; }
-    let bx   = u32(vx >> 2);
-    let by   = u32(vy >> 2);
-    let bz   = u32(vz >> 2);
-    let slot = blas_topos[blas_id].dir[(bz * 16u + by) * 16u + bx];
-    if (slot == 0u) { return 0u; }
-    if ((slot & CBLAS_FOLD_BIT) != 0u) { return slot & CBLAS_PAYLOAD30; }
-    let pid  = slot & CBLAS_PAYLOAD30;
-    let hdr  = pool_hdrs[pid];
-    let lbit = u32((vx & 3) | ((vy & 3) << 2) | ((vz & 3) << 4));
-    if (!cblas_test_u64(vec2<u32>(hdr.occ_lo, hdr.occ_hi), lbit)) { return 0u; }
-    return pool_cells[pid * 64u + lbit];
+    return cblas_read_voxel_raw(blas_id, vx, vy, vz);
 }
-
 fn tmv_voxel_solid_or_interior(blas_id: u32, vx: i32, vy: i32, vz: i32) -> bool {
-    let raw = tmv_read_voxel_raw(blas_id, vx, vy, vz);
-    if (raw == 0u || cblas_voxel_phase(raw) == 2u) { return false; }
-    let q8 = (raw >> 8u) & 0xFFu;
-    return (q8 == 0u) || (q8 <= 128u);
+    return cblas_voxel_solid_or_interior(blas_id, vx, vy, vz);
 }
-
-fn tmv_voxel_sdf(blas_id: u32, vx: i32, vy: i32, vz: i32) -> f32 {
-    if (vx < 0 || vy < 0 || vz < 0 || vx >= 64 || vy >= 64 || vz >= 64) { return 1.25; }
-    let bx   = u32(vx >> 2);
-    let by   = u32(vy >> 2);
-    let bz   = u32(vz >> 2);
-    let slot = blas_topos[blas_id].dir[(bz * 16u + by) * 16u + bx];
-    if (slot == 0u) { return 1.25; }
-    if ((slot & CBLAS_FOLD_BIT) != 0u) {
-        let fraw = slot & CBLAS_PAYLOAD30;
-        if (cblas_voxel_phase(fraw) == 2u) { return 1.25; }
-        return cblas_voxel_sdf(fraw);
-    }
-    let pid  = slot & CBLAS_PAYLOAD30;
-    let hdr  = pool_hdrs[pid];
-    let lbit = u32((vx & 3) | ((vy & 3) << 2) | ((vz & 3) << 4));
-    if (!cblas_test_u64(vec2<u32>(hdr.occ_lo, hdr.occ_hi), lbit)) { return 1.25; }
-    let raw  = pool_cells[pid * 64u + lbit];
-    if (cblas_voxel_phase(raw) == 2u) { return 1.25; }
-    return cblas_voxel_sdf(raw);
-}
-
-fn tmv_cell_sdf_from_brick(occ: vec2<u32>, cell_base: u32, lbit: u32) -> f32 {
-    if (!cblas_test_u64(occ, lbit)) { return 1.25; }
-    let raw = pool_cells[cell_base + lbit];
-    if (cblas_voxel_phase(raw) == 2u) { return 1.25; }
-    return cblas_voxel_sdf(raw);
-}
-
-// Continuous Dual-Cell Trilinear `sdf_q8` Evaluation (`p` in `[0..64]^3` voxel coordinates)
-// Fast-paths intra-brick dual cells (`75%` of all queries!) in `1` directory + `1` header fetch instead of `8 + 8`!
 fn tmv_sample_sdf(blas_id: u32, p: vec3<f32>) -> f32 {
-    let q  = p - vec3<f32>(0.5);
-    let i0 = vec3<i32>(floor(q));
-    let f  = q - vec3<f32>(i0);
-    if (i0.x >= 0 && i0.y >= 0 && i0.z >= 0 && i0.x < 63 && i0.y < 63 && i0.z < 63 &&
-        (i0.x & 3) < 3 && (i0.y & 3) < 3 && (i0.z & 3) < 3) {
-        let bx   = u32(i0.x >> 2);
-        let by   = u32(i0.y >> 2);
-        let bz   = u32(i0.z >> 2);
-        let slot = blas_topos[blas_id].dir[(bz * 16u + by) * 16u + bx];
-        if (slot == 0u) { return 1.25; }
-        if ((slot & CBLAS_FOLD_BIT) != 0u) {
-            let fraw = slot & CBLAS_PAYLOAD30;
-            if (cblas_voxel_phase(fraw) == 2u) { return 1.25; }
-            return cblas_voxel_sdf(fraw);
-        }
-        let pid  = slot & CBLAS_PAYLOAD30;
-        let hdr  = pool_hdrs[pid];
-        let occ  = vec2<u32>(hdr.occ_lo, hdr.occ_hi);
-        let cb   = pid * 64u;
-        let b0   = u32((i0.x & 3) | ((i0.y & 3) << 2) | ((i0.z & 3) << 4));
-        let c000 = tmv_cell_sdf_from_brick(occ, cb, b0);
-        let c100 = tmv_cell_sdf_from_brick(occ, cb, b0 + 1u);
-        let c010 = tmv_cell_sdf_from_brick(occ, cb, b0 + 4u);
-        let c110 = tmv_cell_sdf_from_brick(occ, cb, b0 + 5u);
-        let c001 = tmv_cell_sdf_from_brick(occ, cb, b0 + 16u);
-        let c101 = tmv_cell_sdf_from_brick(occ, cb, b0 + 17u);
-        let c011 = tmv_cell_sdf_from_brick(occ, cb, b0 + 20u);
-        let c111 = tmv_cell_sdf_from_brick(occ, cb, b0 + 21u);
-        let c00  = mix(c000, c100, f.x);
-        let c10  = mix(c010, c110, f.x);
-        let c01  = mix(c001, c101, f.x);
-        let c11  = mix(c011, c111, f.x);
-        return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
-    }
-    let c000 = tmv_voxel_sdf(blas_id, i0.x,     i0.y,     i0.z);
-    let c100 = tmv_voxel_sdf(blas_id, i0.x + 1, i0.y,     i0.z);
-    let c010 = tmv_voxel_sdf(blas_id, i0.x,     i0.y + 1, i0.z);
-    let c110 = tmv_voxel_sdf(blas_id, i0.x + 1, i0.y + 1, i0.z);
-    let c001 = tmv_voxel_sdf(blas_id, i0.x,     i0.y,     i0.z + 1);
-    let c101 = tmv_voxel_sdf(blas_id, i0.x + 1, i0.y,     i0.z + 1);
-    let c011 = tmv_voxel_sdf(blas_id, i0.x,     i0.y + 1, i0.z + 1);
-    let c111 = tmv_voxel_sdf(blas_id, i0.x + 1, i0.y + 1, i0.z + 1);
-    let c00  = mix(c000, c100, f.x);
-    let c10  = mix(c010, c110, f.x);
-    let c01  = mix(c001, c101, f.x);
-    let c11  = mix(c011, c111, f.x);
-    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+    return cblas_sample_trilinear_sdf(blas_id, p);
 }
-
-// 4-Tap Tetrahedral Filtered SDF Surface Normal (`0` grid Mach-band creases!)
 fn tmv_sdf_grad_normal(blas_id: u32, p: vec3<f32>, fallback_ln: vec3<f32>) -> vec3<f32> {
-    let h  = 0.28;
-    let k0 = vec3<f32>( 1.0, -1.0, -1.0);
-    let k1 = vec3<f32>(-1.0, -1.0,  1.0);
-    let k2 = vec3<f32>(-1.0,  1.0, -1.0);
-    let k3 = vec3<f32>( 1.0,  1.0,  1.0);
-    let g  = k0 * tmv_sample_sdf(blas_id, p + k0 * h)
-           + k1 * tmv_sample_sdf(blas_id, p + k1 * h)
-           + k2 * tmv_sample_sdf(blas_id, p + k2 * h)
-           + k3 * tmv_sample_sdf(blas_id, p + k3 * h);
-    let gl = length(g);
-    return select(fallback_ln, g / max(gl, 1.0e-5), gl > 1.0e-4);
+    return cblas_sdf_grad_normal(blas_id, p, fallback_ln);
 }
-
-// 2-Tap Continuous Sub-Voxel SDF Ambient Occlusion
 fn tmv_sdf_ao(blas_id: u32, p_vox: vec3<f32>, l_nrm: vec3<f32>) -> f32 {
-    let d1  = tmv_sample_sdf(blas_id, p_vox + l_nrm * 0.55);
-    let d2  = tmv_sample_sdf(blas_id, p_vox + l_nrm * 1.10);
-    let occ = max(0.0, 0.55 - d1) * 0.82 + max(0.0, 1.10 - d2) * 0.38;
-    return clamp(1.0 - occ * u.params1.x, 0.24, 1.0);
+    return cblas_sdf_ao(blas_id, p_vox, l_nrm, u.params1.x);
 }
 
 // Select highest-weight surface material word AND smooth trilinear `temp_k` + `damage_q5` across the 8 dual-cell corners!

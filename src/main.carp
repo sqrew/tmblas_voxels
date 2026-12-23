@@ -13,6 +13,7 @@
 
 (load "GLFW.carp")
 (load "WGPURender.carp")
+(load "../../carp-wgpu-kit/wgpu_web_app.carp")
 (relative-include "tmblas_wgpu.h")
 (load "scene_geode.carp")
 (load "../../carp-pde/pde_wgpu.carp")

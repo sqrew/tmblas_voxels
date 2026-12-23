@@ -18,7 +18,7 @@
 (use Test)
 (load "GLFW.carp")
 (load "WGPURender.carp")
-(add-lib "-lX11")
+(load "../../carp-wgpu-kit/wgpu_web_app.carp")
 (add-cflag "-O1")
 (relative-include "../src/tmblas_wgpu.h")
 (load "../src/scene_geode.carp")
